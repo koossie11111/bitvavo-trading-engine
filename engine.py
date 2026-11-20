@@ -13,7 +13,26 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-DB_PATH = os.getenv("DB_PATH", "trading_memory.db")
+def resolve_db_path():
+    """DB_PATH env wins; else /data/trading.db (Railway volume); else a local file."""
+    if os.getenv("DB_PATH"):
+        path = os.environ["DB_PATH"]
+    else:
+        vol = os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "/data")
+        try:
+            os.makedirs(vol, exist_ok=True)
+            if not os.access(vol, os.W_OK):
+                raise OSError("not writable")
+            path = os.path.join(vol, "trading.db")
+        except OSError:
+            path = "trading_memory.db"
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    return path
+
+
+DB_PATH = resolve_db_path()
 API = "https://api.bitvavo.com/v2"
 
 V2_ENGINE = "V2_PRO_REGIME"
@@ -245,6 +264,7 @@ class TradingEngine:
               version INTEGER PRIMARY KEY AUTOINCREMENT, params TEXT, status TEXT,
               source TEXT, score REAL, backtest TEXT, rationale TEXT,
               created_at TEXT, approved_at TEXT);
+            CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, msg TEXT);
             CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT);
             """)
             for table, col, typ in [("trades", "highest_price", "REAL"), ("trades", "stop_price", "REAL"),
@@ -269,9 +289,21 @@ class TradingEngine:
         with self.lock, self._conn() as c:
             c.execute("INSERT OR REPLACE INTO state VALUES(?,?)", (key, str(value)))
 
+    def _recent_logs(self, n=15):
+        with self._conn() as c:
+            rows = c.execute("SELECT ts,msg FROM logs ORDER BY id DESC LIMIT ?", (n,)).fetchall()
+        return [f"{r['ts']} {r['msg']}" for r in reversed(rows)]
+
     def _say(self, msg):
-        self.log.append(f"{now_iso()} {msg}")
+        line = f"{now_iso()} {msg}"
+        self.log.append(line)
         self.log = self.log[-50:]
+        try:
+            with self.lock, self._conn() as c:
+                c.execute("INSERT INTO logs(ts,msg) VALUES(?,?)", (now_iso(), msg))
+                c.execute("DELETE FROM logs WHERE id <= (SELECT MAX(id) FROM logs) - 500")
+        except sqlite3.Error:
+            pass
 
     def active_strategy(self):
         with self._conn() as c:
@@ -655,5 +687,5 @@ class TradingEngine:
             "signals": self.last_signals, "last_scan": self.last_scan, "active_version": version,
             "active_params": params, "strategies": strategies, "markets": self.markets(),
             "excluded": sorted(self.excluded), "gemini_configured": bool(os.getenv("GEMINI_API_KEY")),
-            "log": self.log[-15:], "scan_log": getattr(self, "scan_log", []), "engine": V2_ENGINE if is_v2(params) else "legacy",
+            "log": self._recent_logs(), "scan_log": getattr(self, "scan_log", []), "engine": V2_ENGINE if is_v2(params) else "legacy",
         }
