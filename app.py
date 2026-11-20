@@ -10,7 +10,8 @@ from engine import TradingEngine
 
 engine = TradingEngine()
 SCAN_INTERVAL = 60
-ALLOWED_MARKETS = ("BTC-EUR", "ETH-EUR", "SOL-EUR", "XRP-EUR")
+DEFAULT_MARKETS = ["BTC-EUR", "ETH-EUR", "SOL-EUR", "XRP-EUR"]
+_MARKETS_CACHE: list[str] = []
 
 
 async def loop():
@@ -39,6 +40,43 @@ async def lifespan(app):
 app = FastAPI(title="Bitvavo Trading Engine", lifespan=lifespan)
 
 
+def _fetch_json(url: str, timeout: int = 12):
+    req = urllib.request.Request(url, headers={"User-Agent": "BitvavoTradingEngine/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _get_all_eur_markets() -> list[str]:
+    global _MARKETS_CACHE
+    if _MARKETS_CACHE:
+        return _MARKETS_CACHE
+    try:
+        raw = _fetch_json("https://api.bitvavo.com/v2/markets", timeout=12)
+        markets = []
+        for item in raw:
+            m = str(item.get("market", "")).upper()
+            status = str(item.get("status", "")).lower()
+            if m.endswith("-EUR") and "SHIB" not in m and status in ("trading", ""):
+                markets.append(m)
+        markets = sorted(set(markets))
+        if markets:
+            # Zet hoofdmunten vooraan
+            prioritized = [m for m in DEFAULT_MARKETS if m in markets]
+            rest = [m for m in markets if m not in prioritized]
+            _MARKETS_CACHE = prioritized + rest
+            return _MARKETS_CACHE
+    except Exception:
+        pass
+    return DEFAULT_MARKETS
+
+
+def _is_allowed_market(market: str) -> bool:
+    m = market.upper()
+    if "SHIB" in m or not m.endswith("-EUR"):
+        return False
+    return m in _get_all_eur_markets()
+
+
 def _get_candles(market: str, interval: str, limit: int = 120):
     for fn_name in ("get_candles", "fetch_candles", "_candles", "_get_candles"):
         fn = getattr(engine, fn_name, None)
@@ -58,10 +96,7 @@ def _get_candles(market: str, interval: str, limit: int = 120):
                 pass
 
     iv = "4h" if interval == "4h" else "15m"
-    url = f"https://api.bitvavo.com/v2/{market}/candles?interval={iv}&limit={limit}"
-    req = urllib.request.Request(url, headers={"User-Agent": "BitvavoTradingEngine/1.0"})
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        raw = json.loads(resp.read().decode("utf-8"))
+    raw = _fetch_json(f"https://api.bitvavo.com/v2/{market}/candles?interval={iv}&limit={limit}", timeout=12)
     rows = list(reversed(raw))
     return [
         {
@@ -74,6 +109,12 @@ def _get_candles(market: str, interval: str, limit: int = 120):
         }
         for r in rows
     ]
+
+
+@app.get("/api/markets")
+async def api_markets():
+    markets = await asyncio.to_thread(_get_all_eur_markets)
+    return {"markets": markets, "count": len(markets)}
 
 
 @app.get("/api/status")
@@ -91,8 +132,8 @@ async def scan():
 @app.post("/api/buy/{market}")
 async def manual_buy(market: str):
     m = market.upper()
-    if "SHIB" in m or m not in ALLOWED_MARKETS:
-        raise HTTPException(400, "Markt niet toegestaan of SHIB-EUR uitgesloten")
+    if not _is_allowed_market(m):
+        raise HTTPException(400, f"Markt {m} niet toegestaan of SHIB-EUR uitgesloten")
     for fn_name in ("manual_buy", "buy_market", "open_manual_position", "enter_trade"):
         fn = getattr(engine, fn_name, None)
         if callable(fn):
@@ -121,7 +162,7 @@ async def manual_sell(market: str):
 @app.get("/api/candles")
 async def api_candles(market: str = "BTC-EUR", interval: str = "15m"):
     m = market.upper()
-    if "SHIB" in m or m not in ALLOWED_MARKETS:
+    if not _is_allowed_market(m):
         raise HTTPException(400, "Ongeldige of uitgesloten markt")
     iv = "4h" if interval == "4h" else "15m"
     try:
@@ -213,6 +254,7 @@ button.buy{background:#196f3d}button.sell{background:#8b2635}.actions{display:fl
 .spin{display:inline-block;width:14px;height:14px;border:2px solid #fff4;border-top-color:#fff;border-radius:50%;animation:sp .8s linear infinite;vertical-align:-2px;margin-right:6px}
 @keyframes sp{to{transform:rotate(360deg)}}button:disabled{opacity:.65;cursor:not-allowed}
 .badge{background:#2a3244;border-radius:6px;padding:2px 8px;font-size:12px}pre{white-space:pre-wrap;font-size:11px;color:#8b95a7;margin:0}
+select.quick{background:#0f1218;color:#e8ecf2;border:1px solid #2a3244;border-radius:8px;padding:6px 8px;font-size:13px;flex:1}
 </style></head><body>
 <div class="nav"><a class="active" href="/">Dashboard</a><a href="/grafieken">Grafieken</a></div>
 <h1>Bitvavo Trading Engine <span class="badge" id="mode"></span></h1>
@@ -222,6 +264,8 @@ button.buy{background:#196f3d}button.sell{background:#8b2635}.actions{display:fl
 <div class="card"><div class="sub">Resultaat vandaag</div><div class="big" id="day">-</div><div class="sub" id="cash"></div></div></div>
 <button id="scanbtn" onclick="scan()">Nu scannen</button><div id="banner"></div>
 <h2>Markten</h2><div class="card" id="sig"></div>
+<div class="card"><div class="sub" style="margin-bottom:6px">Alle EUR-munten op Bitvavo (handmatig kopen)</div>
+<div class="actions"><select class="quick" id="allBuyCoin"><option value="BTC-EUR">BTC-EUR</option></select><button class="mini buy" onclick="buyCoin($('allBuyCoin').value)">Koop</button></div></div>
 <h2>Open posities</h2><div class="card" id="open"></div>
 <h2>Gesloten trades</h2><div class="card" id="closed"></div>
 <h2>AI-onderzoeker</h2><div class="card"><div class="sub" id="ai"></div>
@@ -240,23 +284,27 @@ bn.className='ok';bn.innerHTML='<b>Scan voltooid</b> om '+new Date().toLocaleTim
 catch(e){bn.className='err';bn.textContent='Scan mislukt: '+e.message}
 b.disabled=false;b.textContent='Nu scannen';load()}
 async function approve(v){if(confirm('Strategie v'+v+' activeren?')){await fetch('/api/approve/'+v,{method:'POST'});load()}}
-async function load(){try{const s=await (await fetch('/api/status')).json();
+async function loadMarketsList(){try{const m=await (await fetch('/api/markets')).json();
+if(Array.isArray(m.markets)&&m.markets.length){$('allBuyCoin').innerHTML=m.markets.map(x=>`<option value="${x}">${x}</option>`).join('')}}catch(e){}}
+async function load(){try{const r=await fetch('/api/status');const s=await r.json();
+if(!r.ok){$('scan').textContent='Statusfout: '+(s.detail||r.status);return}
 $('mode').textContent=s.mode==='paper'?'PAPER':'LIVE';
 $('scan').textContent='Laatste scan: '+(s.last_scan?new Date(s.last_scan).toLocaleTimeString('nl-NL'):'nog niet')+' · strategie v'+s.active_version;
 $('halt').innerHTML=s.halted?'<div class="card warn">Daglimiet van -'+s.max_daily_loss_pct+'% bereikt: handel gestopt tot morgen.</div>':'';
 $('eq').textContent=eur(s.equity);$('tot').innerHTML='<span class="'+cl(s.pnl_total_pct)+'">'+pc(s.pnl_total_pct)+'</span> sinds start ('+eur(s.start_capital)+')';
 $('day').innerHTML='<span class="'+cl(s.pnl_today_pct)+'">'+pc(s.pnl_today_pct)+'</span>';$('cash').textContent='Beschikbaar '+eur(s.cash);
-$('sig').innerHTML=Object.entries(s.signals).filter(([m])=>!m.includes('SHIB')).map(([m,x])=>x.error?`<div class="row"><span>${m}</span><span class="down">fout</span></div>`:
-`<div class="row"><span>${m}${x.regime?`<span class="reg ${x.regime}">${x.regime}</span>`:''}<br><span class="sub">RSI ${x.rsi}${x.adx!=null?' · ADX '+x.adx:''}${x.reason?' · '+esc(x.reason):''}</span></span><div class="actions"><span>${eur(x.price)} <span class="tag ${x.signal=='KOOP'?'up':''}">${x.signal}</span></span><button class="mini buy" onclick="buyCoin('${m}')">Koop</button></div></div>`).join('')||'<div class="sub">Wacht op eerste scan…</div>';
-$('open').innerHTML=s.open_trades.map(t=>{const p=(s.signals[t.market]||{}).price||t.entry_price,pl=(p-t.entry_price)*t.qty;
+const sigs=Object.entries(s.signals||{}).filter(([m])=>!m.includes('SHIB'));
+$('sig').innerHTML=sigs.map(([m,x])=>x.error?`<div class="row"><span>${m}</span><span class="down">fout</span></div>`:
+`<div class="row"><span>${m}${x.regime?`<span class="reg ${x.regime}">${x.regime}</span>`:''}<br><span class="sub">RSI ${x.rsi}${x.adx!=null?' · ADX '+x.adx:''}${x.reason?' · '+esc(x.reason):''}</span></span><div class="actions"><span>${eur(x.price)} <span class="tag ${x.signal=='KOOP'?'up':''}">${x.signal}</span></span><button class="mini buy" onclick="buyCoin('${m}')">Koop</button></div></div>`).join('')||'<div class="sub">Nog geen marktdata ontvangen — tik op Nu scannen of check de log hieronder.</div>';
+$('open').innerHTML=(s.open_trades||[]).map(t=>{const p=((s.signals||{})[t.market]||{}).price||t.entry_price,pl=(p-t.entry_price)*t.qty;
 return `<div class="row"><span>${t.market}<br><span class="sub">instap ${eur(t.entry_price)} · stop ${eur(t.stop_price||t.stop)}${t.regime?' · '+t.regime:''}</span></span><div class="actions"><span class="${cl(pl)}">${eur(pl)}</span><button class="mini sell" onclick="sellCoin('${t.market}')">Verkoop</button></div></div>`}).join('')||'<div class="sub">Geen open posities</div>';
-$('closed').innerHTML=s.closed_trades.slice(0,8).map(t=>`<div class="row"><span>${t.market}<br><span class="sub">${esc(t.reason||'')}</span></span><span class="${cl(t.pnl_eur)}">${eur(t.pnl_eur)}</span></div>`).join('')||'<div class="sub">Nog geen trades</div>';
+$('closed').innerHTML=(s.closed_trades||[]).slice(0,8).map(t=>`<div class="row"><span>${t.market}<br><span class="sub">${esc(t.reason||'')}</span></span><span class="${cl(t.pnl_eur)}">${eur(t.pnl_eur)}</span></div>`).join('')||'<div class="sub">Nog geen trades</div>';
 $('ai').textContent=s.gemini_configured?'Gemini voorstellen worden nooit automatisch geactiveerd.':'GEMINI_API_KEY ontbreekt: stel deze in bij de variabelen.';
-$('strats').innerHTML=s.strategies.filter(x=>x.status!=='retired').map(x=>{const bt=x.backtest&&x.backtest.candidate,o=bt?bt.out_of_sample:null,i=bt?bt.in_sample:null;
+$('strats').innerHTML=(s.strategies||[]).filter(x=>x.status!=='retired').map(x=>{const bt=x.backtest&&x.backtest.candidate,o=bt?bt.out_of_sample:null,i=bt?bt.in_sample:null;
 const m=q=>q?`${q.trades} trades · winrate ${q.win_rate}% · maxDD ${q.max_dd_pct}% · PF ${q.profit_factor==null?'n.v.t.':q.profit_factor} · netto €${q.net_pnl_eur}`:'';
 return `<div class="row"><span>${esc(x.label||'v'+x.version)} <span class="tag">${x.status}</span><br><span class="sub">${esc(x.rationale||'')}${o?'<br>Out-of-sample: '+m(o)+(o.trades<10?' (weinig data)':'')+'<br>In-sample: '+m(i):''}</span></span>${x.status==='candidate'?`<button style="width:auto;margin:0;padding:8px 12px" onclick="approve(${x.version})">Goedkeuren</button>`:''}</div>`}).join('');
-$('log').textContent=s.log.slice().reverse().join('\n')}catch(e){}}
-load();setInterval(load,15000);
+$('log').textContent=(s.log||[]).slice().reverse().join('\n')}catch(e){$('scan').textContent='Verbindingsfout bij laden status: '+e.message}}
+loadMarketsList();load();setInterval(load,15000);
 </script></body></html>"""
 
 CHARTS_PAGE = """<!doctype html><html lang="nl"><head><meta charset="utf-8">
@@ -273,19 +321,14 @@ h1{font-size:18px;margin:6px 0}.sub{color:#8b95a7;font-size:12px}
 .nav a{text-decoration:none;color:#cfd6e4;background:#181d27;padding:8px 14px;border-radius:10px;font-size:14px;font-weight:600}
 .nav a.active{background:#2f6bff;color:#fff}.card{background:#181d27;border-radius:12px;padding:12px;margin-bottom:10px}
 .controls{display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap}
-select{background:#181d27;color:#e8ecf2;border:1px solid #2a3244;border-radius:10px;padding:8px 12px;font-size:14px}
+select{background:#181d27;color:#e8ecf2;border:1px solid #2a3244;border-radius:10px;padding:8px 12px;font-size:14px;max-width:100%}
 button.ivbtn{width:auto;margin:0;padding:8px 14px;font-size:13px;background:#181d27;color:#cfd6e4;border:1px solid #2a3244;border-radius:10px;cursor:pointer}
 button.ivbtn.active{background:#2f6bff;color:#fff;border-color:#2f6bff}
 </style></head><body>
 <div class="nav"><a href="/">Dashboard</a><a class="active" href="/grafieken">Grafieken</a></div>
 <h1>Grafieken &amp; Indicatoren</h1>
 <div class="controls">
-<select id="coin" onchange="drawChart()">
-  <option value="BTC-EUR">BTC-EUR</option>
-  <option value="ETH-EUR">ETH-EUR</option>
-  <option value="SOL-EUR">SOL-EUR</option>
-  <option value="XRP-EUR">XRP-EUR</option>
-</select>
+<select id="coin" onchange="drawChart()"><option value="BTC-EUR">BTC-EUR</option></select>
 <button class="ivbtn active" id="iv15m" onclick="setIv('15m')">15m</button>
 <button class="ivbtn" id="iv4h" onclick="setIv('4h')">4h</button>
 </div>
@@ -304,6 +347,8 @@ function bollinger(closes,p=20,mult=2){return closes.map((_,i)=>{if(i<p-1)return
 const sl=closes.slice(i-p+1,i+1),mean=sl.reduce((a,b)=>a+b,0)/p;
 const sd=Math.sqrt(sl.reduce((a,b)=>a+(b-mean)**2,0)/p);
 return {u:mean+mult*sd,l:mean-mult*sd}})}
+async function initCoins(){try{const m=await (await fetch('/api/markets')).json();
+if(Array.isArray(m.markets)&&m.markets.length){document.getElementById('coin').innerHTML=m.markets.map(x=>`<option value="${x}">${x}</option>`).join('')}}catch(e){}drawChart()}
 async function drawChart(){
 const m=document.getElementById('coin').value;
 const r=await fetch(`/api/candles?market=${encodeURIComponent(m)}&interval=${iv}`);
@@ -335,7 +380,7 @@ rChart=new Chart(document.getElementById('rsiChart'),{type:'line',data:{labels,d
   {label:'RSI 14',data:rVals,borderColor:'#c084fc',pointRadius:0,borderWidth:1.6}
 ]},options:{responsive:true,plugins:{legend:{labels:{color:'#cfd6e4',boxWidth:12}}},scales:{x:{display:false},y:{min:0,max:100,ticks:{color:'#8b95a7'}}}}});
 }
-drawChart();
+initCoins();
 </script></body></html>"""
 
 
