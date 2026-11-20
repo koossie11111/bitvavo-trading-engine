@@ -323,6 +323,48 @@ class TradingEngine:
         return {"params": p, "in_sample": ins, "out_of_sample": oos, "score": oos["return_pct"] + oos["max_dd_pct"] * 0.5}
 
     # ---------- AI research ----------
+    @staticmethod
+    def _is_overloaded(e):
+        code = getattr(e, "code", None) or getattr(e, "status_code", None)
+        msg = str(e).lower()
+        return code in (429, 503) or any(x in msg for x in ("503", "unavailable", "high demand", "overloaded"))
+
+    @staticmethod
+    def _fallback_models(client, primary):
+        """Other flash/pro text models from the API list, newest-looking first."""
+        names = []
+        try:
+            for m in client.models.list():
+                n = (m.name or "").replace("models/", "")
+                actions = getattr(m, "supported_actions", None) or []
+                if n.startswith("gemini") and n != primary and (not actions or "generateContent" in actions) \
+                        and not any(x in n for x in ("embedding", "image", "tts", "live", "audio", "vision", "exp", "thinking")):
+                    names.append(n)
+        except Exception:
+            pass
+        names.sort(key=lambda n: ("flash" not in n, "lite" in n, n), reverse=False)
+        return names[:2]
+
+    def _generate_with_retry(self, client, model, prompt, attempts=3):
+        """Retry on 503/overload with backoff, then try other available models."""
+        last = None
+        for name in [model, None]:
+            candidates = [name] if name else self._fallback_models(client, model)
+            for cand in candidates:
+                for i in range(attempts):
+                    try:
+                        return client.models.generate_content(model=cand, contents=prompt), cand
+                    except Exception as e:
+                        last = e
+                        if not self._is_overloaded(e):
+                            if name:  # e.g. 404 on the primary: go straight to fallbacks
+                                break
+                            raise
+                        self._say(f"Gemini {cand} overbelast (poging {i + 1}/{attempts})")
+                        if i < attempts - 1:
+                            time.sleep(2 ** i)
+        raise last
+
     def propose_ai_improvement(self):
         key = os.getenv("GEMINI_API_KEY")
         if not key:
@@ -339,7 +381,7 @@ class TradingEngine:
             f"Recent closed trades: {json.dumps(recent)}. Propose ONE improved parameter set. "
             'Reply with JSON only: {"params": {...all keys...}, "rationale": "short Dutch explanation"}.')
         client = genai.Client(api_key=key)
-        resp = client.models.generate_content(model="gemini-3.8-flash", contents=prompt)
+        resp, used_model = self._generate_with_retry(client, "gemini-3.8-flash", prompt)
         text = (resp.text or "").strip().strip("`")
         if text.startswith("json"):
             text = text[4:]
@@ -349,7 +391,7 @@ class TradingEngine:
         with self.lock, self._conn() as c:
             cur_ = c.execute(
                 "INSERT INTO strategies(params,status,source,score,backtest,rationale,created_at) VALUES(?,?,?,?,?,?,?)",
-                (json.dumps(bt["params"]), "candidate", "gemini-3.8-flash", bt["score"],
+                (json.dumps(bt["params"]), "candidate", used_model, bt["score"],
                  json.dumps({"candidate": bt, "baseline": base}), str(data.get("rationale", ""))[:500], now_iso()))
             version = cur_.lastrowid
         self._say(f"AI kandidaat v{version} (OOS {bt['out_of_sample']['return_pct']}%) wacht op goedkeuring")
