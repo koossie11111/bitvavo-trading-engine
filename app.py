@@ -224,7 +224,7 @@ def health():
     return {"ok": True}
 
 
-PAGE = """<!doctype html><html lang="nl"><head><meta charset="utf-8">
+PAGE = r"""<!doctype html><html lang="nl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#0f1218">
 <link rel="manifest" href="/manifest.json">
@@ -253,7 +253,8 @@ button.buy{background:#196f3d}button.sell{background:#8b2635}.actions{display:fl
 .spin{display:inline-block;width:14px;height:14px;border:2px solid #fff4;border-top-color:#fff;border-radius:50%;animation:sp .8s linear infinite;vertical-align:-2px;margin-right:6px}
 @keyframes sp{to{transform:rotate(360deg)}}button:disabled{opacity:.65;cursor:not-allowed}
 .badge{background:#2a3244;border-radius:6px;padding:2px 8px;font-size:12px}pre{white-space:pre-wrap;font-size:11px;color:#8b95a7;margin:0}
-select.quick{background:#0f1218;color:#e8ecf2;border:1px solid #2a3244;border-radius:8px;padding:6px 8px;font-size:13px;flex:1}
+input.search{width:100%;background:#0f1218;color:#e8ecf2;border:1px solid #2a3244;border-radius:8px;padding:8px 10px;font-size:13px;margin-bottom:8px}
+.scroll{max-height:360px;overflow-y:auto}
 </style></head><body>
 <div class="nav"><a class="active" href="/">Dashboard</a><a href="/grafieken">Grafieken</a></div>
 <h1>Bitvavo Trading Engine <span class="badge" id="mode">LADEN</span></h1>
@@ -262,9 +263,11 @@ select.quick{background:#0f1218;color:#e8ecf2;border:1px solid #2a3244;border-ra
 <div class="card"><div class="sub">Totaal vermogen</div><div class="big" id="eq">-</div><div class="sub" id="tot"></div></div>
 <div class="card"><div class="sub">Resultaat vandaag</div><div class="big" id="day">-</div><div class="sub" id="cash"></div></div></div>
 <button id="scanbtn" onclick="scan()">Nu scannen</button><div id="banner"></div>
-<h2>Markten</h2><div class="card" id="sig"><span class="sub">Markten laden…</span></div>
-<div class="card"><div class="sub" style="margin-bottom:6px">Alle EUR-munten op Bitvavo (handmatig kopen)</div>
-<div class="actions"><select class="quick" id="allBuyCoin"><option value="BTC-EUR">BTC-EUR</option></select><button class="mini buy" onclick="buyCoin($('allBuyCoin').value)">Koop</button></div></div>
+<h2>Markten (<span id="mktCount">0</span> EUR-paren)</h2>
+<div class="card">
+<input class="search" id="mktFilter" placeholder="Zoek munt (bijv. BTC, ETH, ADA, LINK)…" oninput="renderMarkets()">
+<div class="scroll" id="sig"><span class="sub">Markten laden…</span></div>
+</div>
 <h2>Open posities</h2><div class="card" id="open"><span class="sub">Geen open posities</span></div>
 <h2>Gesloten trades</h2><div class="card" id="closed"><span class="sub">Nog geen trades</span></div>
 <h2>AI-onderzoeker</h2><div class="card"><div class="sub" id="ai"></div>
@@ -277,18 +280,45 @@ const eur=v=>'€'+num(v).toFixed(2);
 const pc=v=>(num(v)>=0?'+':'')+num(v).toFixed(2)+'%';
 const cl=v=>num(v)>=0?'up':'down';
 const esc=s=>String(s==null?'':s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+let allMarkets=['BTC-EUR','ETH-EUR','SOL-EUR','XRP-EUR'];
+let lastSignals={};
+
 async function act(u){try{const r=await fetch(u,{method:'POST'});const d=await r.json();if(!r.ok)alert(d.detail||'Fout');else if(d.detail)alert(d.detail)}catch(e){alert(e)}load()}
 async function buyCoin(m){if(confirm('Handmatige KOOP-order plaatsen voor '+m+'?'))await act('/api/buy/'+encodeURIComponent(m))}
 async function sellCoin(m){if(confirm('Open positie voor '+m+' nu VERKOPEN / sluiten?'))await act('/api/sell/'+encodeURIComponent(m))}
+
 async function scan(){const b=$('scanbtn'),bn=$('banner');b.disabled=true;b.innerHTML='<span class="spin"></span>Scannen…';
 bn.className='busy';bn.textContent='Scan bezig: candles ophalen en regime bepalen…';
 try{const r=await fetch('/api/scan',{method:'POST'});const s=await r.json();if(!r.ok)throw new Error(s.detail||r.status);
 bn.className='ok';bn.innerHTML='<b>Scan voltooid</b> om '+new Date().toLocaleTimeString('nl-NL')+'<pre>'+esc((s.scan_log||[]).join('\n'))+'</pre>'}
 catch(e){bn.className='err';bn.textContent='Scan mislukt: '+e.message}
 b.disabled=false;b.textContent='Nu scannen';load()}
+
 async function approve(v){if(confirm('Strategie v'+v+' activeren?')){await fetch('/api/approve/'+v,{method:'POST'});load()}}
-async function loadMarketsList(){try{const r=await fetch('/api/markets');const m=await r.json();
-if(Array.isArray(m.markets)&&m.markets.length){$('allBuyCoin').innerHTML=m.markets.map(x=>`<option value="${x}">${x}</option>`).join('')}}catch(e){}}
+
+function renderMarkets(){
+const q=($('mktFilter').value||'').trim().toUpperCase();
+const merged=Array.from(new Set([...Object.keys(lastSignals),...allMarkets])).filter(m=>!m.includes('SHIB'));
+const filtered=q?merged.filter(m=>m.includes(q)):merged;
+$('mktCount').textContent=filtered.length;
+$('sig').innerHTML=filtered.map(m=>{
+const x=lastSignals[m];
+if(x&&x.error)return `<div class="row"><span>${esc(m)}</span><div class="actions"><span class="down">fout</span><button class="mini buy" onclick="buyCoin('${esc(m)}')">Koop</button></div></div>`;
+if(x){
+return `<div class="row"><span>${esc(m)}${x.regime?`<span class="reg ${esc(x.regime)}">${esc(x.regime)}</span>`:''}<br><span class="sub">RSI ${x.rsi!=null?x.rsi:'-'}${x.adx!=null?' · ADX '+x.adx:''}${x.reason?' · '+esc(x.reason):''}</span></span><div class="actions"><span>${eur(x.price)} <span class="tag ${x.signal=='KOOP'?'up':''}">${esc(x.signal||'-')}</span></span><button class="mini buy" onclick="buyCoin('${esc(m)}')">Koop</button></div></div>`;
+}
+return `<div class="row"><span>${esc(m)}<br><span class="sub">Bitvavo EUR-markt</span></span><div class="actions"><a class="tag" style="text-decoration:none;color:#cfd6e4" href="/grafieken">Grafiek</a><button class="mini buy" onclick="buyCoin('${esc(m)}')">Koop</button></div></div>`;
+}).join('')||'<div class="sub">Geen munten gevonden</div>';
+}
+
+async function loadMarketsList(){
+try{
+const r=await fetch('/api/markets?_='+Date.now());
+const m=await r.json();
+if(Array.isArray(m.markets)&&m.markets.length){allMarkets=m.markets;renderMarkets()}
+}catch(e){}
+}
+
 async function load(){
 try{
 const r=await fetch('/api/status?_='+Date.now(),{cache:'no-store'});
@@ -301,11 +331,10 @@ $('eq').textContent=eur(s.equity);
 $('tot').innerHTML='<span class="'+cl(s.pnl_total_pct)+'">'+pc(s.pnl_total_pct)+'</span> sinds start ('+eur(s.start_capital)+')';
 $('day').innerHTML='<span class="'+cl(s.pnl_today_pct)+'">'+pc(s.pnl_today_pct)+'</span>';
 $('cash').textContent='Beschikbaar '+eur(s.cash);
-const sigs=Object.entries(s.signals||{}).filter(([m])=>!String(m).includes('SHIB'));
-$('sig').innerHTML=sigs.map(([m,x])=>x&&x.error?`<div class="row"><span>${esc(m)}</span><span class="down">fout</span></div>`:
-`<div class="row"><span>${esc(m)}${x&&x.regime?`<span class="reg ${esc(x.regime)}">${esc(x.regime)}</span>`:''}<br><span class="sub">RSI ${x&&x.rsi!=null?x.rsi:'-'}${x&&x.adx!=null?' · ADX '+x.adx:''}${x&&x.reason?' · '+esc(x.reason):''}</span></span><div class="actions"><span>${eur(x&&x.price)} <span class="tag ${(x&&x.signal)=='KOOP'?'up':''}">${esc((x&&x.signal)||'-')}</span></span><button class="mini buy" onclick="buyCoin('${esc(m)}')">Koop</button></div></div>`).join('')||'<div class="sub">Nog geen marktdata ontvangen — tik op Nu scannen.</div>';
+lastSignals=s.signals||{};
+renderMarkets();
 const opens=Array.isArray(s.open_trades)?s.open_trades:[];
-$('open').innerHTML=opens.map(t=>{const p=((s.signals||{})[t.market]||{}).price??t.entry_price;const pl=(num(p)-num(t.entry_price))*num(t.qty);
+$('open').innerHTML=opens.map(t=>{const p=(lastSignals[t.market]||{}).price??t.entry_price;const pl=(num(p)-num(t.entry_price))*num(t.qty);
 return `<div class="row"><span>${esc(t.market)}<br><span class="sub">instap ${eur(t.entry_price)} · stop ${eur(t.stop_price??t.stop)}${t.regime?' · '+esc(t.regime):''}</span></span><div class="actions"><span class="${cl(pl)}">${eur(pl)}</span><button class="mini sell" onclick="sellCoin('${esc(t.market)}')">Verkoop</button></div></div>`}).join('')||'<div class="sub">Geen open posities</div>';
 const closed=Array.isArray(s.closed_trades)?s.closed_trades:[];
 $('closed').innerHTML=closed.slice(0,8).map(t=>`<div class="row"><span>${esc(t.market)}<br><span class="sub">${esc(t.reason||'')}</span></span><span class="${cl(t.pnl_eur)}">${eur(t.pnl_eur)}</span></div>`).join('')||'<div class="sub">Nog geen trades</div>';
@@ -318,10 +347,10 @@ const logs=Array.isArray(s.log)?s.log:[];
 $('log').textContent=logs.slice().reverse().join('\n');
 }catch(e){$('scan').textContent='Fout bij ophalen status: '+e.message}
 }
-loadMarketsList();load();setInterval(load,15000);
+renderMarkets();loadMarketsList();load();setInterval(load,15000);
 </script></body></html>"""
 
-CHARTS_PAGE = """<!doctype html><html lang="nl"><head><meta charset="utf-8">
+CHARTS_PAGE = r"""<!doctype html><html lang="nl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#0f1218">
 <link rel="manifest" href="/manifest.json">
