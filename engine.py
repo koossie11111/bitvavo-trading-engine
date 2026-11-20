@@ -339,7 +339,7 @@ class TradingEngine:
             f"Recent closed trades: {json.dumps(recent)}. Propose ONE improved parameter set. "
             'Reply with JSON only: {"params": {...all keys...}, "rationale": "short Dutch explanation"}.')
         client = genai.Client(api_key=key)
-        resp = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
+        resp = client.models.generate_content(model="gemini-3.8-flash", contents=prompt)
         text = (resp.text or "").strip().strip("`")
         if text.startswith("json"):
             text = text[4:]
@@ -349,7 +349,7 @@ class TradingEngine:
         with self.lock, self._conn() as c:
             cur_ = c.execute(
                 "INSERT INTO strategies(params,status,source,score,backtest,rationale,created_at) VALUES(?,?,?,?,?,?,?)",
-                (json.dumps(bt["params"]), "candidate", "gemini-2.5-flash", bt["score"],
+                (json.dumps(bt["params"]), "candidate", "gemini-3.8-flash", bt["score"],
                  json.dumps({"candidate": bt, "baseline": base}), str(data.get("rationale", ""))[:500], now_iso()))
             version = cur_.lastrowid
         self._say(f"AI kandidaat v{version} (OOS {bt['out_of_sample']['return_pct']}%) wacht op goedkeuring")
