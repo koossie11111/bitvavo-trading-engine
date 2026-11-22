@@ -1,4 +1,4 @@
-"""FastAPI dashboard & API with server-side session auth, brute-force protection and CSRF."""
+"""FastAPI dashboard & API with session auth, brute-force protection, CSRF and full UI."""
 from collections import defaultdict, deque
 import hashlib
 import hmac
@@ -9,7 +9,7 @@ import time
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
 from engine import TradingEngine
@@ -19,8 +19,8 @@ engine = TradingEngine()
 
 # ---------- security configuration ----------
 MAX_FAILED_ATTEMPTS = 5
-WINDOW_SECONDS = 900  # 15 minutes
-LOCKOUT_SECONDS = 900  # 15 minutes
+WINDOW_SECONDS = 900       # 15 minutes
+LOCKOUT_SECONDS = 900      # 15 minutes
 SESSION_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
 
 _failed_attempts: dict[str, deque[float]] = defaultdict(deque)
@@ -126,7 +126,6 @@ def _require_csrf(request: Request, sess: dict[str, Any]) -> None:
         raise HTTPException(status_code=403, detail="Ongeldig of ontbrekend CSRF-token.")
 
 
-# ---------- models ----------
 class LoginRequest(BaseModel):
     password: str
 
@@ -135,7 +134,6 @@ class MarketRequest(BaseModel):
     market: str
 
 
-# ---------- login HTML ----------
 LOGIN_HTML = """<!doctype html>
 <html lang="nl">
 <head>
@@ -207,7 +205,472 @@ LOGIN_HTML = """<!doctype html>
 """
 
 
-# ---------- health & auth routes ----------
+DASHBOARD_HTML = """<!doctype html>
+<html lang="nl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Bitvavo Trading Engine</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <style>
+    :root {
+      --bg: #0d1117; --card: #161b22; --card2: #1c2128; --border: #30363d;
+      --text: #e6edf3; --muted: #8b949e; --green: #2ea043; --red: #da3633; --blue: #1f6feb;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; background: var(--bg); color: var(--text);
+      font-family: system-ui, -apple-system, sans-serif; padding: 20px;
+    }
+    .wrap { max-width: 1080px; margin: 0 auto; }
+    .topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+    .tabs { display: flex; gap: 8px; }
+    .tab-btn {
+      padding: 8px 14px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--card); color: var(--text); cursor: pointer; font-weight: 600;
+    }
+    .tab-btn.active { background: var(--blue); border-color: var(--blue); color: #fff; }
+    .badge {
+      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem;
+      font-weight: 700; background: #21262d; border: 1px solid var(--border); margin-left: 8px;
+    }
+    .sub { color: var(--muted); font-size: 0.88rem; margin-bottom: 16px; }
+    .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; margin-bottom: 16px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+    .label { color: var(--muted); font-size: 0.85rem; margin-bottom: 6px; }
+    .big { font-size: 1.75rem; font-weight: 700; }
+    .pos { color: #3fb950; }
+    .neg { color: #f85149; }
+    .btn-primary {
+      width: 100%; padding: 12px 16px; border: 0; border-radius: 10px;
+      background: var(--blue); color: #fff; font-weight: 700; font-size: 1rem; cursor: pointer;
+    }
+    .btn-primary:disabled { opacity: 0.65; cursor: not-allowed; }
+    .btn-buy {
+      padding: 6px 12px; border: 0; border-radius: 7px; background: var(--green);
+      color: #fff; font-weight: 600; cursor: pointer;
+    }
+    .btn-sell {
+      padding: 6px 12px; border: 0; border-radius: 7px; background: var(--red);
+      color: #fff; font-weight: 600; cursor: pointer;
+    }
+    .btn-ghost {
+      padding: 6px 12px; border: 1px solid var(--border); border-radius: 7px;
+      background: var(--card2); color: var(--text); font-weight: 600; cursor: pointer;
+    }
+    .banner-err {
+      background: rgba(218,54,51,0.16); border: 1px solid rgba(248,81,73,0.45);
+      color: #ffa198; padding: 10px 14px; border-radius: 10px; margin-bottom: 14px; display: none;
+    }
+    .search {
+      width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--bg); color: var(--text); margin-bottom: 12px;
+    }
+    .scroll-list { max-height: 360px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+    .row-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      background: var(--card2); border: 1px solid rgba(255,255,255,0.04);
+      border-radius: 8px; padding: 10px 12px;
+    }
+    .row-title { font-weight: 700; }
+    .row-sub { color: var(--muted); font-size: 0.82rem; margin-top: 2px; }
+    .actions { display: flex; align-items: center; gap: 8px; }
+    pre.logbox {
+      margin: 0; white-space: pre-wrap; word-break: break-word;
+      color: var(--muted); font-size: 0.8rem; max-height: 220px; overflow-y: auto;
+    }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="tabs">
+      <button class="tab-btn active" id="tabDash" onclick="showTab('dash')">Dashboard</button>
+      <button class="tab-btn" id="tabCharts" onclick="showTab('charts')">Grafieken</button>
+    </div>
+    <button class="btn-ghost" onclick="logout()">Uitloggen</button>
+  </div>
+
+  <div id="dashView">
+    <div style="display:flex; align-items:center;">
+      <h1 style="margin:0; font-size:1.5rem;">Bitvavo Trading Engine</h1>
+      <span class="badge" id="modeBadge">LADEN</span>
+    </div>
+    <div class="sub" id="metaLine">Laatste scan: laden...</div>
+
+    <div class="grid2">
+      <div class="card" style="margin:0;">
+        <div class="label">Totaal vermogen</div>
+        <div class="big" id="equityVal">-</div>
+        <div class="row-sub" id="totalPnlSub">-</div>
+      </div>
+      <div class="card" style="margin:0;">
+        <div class="label">Resultaat vandaag</div>
+        <div class="big" id="todayPnlVal">-</div>
+        <div class="row-sub" id="cashSub">-</div>
+      </div>
+    </div>
+
+    <div style="margin: 14px 0;">
+      <button class="btn-primary" id="scanBtn" onclick="triggerScan()">Nu scannen</button>
+    </div>
+    <div class="banner-err" id="errBanner"></div>
+
+    <div class="card">
+      <div class="label" id="marketsTitle">MARKTEN</div>
+      <input class="search" id="searchInput" placeholder="Zoek munt (bijv. BTC, ETH, ADA, LINK)..." oninput="renderMarkets()" />
+      <div class="scroll-list" id="marketsList"></div>
+    </div>
+
+    <div class="card">
+      <div class="label">OPEN POSITIES</div>
+      <div id="openPositionsList"></div>
+    </div>
+
+    <div class="card">
+      <div class="label">GESLOTEN TRADES</div>
+      <div id="closedTradesList"></div>
+    </div>
+
+    <div class="card">
+      <div class="label">AI-ONDERZOEKER</div>
+      <div class="row-sub" style="margin-bottom:10px;">Gemini voorstellen worden nooit automatisch geactiveerd.</div>
+      <button class="btn-ghost" style="width:100%; padding:10px; margin-bottom:12px;" id="aiBtn" onclick="proposeAi()">Nieuwe strategie laten voorstellen</button>
+      <div id="strategiesList"></div>
+    </div>
+
+    <div class="card">
+      <div class="label">LOG</div>
+      <pre class="logbox" id="logBox"></pre>
+    </div>
+  </div>
+
+  <div id="chartsView" class="hidden">
+    <div class="card">
+      <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; margin-bottom:12px;">
+        <div class="label" style="margin:0;">KOERSGRAFIEK (15M)</div>
+        <div style="display:flex; gap:8px;">
+          <select class="btn-ghost" id="chartMarket" onchange="loadChart()"></select>
+          <button class="btn-ghost" onclick="loadChart()">Vernieuwen</button>
+        </div>
+      </div>
+      <canvas id="priceChart" height="110"></canvas>
+    </div>
+  </div>
+</div>
+
+<script>
+let state = null;
+let chartInstance = null;
+
+function getCsrf() {
+  return (state && state.csrf_token) || sessionStorage.getItem("bte_csrf") || "";
+}
+
+async function apiPost(url, bodyObj = null) {
+  const opts = {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-CSRF-Token": getCsrf()
+    }
+  };
+  if (bodyObj !== null) opts.body = JSON.stringify(bodyObj);
+  const res = await fetch(url, opts);
+  if (res.status === 401) {
+    window.location.reload();
+    throw new Error("Sessie verlopen");
+  }
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.detail || "Verzoek mislukt");
+  return data;
+}
+
+function showError(msg) {
+  const el = document.getElementById("errBanner");
+  if (!msg) {
+    el.style.display = "none";
+    el.textContent = "";
+    return;
+  }
+  el.style.display = "block";
+  el.textContent = msg;
+}
+
+function showTab(tab) {
+  const isDash = tab === "dash";
+  document.getElementById("dashView").classList.toggle("hidden", !isDash);
+  document.getElementById("chartsView").classList.toggle("hidden", isDash);
+  document.getElementById("tabDash").classList.toggle("active", isDash);
+  document.getElementById("tabCharts").classList.toggle("active", !isDash);
+  if (!isDash) {
+    populateChartSelect();
+    loadChart();
+  }
+}
+
+async function refreshStatus() {
+  try {
+    const res = await fetch("/api/status?_=" + Date.now());
+    if (res.status === 401) {
+      window.location.reload();
+      return;
+    }
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Statusfout");
+    state = data;
+    if (data.csrf_token) sessionStorage.setItem("bte_csrf", data.csrf_token);
+    renderAll();
+  } catch (err) {
+    showError("Fout bij ophalen status: " + err.message);
+  }
+}
+
+function fmtEur(v) {
+  const n = Number(v || 0);
+  return "€" + n.toFixed(2);
+}
+
+function renderAll() {
+  if (!state) return;
+  document.getElementById("modeBadge").textContent = (state.mode || "paper").toUpperCase();
+  const scanTxt = state.last_scan ? new Date(state.last_scan).toLocaleTimeString("nl-NL") : "nog niet";
+  document.getElementById("metaLine").textContent = `Laatste scan: ${scanTxt} · strategie v${state.active_version || "-"} (${state.engine || "V2"})`;
+
+  document.getElementById("equityVal").textContent = fmtEur(state.equity);
+  const totPct = Number(state.pnl_total_pct || 0);
+  const totEl = document.getElementById("totalPnlSub");
+  totEl.innerHTML = `<span class="${totPct >= 0 ? "pos" : "neg"}">${totPct >= 0 ? "+" : ""}${totPct.toFixed(2)}%</span> sinds start (${fmtEur(state.start_capital)})`;
+
+  const dayPct = Number(state.pnl_today_pct || 0);
+  const dayEl = document.getElementById("todayPnlVal");
+  dayEl.textContent = `${dayPct >= 0 ? "+" : ""}${dayPct.toFixed(2)}%`;
+  dayEl.className = "big " + (dayPct >= 0 ? "pos" : "neg");
+  document.getElementById("cashSub").textContent = `Beschikbaar ${fmtEur(state.cash)}`;
+
+  renderMarkets();
+  renderOpenPositions();
+  renderClosedTrades();
+  renderStrategies();
+  document.getElementById("logBox").textContent = (state.log || []).join("\\n");
+}
+
+function renderMarkets() {
+  const q = (document.getElementById("searchInput").value || "").trim().toUpperCase();
+  const signals = state.signals || {};
+  const list = Object.keys(signals).length ? Object.keys(signals) : (state.markets || []);
+  const filtered = list.filter(m => !q || m.includes(q));
+  document.getElementById("marketsTitle").textContent = `MARKTEN (${list.length} EUR-PAREN)`;
+
+  const container = document.getElementById("marketsList");
+  if (!filtered.length) {
+    container.innerHTML = `<div class="row-sub">Geen markten gevonden.</div>`;
+    return;
+  }
+  container.innerHTML = filtered.slice(0, 120).map(m => {
+    const s = signals[m] || {};
+    const priceStr = s.price !== undefined ? fmtEur(s.price) : "-";
+    const reg = s.regime || "";
+    const detail = [
+      s.rsi !== undefined ? `RSI ${s.rsi}` : "",
+      s.adx !== undefined ? `ADX ${s.adx}` : "",
+      s.reason || ""
+    ].filter(Boolean).join(" · ");
+    return `
+      <div class="row-item">
+        <div>
+          <div class="row-title">${m} ${reg ? `<span class="badge">${reg}</span>` : ""}</div>
+          <div class="row-sub">${detail || "Bitvavo EUR-markt"}</div>
+        </div>
+        <div class="actions">
+          <span style="font-weight:600;">${priceStr}</span>
+          <button class="btn-buy" onclick="buyMarket('${m}')">Koop</button>
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
+function renderOpenPositions() {
+  const open = state.open_trades || [];
+  const signals = state.signals || {};
+  const el = document.getElementById("openPositionsList");
+  if (!open.length) {
+    el.innerHTML = `<div class="row-sub">Geen open posities</div>`;
+    return;
+  }
+  el.innerHTML = open.map(t => {
+    const curPrice = (signals[t.market] && signals[t.market].price) || t.entry_price;
+    const pnl = (curPrice - t.entry_price) * t.qty;
+    const stop = t.stop_price || t.stop;
+    return `
+      <div class="row-item">
+        <div>
+          <div class="row-title">${t.market}</div>
+          <div class="row-sub">instap ${fmtEur(t.entry_price)} · stop ${fmtEur(stop)}${t.regime ? " · " + t.regime : ""}</div>
+        </div>
+        <div class="actions">
+          <span class="${pnl >= 0 ? "pos" : "neg"}" style="font-weight:700;">${fmtEur(pnl)}</span>
+          <button class="btn-sell" onclick="sellMarket('${t.market}')">Verkoop</button>
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
+function renderClosedTrades() {
+  const closed = state.closed_trades || [];
+  const el = document.getElementById("closedTradesList");
+  if (!closed.length) {
+    el.innerHTML = `<div class="row-sub">Nog geen trades</div>`;
+    return;
+  }
+  el.innerHTML = closed.map(t => {
+    const pnl = Number(t.pnl_eur || 0);
+    return `
+      <div class="row-item">
+        <div>
+          <div class="row-title">${t.market}</div>
+          <div class="row-sub">${t.reason || ""}</div>
+        </div>
+        <span class="${pnl >= 0 ? "pos" : "neg"}" style="font-weight:700;">${fmtEur(pnl)}</span>
+      </div>
+    `;
+  }).join("");
+}
+
+function renderStrategies() {
+  const strats = state.strategies || [];
+  const el = document.getElementById("strategiesList");
+  if (!strats.length) {
+    el.innerHTML = `<div class="row-sub">Geen strategieën</div>`;
+    return;
+  }
+  el.innerHTML = strats.map(s => {
+    const bt = s.backtest || {};
+    const cand = bt.candidate || bt;
+    const oos = (cand && cand.out_of_sample) || {};
+    const ins = (cand && cand.in_sample) || {};
+    const canApprove = s.status === "candidate";
+    return `
+      <div class="row-item" style="align-items:flex-start;">
+        <div>
+          <div class="row-title">${s.label || ("v" + s.version)} <span class="badge">${s.status}</span></div>
+          <div class="row-sub">${s.rationale || ""}</div>
+          <div class="row-sub">OOS: ${oos.trades || 0} trades · netto ${fmtEur(oos.net_pnl_eur)} · In-sample: ${ins.trades || 0} trades · netto ${fmtEur(ins.net_pnl_eur)}</div>
+        </div>
+        ${canApprove ? `<button class="btn-primary" style="width:auto;" onclick="approveStrat(${s.version})">Goedkeuren</button>` : ""}
+      </div>
+    `;
+  }).join("");
+}
+
+async function triggerScan() {
+  const btn = document.getElementById("scanBtn");
+  btn.disabled = true;
+  btn.textContent = "Scannen...";
+  showError("");
+  try {
+    await apiPost("/api/scan");
+    await refreshStatus();
+  } catch (err) {
+    showError("Scan mislukt: " + err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Nu scannen";
+  }
+}
+
+async function buyMarket(market) {
+  showError("");
+  try {
+    await apiPost("/api/buy", { market });
+    await refreshStatus();
+  } catch (err) {
+    showError("Koop mislukt: " + err.message);
+  }
+}
+
+async function sellMarket(market) {
+  showError("");
+  try {
+    await apiPost("/api/sell", { market });
+    await refreshStatus();
+  } catch (err) {
+    showError("Verkoop mislukt: " + err.message);
+  }
+}
+
+async function proposeAi() {
+  const btn = document.getElementById("aiBtn");
+  btn.disabled = true;
+  btn.textContent = "Analyseren...";
+  showError("");
+  try {
+    await apiPost("/api/ai/propose");
+    await refreshStatus();
+  } catch (err) {
+    showError("AI-voorstel mislukt: " + err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Nieuwe strategie laten voorstellen";
+  }
+}
+
+async function approveStrat(version) {
+  showError("");
+  try {
+    await apiPost(`/api/strategies/${version}/approve`);
+    await refreshStatus();
+  } catch (err) {
+    showError("Goedkeuren mislukt: " + err.message);
+  }
+}
+
+async function logout() {
+  try {
+    await apiPost("/api/auth/logout");
+  } finally {
+    sessionStorage.removeItem("bte_csrf");
+    window.location.reload();
+  }
+}
+
+function populateChartSelect() {
+  const sel = document.getElementById("chartMarket");
+  const list = (state && state.markets && state.markets.length) ? state.markets : ["BTC-EUR", "ETH-EUR", "SOL-EUR"];
+  const cur = sel.value || "BTC-EUR";
+  sel.innerHTML = list.slice(0, 80).map(m => `<option value="${m}" ${m === cur ? "selected" : ""}>${m}</option>`).join("");
+}
+
+async function loadChart() {
+  const market = document.getElementById("chartMarket").value || "BTC-EUR";
+  const res = await fetch(`/api/candles?market=${encodeURIComponent(market)}&limit=80`);
+  if (!res.ok) return;
+  const rows = await res.json();
+  const labels = rows.map(r => new Date(r.ts).toLocaleTimeString("nl-NL", { hour: "2-digit", minute: "2-digit" }));
+  const prices = rows.map(r => r.close);
+  const ctx = document.getElementById("priceChart").getContext("2d");
+  if (chartInstance) chartInstance.destroy();
+  chartInstance = new Chart(ctx, {
+    type: "line",
+    data: {
+      labels,
+      datasets: [{ label: `${market} (15m close)`, data: prices, borderColor: "#58a6ff", borderWidth: 2, pointRadius: 0 }]
+    },
+    options: { responsive: true, plugins: { legend: { labels: { color: "#e6edf3" } } } }
+  });
+}
+
+refreshStatus();
+setInterval(refreshStatus, 15000);
+</script>
+</body>
+</html>
+"""
+
+
 @app.get("/healthz")
 def healthz():
     return {"status": "ok"}
@@ -229,7 +692,6 @@ def login(payload: LoginRequest, request: Request, response: Response):
             detail="DASHBOARD_PASSWORD is nog niet ingesteld in Railway.",
         )
 
-    # Kleine vaste vertraging bij fout wachtwoord om brute-force verder te vertragen
     if not hmac.compare_digest(payload.password or "", configured):
         _record_failed_login(ip)
         time.sleep(0.4)
@@ -262,7 +724,6 @@ def logout(request: Request, response: Response):
     return {"ok": True}
 
 
-# ---------- protected dashboard & API routes ----------
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request):
     if not _get_password():
@@ -272,12 +733,7 @@ def index(request: Request):
         )
     if not _current_session(request):
         return HTMLResponse(LOGIN_HTML, status_code=200)
-
-    # Als je een eigen index.html in het repo hebt staan, geef die dan hier terug:
-    if os.path.exists("index.html"):
-        with open("index.html", "r", encoding="utf-8") as f:
-            return HTMLResponse(f.read())
-    return HTMLResponse("<h1>Bitvavo Trading Engine ingelogd</h1>")
+    return HTMLResponse(DASHBOARD_HTML, status_code=200)
 
 
 @app.get("/api/status")
@@ -286,6 +742,13 @@ def status(request: Request):
     data = engine.status()
     data["csrf_token"] = sess.get("csrf", "")
     return data
+
+
+@app.get("/api/candles")
+def candles(request: Request, market: str = "BTC-EUR", limit: int = 80):
+    _require_auth(request)
+    df = engine.candles(market.upper(), min(max(limit, 10), 250), "15m")
+    return df[["ts", "open", "high", "low", "close", "volume"]].to_dict(orient="records")
 
 
 @app.post("/api/scan")
