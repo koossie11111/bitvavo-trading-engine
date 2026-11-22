@@ -329,4 +329,9 @@ class TradingEngine:
                     c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
             c.execute("UPDATE trades SET stop_price=stop WHERE stop_price IS NULL")
             c.execute("UPDATE trades SET highest_price=entry_price WHERE highest_price IS NULL")
-            if not c.execute("SELECT 1 FROM strategies").fetchone():
+           if not c.execute("SELECT 1 FROM strategies").fetchone():
+                c.execute(
+                    "INSERT INTO strategies(params,status,source,created_at,approved_at,rationale)"
+                    " VALUES(?,?,?,?,?,?)",
+                    (json.dumps(DEFAULT_PARAMS), "active", "default", now_iso(), now_iso(), "Standaardstrategie"),
+                )
