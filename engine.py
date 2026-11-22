@@ -326,10 +326,10 @@ class TradingEngine:
                 ("strategies", "label", "TEXT"),
             ]:
                 if not c.execute("SELECT 1 FROM strategies").fetchone():
-                c.execute(
-                    "INSERT INTO strategies(params,status,source,created_at,approved_at,rationale)"
-                    " VALUES(?,?,?,?,?,?)",
-                    (json.dumps(DEFAULT_PARAMS), "active", "default", now_iso(), now_iso(), "Standaardstrategie"),
-                )
+                    c.execute(
+                        "INSERT INTO strategies(params,status,source,created_at,approved_at,rationale)"
+                        " VALUES(?,?,?,?,?,?)",
+                        (json.dumps(DEFAULT_PARAMS), "active", "default", now_iso(), now_iso(), "Standaardstrategie"),
+                    )
             if not c.execute("SELECT 1 FROM state WHERE key='cash'").fetchone():
                 c.execute("INSERT INTO state VALUES('cash',?)", (str(self.start_capital),))
