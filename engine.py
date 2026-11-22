@@ -1,9 +1,11 @@
 """Bitvavo self-improving trading engine (paper by default)."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import sqlite3
 import threading
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
@@ -290,7 +292,11 @@ class TradingEngine:
         self.auto_detect = _bool("AUTO_DETECT_HOLDINGS", "true")
         self.excluded = set(_csv("EXCLUDED_MARKETS", "SHIB-EUR"))
         self.scan_all_eur = _bool("SCAN_ALL_EUR_MARKETS", "true")
+        self.scan_workers = max(2, min(16, int(os.getenv("SCAN_WORKERS", "8"))))
+        self.scan_batch_size = max(10, min(60, int(os.getenv("SCAN_BATCH_SIZE", "32"))))
+        self.h4_cache_ttl = max(60, int(os.getenv("H4_CACHE_TTL_SEC", "900")))
         self._eur_markets_cache = (0.0, [])
+        self._h4_cache = {}
         self.last_scan = None
         self.last_signals = {}
         self.log = []
@@ -370,16 +376,45 @@ class TradingEngine:
 
     # ---------- market data ----------
     @staticmethod
-    def _http(url):
-        req = urllib.request.Request(url, headers={"User-Agent": "trading-engine/1.0"})
-        with urllib.request.urlopen(req, timeout=15) as r:
-            return json.loads(r.read())
+    def _http(url, retries=2):
+        req = urllib.request.Request(url, headers={"User-Agent": "trading-engine/1.1"})
+        for attempt in range(retries + 1):
+            try:
+                with urllib.request.urlopen(req, timeout=12) as r:
+                    return json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                if e.code == 429 and attempt < retries:
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+                raise
+            except Exception:
+                if attempt < retries:
+                    time.sleep(0.25 * (attempt + 1))
+                    continue
+                raise
 
-    def candles(self, market, limit=500, interval="15m", end=None):
+    def candles(self, market, limit=100, interval="15m", end=None):
         url = f"{API}/{market}/candles?interval={interval}&limit={limit}" + (f"&end={end}" if end else "")
         df = pd.DataFrame(self._http(url), columns=["ts", "open", "high", "low", "close", "volume"])
         df = df.astype({"ts": "int64", "open": float, "high": float, "low": float, "close": float, "volume": float})
         return df.sort_values("ts").reset_index(drop=True)
+
+    def _cached_4h_row(self, market):
+        now = time.time()
+        with self.lock:
+            entry = self._h4_cache.get(market)
+        if entry and now - entry[0] < self.h4_cache_ttl:
+            return entry[1]
+        d4 = add_4h_indicators(self.candles(market, 60, "4h"))
+        h4 = d4.iloc[-2]
+        row = {
+            "trend_4h": bool(h4.close > h4.ema50),
+            "ema50_4h": round(float(h4.ema50), 4),
+            "ema200_4h": round(float(h4.ema200), 4),
+        }
+        with self.lock:
+            self._h4_cache[market] = (now, row)
+        return row
 
     def history(self, market, interval, total):
         """Page backwards through public candles (max 1000 per request)."""
@@ -521,7 +556,7 @@ class TradingEngine:
             if self._get("halted") == "1":
                 raise ValueError("Daglimiet bereikt; handel is gepauzeerd")
             version, p = self.active_strategy()
-            df = add_v2_indicators(self.candles(m, 250, "15m"))
+            df = add_v2_indicators(self.candles(m, 100, "15m"))
             last = df.iloc[-1]
             price = float(last.close)
             atr_v = float(last.atr) if pd.notna(last.atr) and float(last.atr) > 0 else price * 0.01
@@ -548,7 +583,7 @@ class TradingEngine:
 
     # ---------- scan ----------
     def _analyze_legacy(self, m, p):
-        df = add_indicators(self.candles(m), p)
+        df = add_indicators(self.candles(m, 100, "15m"), p)
         last = df.iloc[-1]
         bull = bool(last.ema_f > last.ema_s and p["rsi_min"] <= last.rsi <= p["rsi_max"])
         return {
@@ -563,19 +598,19 @@ class TradingEngine:
 
     def _btc_breaker(self):
         """True-ish reason string when BTC-EUR fell more than 1.5% over the last 4 closed 15m candles."""
-        df = self.candles("BTC-EUR", 30)
+        df = self.candles("BTC-EUR", 20, "15m")
         drop = (df["close"].iloc[-2] / df["close"].iloc[-6] - 1) * 100
         return f"BTC {drop:.1f}% in 1 uur" if drop < -1.5 else ""
 
     def _analyze_v2(self, m, p, btc_breaker):
-        d15 = add_v2_indicators(self.candles(m, 250, "15m"))
-        d4 = add_4h_indicators(self.candles(m, 100, "4h"))
-        c, h4 = d15.iloc[-2], d4.iloc[-2]  # last fully closed candles
+        d15 = add_v2_indicators(self.candles(m, 100, "15m"))
+        h4 = self._cached_4h_row(m)
+        c = d15.iloc[-2]  # last fully closed 15m candle
         price = float(d15.iloc[-1].close)
         breaker = btc_breaker
         if not breaker and c.atr_pct > 2.5 * c.atr_avg:
             breaker = f"ATR% {c.atr_pct:.2f} > 2.5x gemiddelde"
-        up = bool(h4.close > h4.ema50)
+        up = h4["trend_4h"]
         regime, reason, ok = classify(c.adx, up, breaker, c.close, c.ema20, c.rsi, c.volume, c.vsma, c.bbl, p)
         return {
             "price": price,
@@ -585,8 +620,8 @@ class TradingEngine:
             "atr_pct": round(float(c.atr_pct), 2),
             "vol_ratio": round(float(c.volume / c.vsma), 2) if c.vsma else None,
             "trend_4h": up,
-            "ema50_4h": round(float(h4.ema50), 4),
-            "ema200_4h": round(float(h4.ema200), 4),
+            "ema50_4h": h4["ema50_4h"],
+            "ema200_4h": h4["ema200_4h"],
             "regime": regime,
             "reason": reason,
             "signal": "KOOP" if ok else ("PAUSE" if regime == "PAUSE" else "WACHT"),
@@ -611,6 +646,9 @@ class TradingEngine:
         elif t.get("regime") == "RANGE" and price >= s["_bbm"] and price >= e * (1 + p["be_lock_pct"] / 100):
             self._close(t, price, "bollinger_middle")
 
+    def _analyze_one(self, m, p, breaker, v2):
+        return self._analyze_v2(m, p, breaker) if v2 else self._analyze_legacy(m, p)
+
     def scan(self):
         with self.lock:
             self.scan_log = []
@@ -626,22 +664,31 @@ class TradingEngine:
                     self.scan_log.append(f"Circuit breaker actief: {breaker}")
             prices, signals = {}, {}
             target_markets = self.scan_markets()
-            batch_size = 25
+            batch_size = self.scan_batch_size
+            workers = min(self.scan_workers, batch_size)
             for idx in range(0, len(target_markets), batch_size):
                 batch = target_markets[idx : idx + batch_size]
+                batch_results = {}
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = {pool.submit(self._analyze_one, m, p, breaker, v2): m for m in batch}
+                    for fut in as_completed(futures):
+                        m = futures[fut]
+                        try:
+                            batch_results[m] = fut.result()
+                        except Exception as e:
+                            batch_results[m] = {"error": str(e)}
                 for m in batch:
-                    try:
-                        signals[m] = self._analyze_v2(m, p, breaker) if v2 else self._analyze_legacy(m, p)
-                        prices[m] = signals[m]["price"]
-                        s = signals[m]
+                    res = batch_results[m]
+                    signals[m] = res
+                    if "price" in res:
+                        prices[m] = res["price"]
                         self.scan_log.append(
-                            f"{m}: {s.get('regime', '')} {s['signal']} {s.get('reason', '')} RSI {s['rsi']}".replace("  ", " ")
+                            f"{m}: {res.get('regime', '')} {res['signal']} {res.get('reason', '')} RSI {res['rsi']}".replace("  ", " ")
                         )
-                    except Exception as e:
-                        signals[m] = {"error": str(e)}
-                        self.scan_log.append(f"{m}: fout {e}")
+                    else:
+                        self.scan_log.append(f"{m}: fout {res.get('error', 'onbekend')}")
                 if idx + batch_size < len(target_markets):
-                    time.sleep(0.25)
+                    time.sleep(0.1)
             eq = self.equity(prices)
             day_eq = self._day_start_equity(eq)
             dd = (eq - day_eq) / day_eq * 100 if day_eq else 0.0
