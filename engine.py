@@ -325,11 +325,370 @@ class TradingEngine:
                 ("trades", "regime", "TEXT"),
                 ("strategies", "label", "TEXT"),
             ]:
-                if not c.execute("SELECT 1 FROM strategies").fetchone():
-                    c.execute(
-                        "INSERT INTO strategies(params,status,source,created_at,approved_at,rationale)"
-                        " VALUES(?,?,?,?,?,?)",
-                        (json.dumps(DEFAULT_PARAMS), "active", "default", now_iso(), now_iso(), "Standaardstrategie"),
-                    )
+                if col not in {r[1] for r in c.execute(f"PRAGMA table_info({table})")}:
+                    c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+            c.execute("UPDATE trades SET stop_price=stop WHERE stop_price IS NULL")
+            c.execute("UPDATE trades SET highest_price=entry_price WHERE highest_price IS NULL")
+            if not c.execute("SELECT 1 FROM strategies").fetchone():
+                c.execute(
+                    "INSERT INTO strategies(params,status,source,created_at,approved_at,rationale)"
+                    " VALUES(?,?,?,?,?,?)",
+                    (json.dumps(DEFAULT_PARAMS), "active", "default", now_iso(), now_iso(), "Standaardstrategie"),
+                )
             if not c.execute("SELECT 1 FROM state WHERE key='cash'").fetchone():
                 c.execute("INSERT INTO state VALUES('cash',?)", (str(self.start_capital),))
+
+    def _get(self, key, default=None):
+        with self._conn() as c:
+            r = c.execute("SELECT value FROM state WHERE key=?", (key,)).fetchone()
+        return r["value"] if r else default
+
+    def _set(self, key, value):
+        with self.lock, self._conn() as c:
+            c.execute("INSERT OR REPLACE INTO state VALUES(?,?)", (key, str(value)))
+
+    def _recent_logs(self, n=15):
+        with self._conn() as c:
+            rows = c.execute("SELECT ts,msg FROM logs ORDER BY id DESC LIMIT ?", (n,)).fetchall()
+        return [f"{r['ts']} {r['msg']}" for r in reversed(rows)]
+
+    def _say(self, msg):
+        line = f"{now_iso()} {msg}"
+        self.log.append(line)
+        self.log = self.log[-50:]
+        try:
+            with self.lock, self._conn() as c:
+                c.execute("INSERT INTO logs(ts,msg) VALUES(?,?)", (now_iso(), msg))
+                c.execute("DELETE FROM logs WHERE id <= (SELECT MAX(id) FROM logs) - 500")
+        except sqlite3.Error:
+            pass
+
+    def active_strategy(self):
+        with self._conn() as c:
+            r = c.execute("SELECT * FROM strategies WHERE status='active' ORDER BY version DESC LIMIT 1").fetchone()
+        return r["version"], sanitize_params(json.loads(r["params"]))
+
+    # ---------- market data ----------
+    @staticmethod
+    def _http(url):
+        req = urllib.request.Request(url, headers={"User-Agent": "trading-engine/1.0"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.loads(r.read())
+
+    def candles(self, market, limit=500, interval="15m", end=None):
+        url = f"{API}/{market}/candles?interval={interval}&limit={limit}" + (f"&end={end}" if end else "")
+        df = pd.DataFrame(self._http(url), columns=["ts", "open", "high", "low", "close", "volume"])
+        df = df.astype({"ts": "int64", "open": float, "high": float, "low": float, "close": float, "volume": float})
+        return df.sort_values("ts").reset_index(drop=True)
+
+    def history(self, market, interval, total):
+        """Page backwards through public candles (max 1000 per request)."""
+        frames, end = [], None
+        while sum(len(f) for f in frames) < total:
+            df = self.candles(market, min(1000, total), interval, end)
+            if df.empty:
+                break
+            frames.append(df)
+            end = int(df["ts"].iloc[0]) - 1
+            if len(df) < 1000:
+                break
+        return pd.concat(frames).drop_duplicates("ts").sort_values("ts").reset_index(drop=True)
+
+    def _client(self):
+        from python_bitvavo_api.bitvavo import Bitvavo
+
+        return Bitvavo({"APIKEY": os.getenv("BITVAVO_API_KEY", ""), "APISECRET": os.getenv("BITVAVO_API_SECRET", "")})
+
+    def _all_eur_markets(self):
+        now = time.time()
+        ts, cached = self._eur_markets_cache
+        if cached and now - ts < 3600:
+            return [m for m in cached if m not in self.excluded and "SHIB" not in m]
+        try:
+            raw = self._http(f"{API}/markets")
+            found = []
+            for item in raw:
+                m = str(item.get("market", "")).upper()
+                status = str(item.get("status", "")).lower()
+                if m.endswith("-EUR") and "SHIB" not in m and status in ("trading", ""):
+                    found.append(m)
+            found = sorted(set(found))
+            if found:
+                self._eur_markets_cache = (now, found)
+                return [m for m in found if m not in self.excluded]
+        except Exception as e:
+            self._say(f"Kon alle EUR-markten niet ophalen: {e}")
+        return [m for m in self.default_markets if m not in self.excluded]
+
+    def scan_markets(self):
+        if self.scan_all_eur:
+            ms = self._all_eur_markets()
+            for t in self.open_trades():
+                if t["market"] not in ms and t["market"] not in self.excluded:
+                    ms.append(t["market"])
+            return ms
+        return self.markets()
+
+    def markets(self):
+        ms = list(self.default_markets)
+        if self.auto_detect and self.mode == "live" and os.getenv("BITVAVO_API_KEY"):
+            try:
+                for b in self._client().balance({}):
+                    m = f"{b['symbol']}-EUR"
+                    if b["symbol"] != "EUR" and float(b.get("available", 0)) > 0 and m not in ms:
+                        ms.append(m)
+            except Exception as e:
+                self._say(f"Holdings detectie mislukt: {e}")
+        for t in self.open_trades():
+            if t["market"] not in ms:
+                ms.append(t["market"])
+        return [m for m in ms if m not in self.excluded]
+
+    # ---------- accounting ----------
+    def open_trades(self):
+        with self._conn() as c:
+            return [dict(r) for r in c.execute("SELECT * FROM trades WHERE status='open'")]
+
+    def cash(self):
+        return float(self._get("cash", self.start_capital))
+
+    def equity(self, prices=None):
+        prices = prices or {}
+        return self.cash() + sum(t["qty"] * prices.get(t["market"], t["entry_price"]) for t in self.open_trades())
+
+    def _day_start_equity(self, eq):
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if self._get("day") != today:
+            self._set("day", today)
+            self._set("day_equity", eq)
+            self._set("halted", "0")
+        return float(self._get("day_equity", eq))
+
+    # ---------- execution ----------
+    def _open(self, market, price, atr_v, version, p, equity, regime=None):
+        size = equity * self.position_pct / 100
+        size = max(size, self.min_order)
+        if size > self.cash() or size < self.min_order:
+            return None
+        qty = size / price
+        if self.mode == "live":
+            try:
+                res = self._client().placeOrder(market, "buy", "market", {"amountQuote": f"{size:.2f}"})
+                if "error" in res:
+                    self._say(f"Live order fout {market}: {res['error']}")
+                    return None
+            except Exception as e:
+                self._say(f"Live order fout {market}: {e}")
+                return None
+        with self.lock, self._conn() as c:
+            stop = price - p["atr_stop"] * atr_v
+            take = None if is_v2(p) else price + p["atr_take"] * atr_v
+            c.execute(
+                "INSERT INTO trades(market,side,mode,qty,entry_price,stop,stop_price,highest_price,take,status,"
+                "strategy_version,opened_at,regime) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (market, "buy", self.mode, qty, price, stop, stop, price, take, "open", version, now_iso(), regime),
+            )
+        self._set("cash", self.cash() - size)
+        self._say(f"KOOP {market} @ {price:.4f} (€{size:.2f}) {regime or ''}".strip())
+        return True
+
+    def _close(self, t, price, reason):
+        if t["mode"] == "live":
+            try:
+                self._client().placeOrder(t["market"], "sell", "market", {"amount": f"{t['qty']:.8f}"})
+            except Exception as e:
+                self._say(f"Live verkoop fout {t['market']}: {e}")
+                return
+        pnl = (price - t["entry_price"]) * t["qty"]
+        with self.lock, self._conn() as c:
+            c.execute(
+                "UPDATE trades SET status='closed',exit_price=?,pnl_eur=?,closed_at=?,reason=? WHERE id=?",
+                (price, pnl, now_iso(), reason, t["id"]),
+            )
+        self._set("cash", self.cash() + t["qty"] * price)
+        self._say(f"VERKOOP {t['market']} @ {price:.4f} P&L €{pnl:.2f} ({reason})")
+
+    def manual_buy(self, market):
+        m = str(market).upper().strip()
+        if not m.endswith("-EUR") or m in self.excluded or "SHIB" in m:
+            raise ValueError(f"Markt {m} is uitgesloten of ongeldig")
+        with self.lock:
+            open_m = {t["market"] for t in self.open_trades()}
+            if m in open_m:
+                raise ValueError(f"Er is al een open positie voor {m}")
+            if len(open_m) >= self.max_positions:
+                raise ValueError(f"Maximum van {self.max_positions} open posities bereikt")
+            if self._get("halted") == "1":
+                raise ValueError("Daglimiet bereikt; handel is gepauzeerd")
+            version, p = self.active_strategy()
+            df = add_v2_indicators(self.candles(m, 250, "15m"))
+            last = df.iloc[-1]
+            price = float(last.close)
+            atr_v = float(last.atr) if pd.notna(last.atr) and float(last.atr) > 0 else price * 0.01
+            eq = self.equity({m: price})
+            opened = self._open(m, price, atr_v, version, p, eq, regime="MANUAL")
+            if not opened:
+                raise ValueError("Onvoldoende cash of ordergrootte onder minimum")
+            return {"market": m, "price": price}
+
+    def manual_sell(self, market):
+        m = str(market).upper().strip()
+        with self.lock:
+            target = next((t for t in self.open_trades() if t["market"] == m), None)
+            if not target:
+                raise ValueError(f"Geen open positie gevonden voor {m}")
+            sig_price = (self.last_signals.get(m) or {}).get("price")
+            if sig_price:
+                price = float(sig_price)
+            else:
+                df = self.candles(m, 5, "15m")
+                price = float(df.iloc[-1].close)
+            self._close(target, price, "manual_sell")
+            return {"market": m, "price": price}
+
+    # ---------- scan ----------
+    def _analyze_legacy(self, m, p):
+        df = add_indicators(self.candles(m), p)
+        last = df.iloc[-1]
+        bull = bool(last.ema_f > last.ema_s and p["rsi_min"] <= last.rsi <= p["rsi_max"])
+        return {
+            "price": float(last.close),
+            "rsi": round(float(last.rsi), 1),
+            "atr": round(float(last.atr), 4),
+            "signal": "KOOP" if bull else "WACHT",
+            "_atr": float(last.atr),
+            "_entry": bull,
+            "_bear": bool(last.ema_f < last.ema_s),
+        }
+
+    def _btc_breaker(self):
+        """True-ish reason string when BTC-EUR fell more than 1.5% over the last 4 closed 15m candles."""
+        df = self.candles("BTC-EUR", 30)
+        drop = (df["close"].iloc[-2] / df["close"].iloc[-6] - 1) * 100
+        return f"BTC {drop:.1f}% in 1 uur" if drop < -1.5 else ""
+
+    def _analyze_v2(self, m, p, btc_breaker):
+        d15 = add_v2_indicators(self.candles(m, 250, "15m"))
+        d4 = add_4h_indicators(self.candles(m, 100, "4h"))
+        c, h4 = d15.iloc[-2], d4.iloc[-2]  # last fully closed candles
+        price = float(d15.iloc[-1].close)
+        breaker = btc_breaker
+        if not breaker and c.atr_pct > 2.5 * c.atr_avg:
+            breaker = f"ATR% {c.atr_pct:.2f} > 2.5x gemiddelde"
+        up = bool(h4.close > h4.ema50)
+        regime, reason, ok = classify(c.adx, up, breaker, c.close, c.ema20, c.rsi, c.volume, c.vsma, c.bbl, p)
+        return {
+            "price": price,
+            "rsi": round(float(c.rsi), 1),
+            "adx": round(float(c.adx), 1),
+            "atr": round(float(c.atr), 4),
+            "atr_pct": round(float(c.atr_pct), 2),
+            "vol_ratio": round(float(c.volume / c.vsma), 2) if c.vsma else None,
+            "trend_4h": up,
+            "ema50_4h": round(float(h4.ema50), 4),
+            "ema200_4h": round(float(h4.ema200), 4),
+            "regime": regime,
+            "reason": reason,
+            "signal": "KOOP" if ok else ("PAUSE" if regime == "PAUSE" else "WACHT"),
+            "_atr": float(c.atr),
+            "_entry": ok,
+            "_bbm": float(c.bbm),
+        }
+
+    def _manage_v2(self, t, s, p):
+        e, price = t["entry_price"], s["price"]
+        hi = max(t.get("highest_price") or e, price)
+        stop = t.get("stop_price") or t["stop"]
+        if price >= e * (1 + p["be_trigger_pct"] / 100):
+            stop = max(stop, e * (1 + p["be_lock_pct"] / 100))
+        stop = max(stop, hi - p["atr_trail"] * s["atr"])
+        with self.lock, self._conn() as c:
+            c.execute("UPDATE trades SET highest_price=?, stop_price=? WHERE id=?", (hi, stop, t["id"]))
+        if price <= stop:
+            self._close(t, price, "trailing_stop" if stop > e else "stop")
+        elif s["rsi"] >= p["rsi_exit"]:
+            self._close(t, price, "rsi_take_profit")
+        elif t.get("regime") == "RANGE" and price >= s["_bbm"] and price >= e * (1 + p["be_lock_pct"] / 100):
+            self._close(t, price, "bollinger_middle")
+
+    def scan(self):
+        with self.lock:
+            self.scan_log = []
+            version, p = self.active_strategy()
+            v2 = is_v2(p)
+            breaker = ""
+            if v2:
+                try:
+                    breaker = self._btc_breaker()
+                except Exception as e:
+                    self.scan_log.append(f"BTC-check mislukt: {e}")
+                if breaker:
+                    self.scan_log.append(f"Circuit breaker actief: {breaker}")
+            prices, signals = {}, {}
+            target_markets = self.scan_markets()
+            batch_size = 25
+            for idx in range(0, len(target_markets), batch_size):
+                batch = target_markets[idx : idx + batch_size]
+                for m in batch:
+                    try:
+                        signals[m] = self._analyze_v2(m, p, breaker) if v2 else self._analyze_legacy(m, p)
+                        prices[m] = signals[m]["price"]
+                        s = signals[m]
+                        self.scan_log.append(
+                            f"{m}: {s.get('regime', '')} {s['signal']} {s.get('reason', '')} RSI {s['rsi']}".replace("  ", " ")
+                        )
+                    except Exception as e:
+                        signals[m] = {"error": str(e)}
+                        self.scan_log.append(f"{m}: fout {e}")
+                if idx + batch_size < len(target_markets):
+                    time.sleep(0.25)
+            eq = self.equity(prices)
+            day_eq = self._day_start_equity(eq)
+            dd = (eq - day_eq) / day_eq * 100 if day_eq else 0.0
+            if dd <= -self.max_daily_loss and self._get("halted") != "1":
+                self._set("halted", "1")
+                for t in self.open_trades():
+                    if t["market"] in prices:
+                        self._close(t, prices[t["market"]], "daily_hard_stop")
+                self._say(f"HARD STOP: dagverlies {dd:.2f}%")
+                self.scan_log.append(f"HARD STOP: dagverlies {dd:.2f}%")
+            halted = self._get("halted") == "1"
+            for t in self.open_trades():
+                s = signals.get(t["market"], {})
+                if "price" not in s:
+                    continue
+                if v2:
+                    self._manage_v2(t, s, p)
+                elif s["price"] <= (t.get("stop_price") or t["stop"]):
+                    self._close(t, s["price"], "stop")
+                elif t["take"] and s["price"] >= t["take"]:
+                    self._close(t, s["price"], "take_profit")
+                elif s["_bear"]:
+                    self._close(t, s["price"], "ema_cross")
+            if not halted:
+                open_m = {t["market"] for t in self.open_trades()}
+                for m, s in signals.items():
+                    if len(open_m) >= self.max_positions:
+                        break
+                    if m in open_m or m in self.excluded or not s.get("_entry"):
+                        continue
+                    if self._open(m, s["price"], s["_atr"], version, p, eq, s.get("regime")):
+                        open_m.add(m)
+            self.last_signals = {m: {k: v for k, v in s.items() if not k.startswith("_")} for m, s in signals.items()}
+            self.last_scan = now_iso()
+            self.scan_log.append(f"Scan klaar: {len(signals)} markten, {len(self.open_trades())} open")
+            return self.last_signals
+
+    # ---------- backtesting ----------
+    def _backtest_data(self, bars=4000):
+        """15m + 4h history per market plus BTC 1h drop series; cached for 30 minutes."""
+        cache = getattr(self, "_bt_cache", None)
+        if cache and time.time() - cache[0] < 1800:
+            return cache[1]
+        markets = [m for m in self.default_markets if m not in self.excluded]
+        btc = self.history("BTC-EUR", "15m", bars)
+        drop = pd.DataFrame({"ts": btc["ts"], "btc_drop": (btc["close"].pct_change(4) * 100)})
+        data = {}
+        for m in markets:
+            d15 = btc if m == "BTC-EUR" else self.history(m, "15m", bars)
+            d4 = add_4h
