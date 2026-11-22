@@ -691,4 +691,203 @@ class TradingEngine:
         data = {}
         for m in markets:
             d15 = btc if m == "BTC-EUR" else self.history(m, "15m", bars)
-            d4 = add_4h
+            d4 = add_4h_indicators(self.history(m, "4h", 500))
+            h4 = pd.DataFrame({"ts": d4["ts"] + 4 * 3600_000 - 15 * 60_000, "h4c": d4["close"], "h4e50": d4["ema50"]})
+            d = add_v2_indicators(d15)
+            d = pd.merge_asof(d.sort_values("ts"), h4.sort_values("ts"), on="ts")
+            d = pd.merge_asof(d, drop.sort_values("ts"), on="ts")
+            data[m] = d
+        self._bt_cache = (time.time(), data)
+        return data
+
+    def backtest_params(self, params, data=None, oos_frac=0.3):
+        """Multi-regime backtest across default markets, 0.25% fee per side. The last
+        oos_frac of the time range is reported as out-of-sample."""
+        p = sanitize_params({**params, "engine": V2_ENGINE})
+        data = data or self._backtest_data()
+        t0 = min(d["ts"].iloc[0] for d in data.values())
+        t1 = max(d["ts"].iloc[-1] for d in data.values())
+        cut = t0 + (t1 - t0) * (1 - oos_frac)
+        trades = [t for m, d in data.items() for t in simulate_v2(d, p, m)]
+        a, b = [t for t in trades if t[0] < cut], [t for t in trades if t[0] >= cut]
+        ins = metrics(a, self.position_pct, self.start_capital)
+        oos = metrics(b, self.position_pct, self.start_capital)
+        score = oos["net_pnl_pct"] + 0.5 * oos["max_dd_pct"] - (2.0 if oos["trades"] < 10 else 0.0)
+        return {
+            "params": p,
+            "in_sample": ins,
+            "out_of_sample": oos,
+            "score": round(score, 3),
+            "markets": list(data),
+            "fee_per_side_pct": FEE * 100,
+            "days": round((t1 - t0) / 86400_000, 1),
+        }
+
+    def ensure_v2_candidate(self):
+        """Store V2.0_MULTI_REGIME as a candidate (never auto-approved)."""
+        with self._conn() as c:
+            if c.execute("SELECT 1 FROM strategies WHERE label=?", (V2_LABEL,)).fetchone():
+                return None
+        bt = self.backtest_params(DEFAULT_PARAMS_V2)
+        with self.lock, self._conn() as c:
+            if c.execute("SELECT 1 FROM strategies WHERE label=?", (V2_LABEL,)).fetchone():
+                return None
+            cur = c.execute(
+                "INSERT INTO strategies(params,status,source,score,backtest,rationale,created_at,label) VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    json.dumps(bt["params"]),
+                    "candidate",
+                    "builtin",
+                    bt["score"],
+                    json.dumps({"candidate": bt}),
+                    "4H-trendfilter, ADX-regimes (trend/range), volatiliteits-circuitbreaker, breakeven-lock en ATR-trailing stop",
+                    now_iso(),
+                    V2_LABEL,
+                ),
+            )
+        self._say(f"{V2_LABEL} kandidaat v{cur.lastrowid} opgeslagen (wacht op goedkeuring)")
+        return cur.lastrowid
+
+    # ---------- AI research ----------
+    @staticmethod
+    def _is_overloaded(e):
+        code = getattr(e, "code", None) or getattr(e, "status_code", None)
+        msg = str(e).lower()
+        return code in (429, 503) or any(x in msg for x in ("503", "unavailable", "high demand", "overloaded"))
+
+    @staticmethod
+    def _fallback_models(client, primary):
+        """Other flash/pro text models from the API list, newest-looking first."""
+        names = []
+        try:
+            for m in client.models.list():
+                n = (m.name or "").replace("models/", "")
+                actions = getattr(m, "supported_actions", None) or []
+                if (
+                    n.startswith("gemini")
+                    and n != primary
+                    and (not actions or "generateContent" in actions)
+                    and "flash" in n
+                    and not any(x in n for x in ("embedding", "image", "tts", "live", "audio", "vision", "exp", "thinking"))
+                ):
+                    names.append(n)
+        except Exception:
+            pass
+        names.sort(key=lambda n: ("lite" in n, n))
+        return names[:2]
+
+    def _generate_with_retry(self, client, model, prompt, attempts=3):
+        """Retry on 503/overload with backoff, then try other available models."""
+        last = None
+        for name in [model, None]:
+            candidates = [name] if name else self._fallback_models(client, model)
+            for cand in candidates:
+                for i in range(attempts):
+                    try:
+                        return client.models.generate_content(model=cand, contents=prompt), cand
+                    except Exception as e:
+                        last = e
+                        if not self._is_overloaded(e):
+                            if name:
+                                break
+                            raise
+                        self._say(f"Gemini {cand} overbelast (poging {i + 1}/{attempts})")
+                        if i < attempts - 1:
+                            time.sleep(2 ** i)
+        raise last
+
+    def propose_ai_improvement(self):
+        key = os.getenv("GEMINI_API_KEY")
+        if not key:
+            raise RuntimeError("GEMINI_API_KEY ontbreekt")
+        from google import genai
+
+        _, cur = self.active_strategy()
+        if not is_v2(cur):
+            cur = dict(DEFAULT_PARAMS_V2)
+        with self._conn() as c:
+            recent = [
+                dict(r)
+                for r in c.execute(
+                    "SELECT market,pnl_eur,reason,strategy_version FROM trades WHERE status='closed' ORDER BY id DESC LIMIT 20"
+                )
+            ]
+        prompt = (
+            "You are a quantitative research agent for a multi-regime (ADX trend/range) 15-minute crypto strategy with a 4H trend filter, breakeven lock and ATR trailing stop. Do not change the key engine. "
+            f"Current params: {json.dumps(cur)}. Allowed ranges: "
+            f"{json.dumps({k: [v[0], v[1]] for k, v in PARAM_BOUNDS_V2.items()})}. "
+            f"Recent closed trades: {json.dumps(recent)}. Propose ONE improved parameter set. "
+            'Reply with JSON only: {"params": {...all keys...}, "rationale": "short Dutch explanation"}.'
+        )
+        client = genai.Client(api_key=key)
+        resp, used_model = self._generate_with_retry(client, "gemini-3.8-flash", prompt)
+        text = (resp.text or "").strip().strip("`")
+        if text.startswith("json"):
+            text = text[4:]
+        data = json.loads(text[text.find("{") : text.rfind("}") + 1])
+        bt = self.backtest_params({**data.get("params", {}), "engine": V2_ENGINE})
+        base = self.backtest_params(cur)
+        with self.lock, self._conn() as c:
+            cur_ = c.execute(
+                "INSERT INTO strategies(params,status,source,score,backtest,rationale,created_at) VALUES(?,?,?,?,?,?,?)",
+                (
+                    json.dumps(bt["params"]),
+                    "candidate",
+                    used_model,
+                    bt["score"],
+                    json.dumps({"candidate": bt, "baseline": base}),
+                    str(data.get("rationale", ""))[:500],
+                    now_iso(),
+                ),
+            )
+            version = cur_.lastrowid
+        self._say(f"AI kandidaat v{version} (OOS {bt['out_of_sample']['net_pnl_pct']}%) wacht op goedkeuring")
+        return {"version": version, "status": "candidate", "candidate": bt, "baseline": base}
+
+    def approve(self, version):
+        with self.lock, self._conn() as c:
+            r = c.execute("SELECT status FROM strategies WHERE version=?", (version,)).fetchone()
+            if not r:
+                return False
+            c.execute("UPDATE strategies SET status='retired' WHERE status='active'")
+            c.execute("UPDATE strategies SET status='active',approved_at=? WHERE version=?", (now_iso(), version))
+        self._say(f"Strategie v{version} goedgekeurd")
+        return True
+
+    # ---------- status ----------
+    def status(self):
+        prices = {m: s["price"] for m, s in self.last_signals.items() if "price" in s}
+        eq = self.equity(prices)
+        day_eq = float(self._get("day_equity", eq))
+        with self._conn() as c:
+            closed = [dict(r) for r in c.execute("SELECT * FROM trades WHERE status='closed' ORDER BY id DESC LIMIT 20")]
+            strategies = [dict(r) for r in c.execute("SELECT * FROM strategies ORDER BY version DESC LIMIT 10")]
+        total_pnl = sum(t["pnl_eur"] or 0 for t in closed)
+        version, params = self.active_strategy()
+        for s in strategies:
+            s["params"] = json.loads(s["params"])
+            s["backtest"] = json.loads(s["backtest"]) if s["backtest"] else None
+        return {
+            "mode": self.mode,
+            "equity": round(eq, 2),
+            "cash": round(self.cash(), 2),
+            "start_capital": self.start_capital,
+            "pnl_total_pct": round((eq / self.start_capital - 1) * 100, 2),
+            "pnl_today_pct": round((eq - day_eq) / day_eq * 100, 2) if day_eq else 0.0,
+            "halted": self._get("halted") == "1",
+            "max_daily_loss_pct": self.max_daily_loss,
+            "open_trades": self.open_trades(),
+            "closed_trades": closed,
+            "closed_pnl_eur": round(total_pnl, 2),
+            "signals": self.last_signals,
+            "last_scan": self.last_scan,
+            "active_version": version,
+            "active_params": params,
+            "strategies": strategies,
+            "markets": self.markets(),
+            "excluded": sorted(self.excluded),
+            "gemini_configured": bool(os.getenv("GEMINI_API_KEY")),
+            "log": self._recent_logs(),
+            "scan_log": getattr(self, "scan_log", []),
+            "engine": V2_ENGINE if is_v2(params) else "legacy",
+        }
