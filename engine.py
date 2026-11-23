@@ -663,7 +663,6 @@ class TradingEngine:
             return
         self._news_last_fetch = now
         valid_markets = set(self.scan_markets())
-        prices = {m: s["price"] for m, s in self.last_signals.items() if isinstance(s, dict) and "price" in s}
         new_count = 0
 
         for feed in NEWS_FEEDS:
@@ -697,7 +696,6 @@ class TradingEngine:
 
                     uid = hashlib.sha256(f"{feed['source']}:{title}".encode("utf-8")).hexdigest()[:24]
                     sphere, market, sentiment, impact = self._classify_news_item(title, feed["default_sphere"], valid_markets)
-                    ref_price = prices.get(market)
 
                     with self.lock, self._conn() as c:
                         exists = c.execute("SELECT 1 FROM news_events WHERE uid=?", (uid,)).fetchone()
@@ -1584,7 +1582,12 @@ class TradingEngine:
         return cur.lastrowid
 
     def _pick_models(self, client):
-        preferred = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
+        preferred = [
+            "gemini-3.5-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+        ]
         found = []
         try:
             for m in client.models.list():
@@ -1594,7 +1597,7 @@ class TradingEngine:
         except Exception:
             pass
         ordered = [m for m in preferred if m in found] + [m for m in found if m not in preferred]
-        return ordered[:3] or preferred[:2]
+        return ordered[:4] or preferred[:2]
 
     def propose_ai_improvement(self):
         key = os.getenv("GEMINI_API_KEY")
