@@ -229,13 +229,48 @@ def index():
           display: grid;
           grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
           gap: 12px;
-          margin-bottom: 18px;
+          margin-bottom: 12px;
         }
         .card {
           background: var(--panel);
           border: 1px solid var(--border);
           border-radius: 12px;
           padding: 14px 16px;
+        }
+        .kpi-card {
+          cursor: pointer;
+          user-select: none;
+          transition: border-color 0.15s ease, background 0.15s ease, transform 0.12s ease;
+        }
+        .kpi-card:hover {
+          border-color: #475569;
+          background: #151f32;
+        }
+        .kpi-card.active {
+          border-color: var(--accent);
+          background: #162238;
+        }
+        .kpi-top {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          gap: 6px;
+        }
+        .kpi-hint {
+          font-size: 10px;
+          color: var(--muted);
+          opacity: 0.85;
+        }
+        .kpi-drawer {
+          display: none;
+          background: var(--panel);
+          border: 1px solid var(--border);
+          border-radius: 12px;
+          padding: 14px 16px;
+          margin-bottom: 18px;
+        }
+        .kpi-drawer.open {
+          display: block;
         }
         .kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
         .kpi-val { font-size: 20px; font-weight: 700; margin-top: 5px; }
@@ -363,6 +398,7 @@ def index():
       </div>
 
       <div id="kpis" class="grid-kpi"></div>
+      <div id="kpiDrawer" class="kpi-drawer"></div>
 
       <!-- TAB 1: TRADING COCKPIT -->
       <div id="paneCockpit" class="tab-pane active">
@@ -446,6 +482,7 @@ def index():
       <script>
         let latestData = null;
         let seenAlertKeys = new Set();
+        let activeKpiKey = null;
 
         function toggleMetaDrawer() {
           const drawer = document.getElementById('metaDrawer');
@@ -453,6 +490,11 @@ def index():
           const isOpen = drawer.classList.toggle('open');
           chev.classList.toggle('open', isOpen);
           localStorage.setItem('metaDrawerOpen', isOpen ? '1' : '0');
+        }
+
+        function toggleKpiDetail(key) {
+          activeKpiKey = (activeKpiKey === key) ? null : key;
+          if (latestData) renderKpiSection(latestData);
         }
 
         function switchTab(name) {
@@ -542,6 +584,154 @@ def index():
           `;
         }
 
+        function renderKpiSection(d) {
+          const sent = d.sentiment || {};
+          const news = d.news || {};
+          const eq = Number(d.equity || 0);
+          const cash = Number(d.cash || 0);
+          const startCap = Number(d.start_capital || 0);
+          const posVal = Math.max(0, eq - cash);
+          const totalEur = eq - startCap;
+
+          const cards = [
+            {
+              key: 'equity',
+              label: 'EQUITY / CASH',
+              val: `€${eq.toFixed(2)}`,
+              sub: `Cash: €${cash.toFixed(2)} (start €${startCap.toFixed(0)})`,
+            },
+            {
+              key: 'today',
+              label: 'VANDAAG',
+              val: fmtPct(d.pnl_today_pct),
+              sub: `Totaal: ${fmtPct(d.pnl_total_pct)}`,
+            },
+            {
+              key: 'fng',
+              label: 'FEAR & GREED',
+              val: `${sent.fng_score ?? '-'} <span class="muted">(${sent.fng_label ?? '-'})</span>`,
+              sub: `24u delta: ${Number(sent.fng_delta || 0) >= 0 ? '+' : ''}${sent.fng_delta ?? 0}`,
+            },
+            {
+              key: 'breadth',
+              label: 'MARKTBREEDTE (4H)',
+              val: `${Number(sent.breadth_pct || 0).toFixed(1)}%`,
+              sub: `${sent.uptrend_count ?? 0}/${sent.scanned_count ?? 0} markten in uptrend`,
+            },
+            {
+              key: 'news',
+              label: 'NIEUWS & SCANNER',
+              val: `${(news.items || []).length} berichten`,
+              sub: d.is_scanning ? ('Scan bezig ' + (d.scan_progress || '')) : ((d.markets || []).length + ' EUR-markten'),
+            },
+          ];
+
+          document.getElementById('kpis').innerHTML = cards.map(c => {
+            const isSel = activeKpiKey === c.key;
+            return `
+              <div class="card kpi-card ${isSel ? 'active' : ''}" onclick="toggleKpiDetail('${c.key}')" title="Klik voor details">
+                <div class="kpi-top">
+                  <div class="kpi-label">${c.label}</div>
+                  <div class="kpi-hint">${isSel ? '▼ sluit' : '▶ details'}</div>
+                </div>
+                <div class="kpi-val">${c.val}</div>
+                <div class="kpi-sub">${c.sub}</div>
+              </div>
+            `;
+          }).join('');
+
+          const drawer = document.getElementById('kpiDrawer');
+          if (!activeKpiKey) {
+            drawer.classList.remove('open');
+            drawer.innerHTML = '';
+            return;
+          }
+
+          let detailHtml = '';
+          if (activeKpiKey === 'equity') {
+            detailHtml = `
+              <div class="section-title"><span>Details: Equity &amp; Kapitaal</span><button class="secondary" style="padding:4px 10px;font-size:12px;" onclick="toggleKpiDetail('equity')">Sluit</button></div>
+              <div class="meta-grid">
+                <div>
+                  <div class="meta-kv"><span class="muted">Totale Equity</span><strong>€${eq.toFixed(2)}</strong></div>
+                  <div class="meta-kv"><span class="muted">Beschikbare Cash</span><strong>€${cash.toFixed(2)}</strong></div>
+                  <div class="meta-kv"><span class="muted">Waarde in Open Posities</span><strong>€${posVal.toFixed(2)}</strong></div>
+                </div>
+                <div>
+                  <div class="meta-kv"><span class="muted">Startkapitaal</span><strong>€${startCap.toFixed(2)}</strong></div>
+                  <div class="meta-kv"><span class="muted">Netto resultaat (€)</span><strong>${fmtEur(totalEur)}</strong></div>
+                  <div class="meta-kv"><span class="muted">Netto resultaat (%)</span><strong>${fmtPct(d.pnl_total_pct)}</strong></div>
+                </div>
+              </div>
+            `;
+          } else if (activeKpiKey === 'today') {
+            detailHtml = `
+              <div class="section-title"><span>Details: Dag- &amp; Totaalprestatie</span><button class="secondary" style="padding:4px 10px;font-size:12px;" onclick="toggleKpiDetail('today')">Sluit</button></div>
+              <div class="meta-grid">
+                <div>
+                  <div class="meta-kv"><span class="muted">Resultaat vandaag</span><strong>${fmtPct(d.pnl_today_pct)}</strong></div>
+                  <div class="meta-kv"><span class="muted">Totaalresultaat</span><strong>${fmtPct(d.pnl_total_pct)}</strong></div>
+                  <div class="meta-kv"><span class="muted">Gerealiseerd gesloten trades</span><strong>${fmtEur(d.closed_pnl_eur || 0)}</strong></div>
+                </div>
+                <div>
+                  <div class="meta-kv"><span class="muted">Max dagverlieslimiet</span><strong>-${Number(d.max_daily_loss_pct || 0).toFixed(1)}%</strong></div>
+                  <div class="meta-kv"><span class="muted">Handelsstatus</span><strong>${d.halted ? 'Gepauzeerd (daglimiet)' : 'Actief'}</strong></div>
+                  <div class="meta-kv"><span class="muted">Open posities</span><strong>${(d.open_trades || []).length}</strong></div>
+                </div>
+              </div>
+            `;
+          } else if (activeKpiKey === 'fng') {
+            detailHtml = `
+              <div class="section-title"><span>Details: Fear &amp; Greed Index</span><button class="secondary" style="padding:4px 10px;font-size:12px;" onclick="toggleKpiDetail('fng')">Sluit</button></div>
+              <div class="meta-grid">
+                <div>
+                  <div class="meta-kv"><span class="muted">Score &amp; Label</span><strong>${sent.fng_score ?? '-'} (${sent.fng_label ?? '-'})</strong></div>
+                  <div class="meta-kv"><span class="muted">24u verandering</span><strong>${Number(sent.fng_delta || 0) >= 0 ? '+' : ''}${sent.fng_delta ?? 0}</strong></div>
+                  <div class="meta-kv"><span class="muted">Trailing-stop factor</span><strong>${Number(sent.trail_mult || 1).toFixed(2)}x</strong></div>
+                </div>
+                <div>
+                  <div class="meta-kv"><span class="muted">RSI-exit aanpassing</span><strong>${Number(sent.rsi_exit_shift || 0) >= 0 ? '+' : ''}${Number(sent.rsi_exit_shift || 0).toFixed(1)}</strong></div>
+                  <div class="meta-kv"><span class="muted">Actieve houding</span><strong>${sent.stance || '-'}</strong></div>
+                </div>
+              </div>
+            `;
+          } else if (activeKpiKey === 'breadth') {
+            detailHtml = `
+              <div class="section-title"><span>Details: Marktbreedte &amp; Regimes (4H / 15m)</span><button class="secondary" style="padding:4px 10px;font-size:12px;" onclick="toggleKpiDetail('breadth')">Sluit</button></div>
+              <div class="meta-grid">
+                <div>
+                  <div class="meta-kv"><span class="muted">Marktbreedte (4H &gt; EMA50)</span><strong>${Number(sent.breadth_pct || 0).toFixed(1)}%</strong></div>
+                  <div class="meta-kv"><span class="muted">Markten in 4H-uptrend</span><strong>${sent.uptrend_count ?? 0} / ${sent.scanned_count ?? 0}</strong></div>
+                </div>
+                <div>
+                  <div class="meta-kv"><span class="muted">TREND-regimes</span><strong>${sent.trend_count ?? 0}</strong></div>
+                  <div class="meta-kv"><span class="muted">RANGE-regimes</span><strong>${sent.range_count ?? 0}</strong></div>
+                </div>
+              </div>
+            `;
+          } else if (activeKpiKey === 'news') {
+            const risks = news.coin_risk || [];
+            detailHtml = `
+              <div class="section-title"><span>Details: Nieuwsradar &amp; Scanner</span><button class="secondary" style="padding:4px 10px;font-size:12px;" onclick="toggleKpiDetail('news')">Sluit</button></div>
+              <div class="meta-grid">
+                <div>
+                  <div class="meta-kv"><span class="muted">Opgeslagen nieuwsberichten</span><strong>${(news.items || []).length}</strong></div>
+                  <div class="meta-kv"><span class="muted">Nieuws-risico munten</span><strong>${risks.length ? risks.join(', ') : 'Geen'}</strong></div>
+                  <div class="meta-kv"><span class="muted">Macro risk-off</span><strong>${news.macro_risk_off ? 'Ja' : 'Nee'}</strong></div>
+                </div>
+                <div>
+                  <div class="meta-kv"><span class="muted">Gescande EUR-markten</span><strong>${(d.markets || []).length}</strong></div>
+                  <div class="meta-kv"><span class="muted">Scanner status</span><strong>${d.is_scanning ? ('Bezig (' + (d.scan_progress || '') + ')') : 'In rust / gereed'}</strong></div>
+                  <div class="meta-kv"><span class="muted">Laatste scan</span><strong>${d.last_scan || 'Nog niet gescand'}</strong></div>
+                </div>
+              </div>
+            `;
+          }
+
+          drawer.innerHTML = detailHtml;
+          drawer.classList.add('open');
+        }
+
         function renderAll(d) {
           const sent = d.sentiment || {};
           const news = d.news || {};
@@ -549,34 +739,7 @@ def index():
             `Mode: ${d.mode} · Engine: ${d.engine} · Actieve strategie: v${d.active_version}` +
             (d.halted ? ' · DAGLIMIET ACTIEF (GEPAUZEERD)' : '');
           renderMetaDrawer(d);
-
-          document.getElementById('kpis').innerHTML = `
-            <div class="card">
-              <div class="kpi-label">Equity / Cash</div>
-              <div class="kpi-val">€${Number(d.equity || 0).toFixed(2)}</div>
-              <div class="kpi-sub">Cash: €${Number(d.cash || 0).toFixed(2)} (start €${Number(d.start_capital || 0).toFixed(0)})</div>
-            </div>
-            <div class="card">
-              <div class="kpi-label">Vandaag</div>
-              <div class="kpi-val">${fmtPct(d.pnl_today_pct)}</div>
-              <div class="kpi-sub">Totaal: ${fmtPct(d.pnl_total_pct)}</div>
-            </div>
-            <div class="card">
-              <div class="kpi-label">Fear &amp; Greed</div>
-              <div class="kpi-val">${sent.fng_score ?? '-'} <span class="muted">(${sent.fng_label ?? '-'})</span></div>
-              <div class="kpi-sub">24u delta: ${Number(sent.fng_delta || 0) >= 0 ? '+' : ''}${sent.fng_delta ?? 0}</div>
-            </div>
-            <div class="card">
-              <div class="kpi-label">Marktbreedte (4H)</div>
-              <div class="kpi-val">${Number(sent.breadth_pct || 0).toFixed(1)}%</div>
-              <div class="kpi-sub">${sent.uptrend_count ?? 0}/${sent.scanned_count ?? 0} markten in uptrend</div>
-            </div>
-            <div class="card">
-              <div class="kpi-label">Nieuws &amp; Scanner</div>
-              <div class="kpi-val">${(news.items || []).length} berichten</div>
-              <div class="kpi-sub">${d.is_scanning ? ('Scan bezig ' + (d.scan_progress || '')) : ((d.markets || []).length + ' EUR-markten')}</div>
-            </div>
-          `;
+          renderKpiSection(d);
 
           renderAlerts(d.alerts || [], Boolean(d.push_enabled), d.ntfy_topic || '');
           renderTournament(d.tournament || []);
