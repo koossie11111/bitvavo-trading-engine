@@ -1,13 +1,17 @@
-"""Bitvavo trading engine met multi-regime strategie, toernooi, AI-voorstellen en actuele meldingen."""
+"""Bitvavo trading engine met multi-regime strategie, RSS-invloedssferen, 5-bot toernooi en AI-voorstellen."""
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+import hashlib
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 
 from dotenv import load_dotenv
 import numpy as np
@@ -42,6 +46,73 @@ V2_ENGINE = "V2_PRO_REGIME"
 V2_LABEL = "V2.0_MULTI_REGIME"
 FEE = 0.0025
 
+NEWS_FEEDS = [
+    {"source": "CoinDesk", "url": "https://www.coindesk.com/arc/outboundfeeds/rss/", "default_sphere": "Regelgeving & ETF"},
+    {"source": "Cointelegraph", "url": "https://cointelegraph.com/rss", "default_sphere": "Adoptie & Sentiment"},
+    {"source": "Decrypt", "url": "https://decrypt.co/feed", "default_sphere": "Protocol & Exploits"},
+    {"source": "CryptoSlate", "url": "https://cryptoslate.com/feed/", "default_sphere": "Macro & Rente"},
+]
+
+SPHERES = [
+    "Macro & Rente",
+    "Regelgeving & ETF",
+    "Protocol & Exploits",
+    "Adoptie & Sentiment",
+]
+
+SPHERE_KEYWORDS = {
+    "Macro & Rente": [
+        "fed", "ecb", "interest rate", "inflation", "cpi", "fomc", "powell", "lagarde",
+        "recession", "tariff", "treasury", "dollar", "oil", "yield", "macro", "central bank",
+    ],
+    "Regelgeving & ETF": [
+        "sec", "etf", "mica", "regulation", "lawsuit", "court", "approval", "approved",
+        "gensler", "blackrock", "fidelity", "institutional", "license", "compliance", "ban",
+    ],
+    "Protocol & Exploits": [
+        "hack", "exploit", "vulnerability", "outage", "halt", "upgrade", "mainnet",
+        "fork", "bridge", "drained", "breach", "security", "bug", "validator",
+    ],
+    "Adoptie & Sentiment": [
+        "listing", "listed", "partnership", "adoption", "whale", "surge", "rally",
+        "plunge", "crash", "launch", "airdrop", "treasury reserve", "accumulat",
+    ],
+}
+
+POSITIVE_WORDS = {
+    "approve", "approved", "approval", "surge", "rally", "bullish", "inflow", "inflows",
+    "adoption", "partnership", "launch", "upgrade", "record", "gain", "soar", "breakout",
+    "accumulat", "institutional", "listing", "listed", "greenlight", "boost",
+}
+
+NEGATIVE_WORDS = {
+    "hack", "hacked", "exploit", "drained", "ban", "banned", "lawsuit", "sue", "sued",
+    "crash", "plunge", "bearish", "outflow", "outflows", "halt", "outage", "breach",
+    "fraud", "insolvency", "bankrupt", "fine", "crackdown", "tariff", "recession", "liquidation",
+}
+
+COIN_ALIASES = {
+    "BITCOIN": "BTC",
+    "ETHEREUM": "ETH",
+    "SOLANA": "SOL",
+    "RIPPLE": "XRP",
+    "CARDANO": "ADA",
+    "CHAINLINK": "LINK",
+    "AVALANCHE": "AVAX",
+    "POLKADOT": "DOT",
+    "DOGECOIN": "DOGE",
+    "LITECOIN": "LTC",
+    "UNISWAP": "UNI",
+    "AAVE": "AAVE",
+    "COSMOS": "ATOM",
+    "NEAR": "NEAR",
+    "APTOS": "APT",
+    "ARBITRUM": "ARB",
+    "OPTIMISM": "OP",
+    "SUI": "SUI",
+    "TONCOIN": "TON",
+}
+
 DEFAULT_PARAMS_V2 = {
     "engine": V2_ENGINE,
     "adx_trend": 25.0,
@@ -61,6 +132,7 @@ DEFAULT_PARAMS_V2 = {
 TOURNAMENT_BOTS = {
     "trend_rider": {
         "name": "Trend Rider",
+        "kind": "tech",
         "params": {
             **DEFAULT_PARAMS_V2,
             "adx_trend": 23.0,
@@ -73,6 +145,7 @@ TOURNAMENT_BOTS = {
     },
     "range_sniper": {
         "name": "Range Sniper",
+        "kind": "tech",
         "params": {
             **DEFAULT_PARAMS_V2,
             "adx_range": 22.0,
@@ -85,6 +158,7 @@ TOURNAMENT_BOTS = {
     },
     "safe_shield": {
         "name": "Strakke Stop",
+        "kind": "tech",
         "params": {
             **DEFAULT_PARAMS_V2,
             "adx_trend": 27.0,
@@ -94,6 +168,27 @@ TOURNAMENT_BOTS = {
             "be_trigger_pct": 1.0,
             "be_lock_pct": 0.6,
             "rsi_exit": 72.0,
+        },
+    },
+    "news_guard": {
+        "name": "Nieuws-Schild",
+        "kind": "news_guard",
+        "params": {
+            **DEFAULT_PARAMS_V2,
+            "atr_stop": 1.5,
+            "atr_trail": 1.4,
+        },
+    },
+    "news_surfer": {
+        "name": "Nieuws-Surfer",
+        "kind": "news_surfer",
+        "params": {
+            **DEFAULT_PARAMS_V2,
+            "adx_trend": 21.0,
+            "rsi_trend_min": 36.0,
+            "rsi_trend_max": 68.0,
+            "atr_trail": 1.8,
+            "rsi_exit": 77.0,
         },
     },
 }
@@ -343,6 +438,7 @@ class TradingEngine:
         self.markets_cache_ttl = max(120, int(os.getenv("MARKETS_CACHE_TTL_SEC", "600")))
         self.h4_cache_ttl = max(120, int(os.getenv("H4_CACHE_TTL_SEC", "1800")))
         self.scan_interval = max(60, int(os.getenv("SCAN_INTERVAL_SEC", "300")))
+        self.news_interval_sec = max(300, int(os.getenv("NEWS_INTERVAL_SEC", "900")))
         self.auto_trade = _bool("AUTO_TRADE_ENABLED", "true")
         self.auto_ai_every_n_trades = max(2, int(os.getenv("AUTO_AI_EVERY_N_TRADES", "4")))
         self.auto_ai_interval_sec = max(1800, int(os.getenv("AUTO_AI_INTERVAL_SEC", "21600")))
@@ -350,6 +446,7 @@ class TradingEngine:
         self._h4_cache = {}
         self._fng_cache = (0.0, None)
         self._fng_err_logged_at = 0.0
+        self._news_last_fetch = 0.0
         self.last_scan = None
         self.last_signals = {}
         self.is_scanning = False
@@ -381,6 +478,23 @@ class TradingEngine:
               created_at TEXT, approved_at TEXT);
             CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, msg TEXT);
             CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE IF NOT EXISTS news_events(
+              uid TEXT PRIMARY KEY,
+              source TEXT,
+              sphere TEXT,
+              title TEXT,
+              link TEXT,
+              market TEXT,
+              sentiment INTEGER,
+              impact TEXT,
+              published_at TEXT,
+              fetched_at TEXT,
+              fetched_ts REAL,
+              ref_price REAL,
+              ret_15m REAL,
+              ret_1h REAL,
+              ret_4h REAL
+            );
             """)
             for table, col, typ in [
                 ("trades", "highest_price", "REAL"),
@@ -407,26 +521,28 @@ class TradingEngine:
 
     def _init_tournament_state_locked(self, c):
         row = c.execute("SELECT value FROM state WHERE key='tournament_bots'").fetchone()
-        if row:
-            return
+        bots_state = json.loads(row["value"]) if row else {}
         per_bot = round(self.start_capital / len(TOURNAMENT_BOTS), 2)
-        bots_state = {
-            bot_id: {
-                "id": bot_id,
-                "name": cfg["name"],
-                "cash": per_bot,
-                "day": today_str(),
-                "day_equity": per_bot,
-                "closed_trades": 0,
-                "wins": 0,
-                "realized_pnl": 0.0,
-                "cake_days": 0,
-                "last_cake_day": "",
-            }
-            for bot_id, cfg in TOURNAMENT_BOTS.items()
-        }
-        c.execute("INSERT OR REPLACE INTO state VALUES('tournament_bots',?)", (json.dumps(bots_state),))
-        c.execute("INSERT OR REPLACE INTO state VALUES('tournament_positions',?)", ("{}",))
+        changed = not bool(row)
+        for bot_id, cfg in TOURNAMENT_BOTS.items():
+            if bot_id not in bots_state:
+                bots_state[bot_id] = {
+                    "id": bot_id,
+                    "name": cfg["name"],
+                    "cash": per_bot,
+                    "day": today_str(),
+                    "day_equity": per_bot,
+                    "closed_trades": 0,
+                    "wins": 0,
+                    "realized_pnl": 0.0,
+                    "cake_days": 0,
+                    "last_cake_day": "",
+                }
+                changed = True
+        if changed:
+            c.execute("INSERT OR REPLACE INTO state VALUES('tournament_bots',?)", (json.dumps(bots_state),))
+        if not c.execute("SELECT value FROM state WHERE key='tournament_positions'").fetchone():
+            c.execute("INSERT OR REPLACE INTO state VALUES('tournament_positions',?)", ("{}",))
 
     def _get(self, key, default=None):
         with self._conn() as c:
@@ -508,6 +624,203 @@ class TradingEngine:
         with self._conn() as c:
             r = c.execute("SELECT * FROM strategies WHERE status='active' ORDER BY version DESC LIMIT 1").fetchone()
         return r["version"], sanitize_params(json.loads(r["params"]))
+
+    def _classify_news_item(self, title, default_sphere, valid_markets):
+        low = title.lower()
+        words = set(re.findall(r"[a-z0-9]+", low))
+
+        best_sphere = default_sphere
+        best_hits = 0
+        for sp, kws in SPHERE_KEYWORDS.items():
+            hits = sum(1 for kw in kws if kw in low)
+            if hits > best_hits:
+                best_hits = hits
+                best_sphere = sp
+
+        pos_hits = sum(1 for w in POSITIVE_WORDS if w in low)
+        neg_hits = sum(1 for w in NEGATIVE_WORDS if w in low)
+        raw_score = pos_hits - neg_hits
+        sentiment = max(-2, min(2, raw_score))
+        impact = "HOOG" if (abs(raw_score) >= 2 or best_hits >= 2) else "NORMAAL"
+
+        matched_market = "BTC-EUR"
+        for alias, sym in COIN_ALIASES.items():
+            if alias.lower() in words and f"{sym}-EUR" in valid_markets:
+                matched_market = f"{sym}-EUR"
+                break
+        if matched_market == "BTC-EUR":
+            for m in valid_markets:
+                sym = m.split("-")[0].lower()
+                if len(sym) >= 3 and sym in words:
+                    matched_market = m
+                    break
+
+        return best_sphere, matched_market, sentiment, impact
+
+    def refresh_news(self, force=False):
+        now = time.time()
+        if not force and (now - self._news_last_fetch) < self.news_interval_sec:
+            return
+        self._news_last_fetch = now
+        valid_markets = set(self.scan_markets())
+        prices = {m: s["price"] for m, s in self.last_signals.items() if isinstance(s, dict) and "price" in s}
+        new_count = 0
+
+        for feed in NEWS_FEEDS:
+            try:
+                req = urllib.request.Request(feed["url"], headers={"User-Agent": "bitvavo-news-radar/1.0"})
+                with urllib.request.urlopen(req, timeout=8) as r:
+                    xml_bytes = r.read()
+                root = ET.fromstring(xml_bytes)
+                items = root.findall(".//item") or root.findall(".//{http://www.w3.org/2005/Atom}entry")
+                for item in items[:10]:
+                    title_el = item.find("title")
+                    if title_el is None:
+                        title_el = item.find("{http://www.w3.org/2005/Atom}title")
+                    title = (title_el.text or "").strip() if title_el is not None else ""
+                    if not title:
+                        continue
+                    link_el = item.find("link")
+                    if link_el is None:
+                        link_el = item.find("{http://www.w3.org/2005/Atom}link")
+                    link = ""
+                    if link_el is not None:
+                        link = (link_el.text or link_el.attrib.get("href") or "").strip()
+                    pub_el = item.find("pubDate")
+                    if pub_el is None:
+                        pub_el = item.find("{http://www.w3.org/2005/Atom}updated")
+                    pub_raw = (pub_el.text or "").strip() if pub_el is not None else ""
+                    try:
+                        pub_iso = parsedate_to_datetime(pub_raw).astimezone(timezone.utc).isoformat(timespec="seconds") if pub_raw else now_iso()
+                    except Exception:
+                        pub_iso = now_iso()
+
+                    uid = hashlib.sha256(f"{feed['source']}:{title}".encode("utf-8")).hexdigest()[:24]
+                    sphere, market, sentiment, impact = self._classify_news_item(title, feed["default_sphere"], valid_markets)
+                    ref_price = prices.get(market)
+
+                    with self.lock, self._conn() as c:
+                        exists = c.execute("SELECT 1 FROM news_events WHERE uid=?", (uid,)).fetchone()
+                        if not exists:
+                            c.execute(
+                                "INSERT INTO news_events(uid,source,sphere,title,link,market,sentiment,impact,"
+                                "published_at,fetched_at,fetched_ts) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                                (uid, feed["source"], sphere, title, link, market, sentiment, impact, pub_iso, now_iso(), now),
+                            )
+                            new_count += 1
+                            if impact == "HOOG" and sentiment <= -2:
+                                self.notify(
+                                    "news_risk",
+                                    market,
+                                    f"NIEUWS-RISICO ({sphere}): {market}",
+                                    f"[{feed['source']}] {title}",
+                                    cooldown_sec=1800,
+                                )
+            except Exception:
+                continue
+
+        if new_count:
+            self._say(f"Nieuwsradar bijgewerkt: {new_count} nieuwe berichten ingelezen")
+
+    def _evaluate_news_outcomes_locked(self, prices):
+        if not prices:
+            return
+        now = time.time()
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT uid,market,fetched_ts,ref_price,ret_15m,ret_1h,ret_4h "
+                "FROM news_events WHERE fetched_ts >= ? AND (ret_4h IS NULL OR ref_price IS NULL)",
+                (now - 72 * 3600,),
+            ).fetchall()
+            for r in rows:
+                m = r["market"]
+                cur_px = prices.get(m)
+                if not cur_px:
+                    continue
+                ref_px = r["ref_price"]
+                age = now - float(r["fetched_ts"] or now)
+                if ref_px is None:
+                    c.execute("UPDATE news_events SET ref_price=? WHERE uid=?", (cur_px, r["uid"]))
+                    continue
+                ret_pct = round((cur_px / float(ref_px) - 1) * 100, 3)
+                if r["ret_15m"] is None and age >= 900:
+                    c.execute("UPDATE news_events SET ret_15m=? WHERE uid=?", (ret_pct, r["uid"]))
+                if r["ret_1h"] is None and age >= 3600:
+                    c.execute("UPDATE news_events SET ret_1h=? WHERE uid=?", (ret_pct, r["uid"]))
+                if r["ret_4h"] is None and age >= 14400:
+                    c.execute("UPDATE news_events SET ret_4h=? WHERE uid=?", (ret_pct, r["uid"]))
+
+    def get_news_overview(self):
+        now = time.time()
+        with self._conn() as c:
+            recent_rows = [
+                dict(r)
+                for r in c.execute(
+                    "SELECT uid,source,sphere,title,link,market,sentiment,impact,published_at,fetched_at,"
+                    "ret_15m,ret_1h,ret_4h FROM news_events ORDER BY fetched_ts DESC LIMIT 30"
+                ).fetchall()
+            ]
+            active_rows = [
+                dict(r)
+                for r in c.execute(
+                    "SELECT sphere,market,sentiment,impact,ret_15m,ret_1h,ret_4h FROM news_events WHERE fetched_ts >= ?",
+                    (now - 6 * 3600,),
+                ).fetchall()
+            ]
+            study_rows = [
+                dict(r)
+                for r in c.execute(
+                    "SELECT sphere,sentiment,ret_15m,ret_1h,ret_4h FROM news_events WHERE fetched_ts >= ?",
+                    (now - 14 * 86400,),
+                ).fetchall()
+            ]
+
+        sphere_summary = []
+        active_by_sphere = {}
+        coin_boost = {}
+        coin_risk = set()
+
+        for sp in SPHERES:
+            sp_act = [r for r in active_rows if r["sphere"] == sp]
+            avg_sent = round(sum(r["sentiment"] for r in sp_act) / len(sp_act), 2) if sp_act else 0.0
+            active_by_sphere[sp] = avg_sent
+
+            sp_study = [r for r in study_rows if r["sphere"] == sp]
+            measured_1h = [r for r in sp_study if r["ret_1h"] is not None and r["sentiment"] != 0]
+            hits = sum(
+                1 for r in measured_1h
+                if (r["sentiment"] > 0 and r["ret_1h"] > 0) or (r["sentiment"] < 0 and r["ret_1h"] < 0)
+            )
+            hit_rate = round(hits / len(measured_1h) * 100, 1) if measured_1h else None
+            avg_1h = round(sum(r["ret_1h"] for r in measured_1h) / len(measured_1h), 2) if measured_1h else None
+            worst_1h = round(min((r["ret_1h"] for r in measured_1h), default=0.0), 2) if measured_1h else None
+
+            sphere_summary.append({
+                "sphere": sp,
+                "active_count": len(sp_act),
+                "sentiment_6h": avg_sent,
+                "samples_14d": len(sp_study),
+                "measured_1h": len(measured_1h),
+                "hit_rate_1h": hit_rate,
+                "avg_move_1h_pct": avg_1h,
+                "worst_move_1h_pct": worst_1h,
+            })
+
+        for r in active_rows:
+            m = r["market"]
+            if r["sentiment"] > 0:
+                coin_boost[m] = coin_boost.get(m, 0) + r["sentiment"]
+            elif r["sentiment"] <= -2 or (r["sphere"] == "Protocol & Exploits" and r["sentiment"] < 0):
+                coin_risk.add(m)
+
+        return {
+            "spheres": sphere_summary,
+            "items": recent_rows,
+            "active_by_sphere": active_by_sphere,
+            "coin_boost": coin_boost,
+            "coin_risk": sorted(coin_risk),
+            "macro_risk_off": active_by_sphere.get("Macro & Rente", 0.0) <= -0.6,
+        }
 
     def get_sentiment_context(self):
         now = time.time()
@@ -700,11 +1013,16 @@ class TradingEngine:
                 return float(eq)
             return float(cur_eq_row["value"])
 
-    def _update_tournament_locked(self, signals):
+    def _update_tournament_locked(self, signals, news_ctx=None):
         bots = json.loads(self._get("tournament_bots", "{}") or "{}")
         positions = json.loads(self._get("tournament_positions", "{}") or "{}")
         if not bots:
             return
+        news_ctx = news_ctx or self.get_news_overview()
+        coin_risk = set(news_ctx.get("coin_risk") or [])
+        coin_boost = news_ctx.get("coin_boost") or {}
+        macro_risk_off = bool(news_ctx.get("macro_risk_off"))
+
         today = today_str()
         per_bot_cap = self.start_capital / len(TOURNAMENT_BOTS)
         order_size = max(self.min_order, per_bot_cap * 0.15)
@@ -727,6 +1045,7 @@ class TradingEngine:
                 },
             )
             p = cfg["params"]
+            kind = cfg.get("kind", "tech")
             b_pos = positions.setdefault(bot_id, {})
 
             for m in list(b_pos.keys()):
@@ -738,10 +1057,12 @@ class TradingEngine:
                 pos["hi"] = max(pos.get("hi", pos["entry"]), price)
                 if price >= pos["entry"] * (1 + p["be_trigger_pct"] / 100):
                     pos["stop"] = max(pos["stop"], pos["entry"] * (1 + p["be_lock_pct"] / 100))
-                pos["stop"] = max(pos["stop"], pos["hi"] - p["atr_trail"] * (sig.get("atr") or (price * 0.01)))
+                trail_mult = 0.85 if (kind == "news_guard" and (m in coin_risk or macro_risk_off)) else 1.0
+                pos["stop"] = max(pos["stop"], pos["hi"] - (p["atr_trail"] * trail_mult) * (sig.get("atr") or (price * 0.01)))
                 rsi_v = sig.get("rsi") or 50.0
-                if price <= pos["stop"] or rsi_v >= p["rsi_exit"]:
-                    reason = "rsi_take_profit" if rsi_v >= p["rsi_exit"] else "stop"
+                force_news_exit = kind == "news_guard" and m in coin_risk
+                if price <= pos["stop"] or rsi_v >= p["rsi_exit"] or force_news_exit:
+                    reason = "news_shield_exit" if force_news_exit else ("rsi_take_profit" if rsi_v >= p["rsi_exit"] else "stop")
                     pnl = (price - pos["entry"]) * pos["qty"] - (pos["qty"] * price * FEE)
                     b["cash"] += pos["qty"] * price
                     b["closed_trades"] += 1
@@ -752,8 +1073,12 @@ class TradingEngine:
                     del b_pos[m]
 
             if len(b_pos) < 2 and b["cash"] >= order_size:
+                if kind == "news_guard" and macro_risk_off:
+                    continue
                 for m, sig in signals.items():
                     if m in b_pos or m in self.excluded or "price" not in sig:
+                        continue
+                    if kind == "news_guard" and m in coin_risk:
                         continue
                     reg = sig.get("regime", "")
                     if reg == "PAUSE":
@@ -763,7 +1088,12 @@ class TradingEngine:
                         continue
                     ok_trend = reg == "TREND" and adx_v >= p["adx_trend"] and p["rsi_trend_min"] <= rsi_v <= p["rsi_trend_max"]
                     ok_range = reg == "RANGE" and adx_v < p["adx_range"] and rsi_v <= p["rsi_range_max"]
-                    if ok_trend or ok_range:
+                    if kind == "news_surfer":
+                        has_catalyst = coin_boost.get(m, 0) > 0 or coin_boost.get("BTC-EUR", 0) >= 2
+                        ok_entry = bool(sig.get("trend_4h")) and has_catalyst and (ok_trend or ok_range)
+                    else:
+                        ok_entry = ok_trend or ok_range
+                    if ok_entry:
                         price = float(sig["price"])
                         atr_v = float(sig.get("atr") or (price * 0.01))
                         b["cash"] -= order_size
@@ -798,6 +1128,7 @@ class TradingEngine:
             standings.append({
                 "id": bot_id,
                 "name": cfg["name"],
+                "kind": cfg.get("kind", "tech"),
                 "equity": round(eq, 2),
                 "day_pnl_pct": round(day_pnl_pct, 2),
                 "open_count": len(b_pos),
@@ -1130,7 +1461,15 @@ class TradingEngine:
                 self._say(f"Scan voortgang ({source}): {done_cnt}/{total} markten")
             if idx + batch_size < total:
                 time.sleep(0.15)
+
+        try:
+            self.refresh_news(force=(source == "manual"))
+        except Exception:
+            pass
+
         with self.lock:
+            self._evaluate_news_outcomes_locked(prices)
+            news_ctx = self.get_news_overview()
             eq = self.equity(prices)
             day_eq = self._sync_day_equity(eq)
             sent = self.get_sentiment_context()
@@ -1168,7 +1507,7 @@ class TradingEngine:
             current_open = [t["market"] for t in self.open_trades()]
             self._prune_stale_alerts_locked(current_open)
             clean_signals = {m: {k: v for k, v in s.items() if not k.startswith("_")} for m, s in signals.items()}
-            self._update_tournament_locked(clean_signals)
+            self._update_tournament_locked(clean_signals, news_ctx=news_ctx)
             self.last_signals = clean_signals
             self.last_scan = now_iso()
             self.is_scanning = False
@@ -1272,6 +1611,7 @@ class TradingEngine:
             leader = standings[0] if standings else None
             seed_params = TOURNAMENT_BOTS[leader["id"]]["params"] if (leader and leader["id"] in TOURNAMENT_BOTS) else cur
             sent = self.get_sentiment_context()
+            news_ctx = self.get_news_overview()
             with self._conn() as c:
                 recent = [
                     dict(r)
@@ -1281,9 +1621,10 @@ class TradingEngine:
                     )
                 ]
             prompt = (
-                "You are a quantitative research agent for a multi-regime (ADX trend/range) 15-minute crypto strategy with a 4H trend filter, breakeven lock, ATR trailing stop and market sentiment context. Keep engine unchanged. "
+                "You are a quantitative research agent for a multi-regime (ADX trend/range) 15-minute crypto strategy with a 4H trend filter, breakeven lock, ATR trailing stop, market sentiment and news sphere analytics. Keep engine unchanged. "
                 f"Active params: {json.dumps(cur)}. Leader params: {json.dumps(seed_params)}. "
                 f"Sentiment: {json.dumps({'fng_score': sent['fng_score'], 'fng_label': sent['fng_label'], 'breadth_pct': sent['breadth_pct']})}. "
+                f"News spheres study: {json.dumps(news_ctx.get('spheres', []))}. "
                 f"Allowed ranges: {json.dumps({k: [v[0], v[1]] for k, v in PARAM_BOUNDS_V2.items()})}. "
                 f"Recent trades: {json.dumps(recent)}. "
                 'Reply with JSON only: {"params": {...all keys...}, "rationale": "korte Nederlandse uitleg"}.'
@@ -1342,6 +1683,11 @@ class TradingEngine:
         return True
 
     def status(self):
+        if not self._news_last_fetch:
+            try:
+                self.refresh_news(force=True)
+            except Exception:
+                pass
         prices = {m: s["price"] for m, s in self.last_signals.items() if "price" in s}
         eq = self.equity(prices)
         day_eq = self._sync_day_equity(eq)
@@ -1406,6 +1752,7 @@ class TradingEngine:
             "closed_pnl_eur": round(total_pnl, 2),
             "signals": self.last_signals,
             "sentiment": sent,
+            "news": self.get_news_overview(),
             "alerts": list(self.alerts[:12]),
             "push_enabled": bool(self.ntfy_topic),
             "ntfy_topic": self.ntfy_topic,
