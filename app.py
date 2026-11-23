@@ -98,7 +98,6 @@ def index():
           --accent-hover: #2563eb;
           --pos: #22c55e;
           --neg: #ef4444;
-          --warn: #f59e0b;
         }
         * { box-sizing: border-box; }
         body {
@@ -209,6 +208,7 @@ def index():
           overflow: auto;
         }
         .muted { color: var(--muted); font-size: 13px; }
+        .coin-list { font-size: 11px; color: var(--muted); margin-top: 2px; }
         #toast { font-size: 13px; color: #93c5fd; }
       </style>
     </head>
@@ -361,19 +361,34 @@ def index():
             document.getElementById('tournamentBox').innerHTML = '<div class="muted">Nog geen toernooi-standen beschikbaar.</div>';
             return;
           }
-          const body = rows.map((b, i) => `
-            <tr>
-              <td><strong>#${i + 1} ${b.has_cake ? '🎂' : ''} ${b.name}</strong></td>
-              <td>€${Number(b.equity || 0).toFixed(2)}</td>
-              <td>${fmtPct(b.day_pnl_pct)}</td>
-              <td>${b.open_count ?? 0}</td>
-              <td>${b.wins ?? 0}/${b.closed_trades ?? 0}</td>
-              <td>${b.cake_days ?? 0} 🎂</td>
-            </tr>
-          `).join('');
+          const body = rows.map((b, i) => {
+            let coins = 'geen open munten';
+            if (b.open_details && b.open_details.length) {
+              coins = b.open_details.map(d => {
+                const cls = d.pnl_eur > 0 ? 'pos' : (d.pnl_eur < 0 ? 'neg' : '');
+                const sign = d.pnl_eur >= 0 ? '+' : '';
+                return `${d.market} (<span class="${cls}">${sign}€${Number(d.pnl_eur).toFixed(2)}</span>)`;
+              }).join(' · ');
+            } else if (b.open_markets && b.open_markets.length) {
+              coins = b.open_markets.join(', ');
+            }
+            return `
+              <tr>
+                <td>
+                  <strong>#${i + 1} ${b.has_cake ? '🎂' : ''} ${b.name}</strong>
+                  <div class="coin-list">${coins}</div>
+                </td>
+                <td>€${Number(b.equity || 0).toFixed(2)}</td>
+                <td>${fmtPct(b.day_pnl_pct)}</td>
+                <td>${b.open_count ?? 0}</td>
+                <td>${b.wins ?? 0}/${b.closed_trades ?? 0}</td>
+                <td>${b.cake_days ?? 0} 🎂</td>
+              </tr>
+            `;
+          }).join('');
           document.getElementById('tournamentBox').innerHTML = `
             <table>
-              <thead><tr><th>Bot</th><th>Equity</th><th>Vandaag</th><th>Open</th><th>W/T</th><th>Taarten</th></tr></thead>
+              <thead><tr><th>Bot &amp; Munten</th><th>Equity</th><th>Vandaag</th><th>Open</th><th>W/T</th><th>Taarten</th></tr></thead>
               <tbody>${body}</tbody>
             </table>
           `;
