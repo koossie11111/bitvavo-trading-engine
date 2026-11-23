@@ -29,6 +29,11 @@ class VersionPayload(BaseModel):
     version: int
 
 
+class IdeaFactoryPayload(BaseModel):
+    iterations: int = 120
+    promote_best: bool = True
+
+
 @app.get("/healthz")
 def healthz():
     return {"status": "ok", "mode": engine.mode}
@@ -81,6 +86,14 @@ def api_strategy_approve(payload: VersionPayload):
     if not ok:
         raise HTTPException(status_code=404, detail="Strategieversie niet gevonden")
     return {"approved": True, "version": payload.version}
+
+
+@app.post("/api/factory/run")
+def api_factory_run(payload: IdeaFactoryPayload):
+    try:
+        return engine.run_idea_factory(iterations=payload.iterations, promote_best=payload.promote_best)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -184,6 +197,7 @@ def index():
         .actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
         .tabs {
           display: flex;
+          flex-wrap: wrap;
           gap: 8px;
           margin-bottom: 18px;
           border-bottom: 1px solid var(--border);
@@ -285,6 +299,7 @@ def index():
         }
         .section-title {
           display: flex;
+          flex-wrap: wrap;
           justify-content: space-between;
           align-items: center;
           gap: 8px;
@@ -362,6 +377,8 @@ def index():
           line-height: 1.45;
           max-height: 290px;
           overflow: auto;
+          white-space: pre-wrap;
+          word-break: break-word;
         }
         .muted { color: var(--muted); font-size: 13px; }
         .coin-list { font-size: 11px; color: var(--muted); margin-top: 2px; }
@@ -395,6 +412,7 @@ def index():
       <div class="tabs">
         <button id="tabBtnCockpit" class="tab-btn active" onclick="switchTab('cockpit')">1. Trading Cockpit</button>
         <button id="tabBtnLab" class="tab-btn" onclick="switchTab('lab')">2. Nieuws &amp; Lab (5 Bots)</button>
+        <button id="tabBtnFactory" class="tab-btn" onclick="switchTab('factory')">3. Idea Factory &amp; Verbeter-log</button>
       </div>
 
       <div id="kpis" class="grid-kpi"></div>
@@ -433,7 +451,7 @@ def index():
 
           <div class="card">
             <div class="section-title">
-              <span>Marktsignalen</span>
+              <span>Marktsignalen &amp; Filter-uitleg</span>
               <input id="marketFilter" type="text" placeholder="Filter munt (bijv. BTC, SOL, KOOP)..." oninput="renderSignals()" />
             </div>
             <div id="signalsBox" class="table-wrap">Laden...</div>
@@ -479,6 +497,32 @@ def index():
         </div>
       </div>
 
+      <!-- TAB 3: IDEA FACTORY & VERBETER-LOG -->
+      <div id="paneFactory" class="tab-pane">
+        <div class="grid-2">
+          <div class="card">
+            <div class="section-title">
+              <span>Idea Factory (Combinaties &amp; Out-of-Sample Test)</span>
+              <div style="display:flex;gap:8px;">
+                <button class="success" onclick="runIdeaFactory(120)">Test 120 combinaties</button>
+                <button class="secondary" onclick="runIdeaFactory(250)">250 test</button>
+              </div>
+            </div>
+            <div id="factorySummaryBox" style="margin-bottom:10px;">Laden...</div>
+            <div id="factoryTopBox" class="table-wrap">Laden...</div>
+          </div>
+
+          <div class="card">
+            <div class="section-title">
+              <span>Verbeter-log voor Bottie &amp; Zelfdiagnose</span>
+              <button class="secondary" onclick="copyImprovementReport()">Kopieer Verbeter-log</button>
+            </div>
+            <div id="improvementInsightsBox" style="margin-bottom:10px;">Laden...</div>
+            <pre id="improvementReportBox">Laden...</pre>
+          </div>
+        </div>
+      </div>
+
       <script>
         let latestData = null;
         let seenAlertKeys = new Set();
@@ -498,11 +542,12 @@ def index():
         }
 
         function switchTab(name) {
-          const isCockpit = name === 'cockpit';
-          document.getElementById('tabBtnCockpit').classList.toggle('active', isCockpit);
-          document.getElementById('tabBtnLab').classList.toggle('active', !isCockpit);
-          document.getElementById('paneCockpit').classList.toggle('active', isCockpit);
-          document.getElementById('paneLab').classList.toggle('active', !isCockpit);
+          document.getElementById('tabBtnCockpit').classList.toggle('active', name === 'cockpit');
+          document.getElementById('tabBtnLab').classList.toggle('active', name === 'lab');
+          document.getElementById('tabBtnFactory').classList.toggle('active', name === 'factory');
+          document.getElementById('paneCockpit').classList.toggle('active', name === 'cockpit');
+          document.getElementById('paneLab').classList.toggle('active', name === 'lab');
+          document.getElementById('paneFactory').classList.toggle('active', name === 'factory');
           localStorage.setItem('activeTab', name);
         }
 
@@ -750,9 +795,72 @@ def index():
           renderClosedTrades(d.closed_trades || [], d.closed_pnl_eur || 0);
           renderStrategies(d.strategies || [], d.active_version);
           renderSignals();
+          renderIdeaFactory(d.idea_factory || {});
+          renderImprovementReport(d.improvement_report || {});
 
           document.getElementById('lastScanLabel').textContent = d.last_scan ? ('Laatste scan: ' + d.last_scan) : '';
           document.getElementById('logsBox').textContent = (d.log || []).slice(-35).join('\\n') || 'Geen logs';
+        }
+
+        function renderIdeaFactory(f) {
+          const top = f.top_5 || [];
+          const archs = (f.archetypes || []).join(' · ') || '-';
+          document.getElementById('factorySummaryBox').innerHTML = `
+            <div class="meta-kv"><span class="muted">Totaal combinaties getest</span><strong>${f.total_tested ?? 0}</strong></div>
+            <div class="meta-kv"><span class="muted">Laatste run</span><strong>${f.last_run || 'Nog niet gedraaid'}</strong></div>
+            <div class="meta-kv"><span class="muted">Archetypen</span><strong>${archs}</strong></div>
+          `;
+          if (!top.length) {
+            document.getElementById('factoryTopBox').innerHTML = '<div class="muted">Klik op "Test 120 combinaties" om de Idea Factory te starten.</div>';
+            return;
+          }
+          const rows = top.map((r, idx) => `
+            <tr>
+              <td><strong>#${idx + 1} ${r.archetype}</strong><br><span class="muted">${r.id} · ${r.robust ? 'Robuust OOS' : 'Let op sample/DD'}</span></td>
+              <td>${fmtPct(r.oos_pnl_pct)}<br><span class="muted">IS ${Number(r.ins_pnl_pct || 0).toFixed(1)}%</span></td>
+              <td>${Number(r.oos_win_rate || 0).toFixed(1)}%<br><span class="muted">${r.oos_trades ?? 0} trades</span></td>
+              <td>${fmtPct(r.oos_dd_pct)}</td>
+              <td><strong>${Number(r.score || 0).toFixed(2)}</strong></td>
+            </tr>
+          `).join('');
+          document.getElementById('factoryTopBox').innerHTML = `
+            <table>
+              <thead><tr><th>Idee / Setup</th><th>OOS Rendement</th><th>Win / Trades</th><th>OOS Max DD</th><th>Score</th></tr></thead>
+              <tbody>${rows}</tbody>
+            </table>
+          `;
+        }
+
+        function renderImprovementReport(repObj) {
+          const rep = repObj.report || {};
+          const items = rep.actionable_improvements || [];
+          document.getElementById('improvementInsightsBox').innerHTML = items.length
+            ? items.map(x => `<div class="alert-item" style="margin-bottom:6px;"><div>${x}</div></div>`).join('')
+            : '<div class="muted">Nog geen diagnosepunten.</div>';
+          document.getElementById('improvementReportBox').textContent = repObj.text || 'Geen rapport beschikbaar.';
+        }
+
+        async function copyImprovementReport() {
+          const txt = (latestData && latestData.improvement_report && latestData.improvement_report.text) || '';
+          if (!txt) return;
+          try {
+            await navigator.clipboard.writeText(txt);
+            setToast('Verbeter-log gekopieerd naar klembord');
+          } catch (_) {
+            setToast('Selecteer de tekst hieronder om te kopiëren');
+          }
+        }
+
+        async function runIdeaFactory(iterations) {
+          setToast(`Idea Factory test ${iterations} combinaties...`);
+          const r = await fetch('/api/factory/run', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ iterations, promote_best: true }),
+          });
+          const j = await r.json().catch(() => ({}));
+          setToast(r.ok ? `Klaar: ${iterations} combinaties getest` : `Fout: ${j.detail || 'mislukt'}`);
+          refreshStatus();
         }
 
         function renderAlerts(alerts, pushEnabled, topic) {
@@ -987,7 +1095,7 @@ def index():
           const sigs = (latestData && latestData.signals) || {};
           const q = (document.getElementById('marketFilter').value || '').trim().toUpperCase();
           const entries = Object.entries(sigs)
-            .filter(([m, s]) => s && 'price' in s && (!q || m.includes(q) || (s.signal || '').toUpperCase().includes(q) || (s.regime || '').toUpperCase().includes(q)))
+            .filter(([m, s]) => s && 'price' in s && (!q || m.includes(q) || (s.signal || '').toUpperCase().includes(q) || (s.regime || '').toUpperCase().includes(q) || (s.reason || '').toUpperCase().includes(q)))
             .sort((a, b) => {
               const aBuy = a[1].signal === 'KOOP' ? 0 : 1;
               const bBuy = b[1].signal === 'KOOP' ? 0 : 1;
@@ -1001,9 +1109,10 @@ def index():
             const sigHtml = s.signal === 'KOOP'
               ? `<button class="buy-btn" onclick="manualBuy('${m}')">KOOP</button>`
               : `<span class="badge">${s.signal || '-'}</span>`;
+            const extraInfo = [s.reason, (s.news_flag && s.news_flag !== '-') ? s.news_flag : ''].filter(Boolean).join(' · ');
             return `
               <tr>
-                <td><strong>${m}</strong></td>
+                <td><strong>${m}</strong><div class="coin-list">${extraInfo || '-'}</div></td>
                 <td>€${Number(s.price).toFixed(4)}</td>
                 <td>${s.regime || '-'}</td>
                 <td>${s.rsi ?? '-'}</td>
@@ -1014,7 +1123,7 @@ def index():
           }).join('');
           document.getElementById('signalsBox').innerHTML = `
             <table>
-              <thead><tr><th>Markt</th><th>Prijs</th><th>Regime</th><th>RSI</th><th>ADX</th><th>Signaal</th></tr></thead>
+              <thead><tr><th>Markt &amp; Reden</th><th>Prijs</th><th>Regime</th><th>RSI</th><th>ADX</th><th>Signaal</th></tr></thead>
               <tbody>${body}</tbody>
             </table>
           `;
@@ -1078,7 +1187,7 @@ def index():
         }
 
         const savedTab = localStorage.getItem('activeTab');
-        if (savedTab === 'lab') switchTab('lab');
+        if (savedTab === 'lab' || savedTab === 'factory') switchTab(savedTab);
         if (localStorage.getItem('metaDrawerOpen') === '1') {
           document.getElementById('metaDrawer').classList.add('open');
           document.getElementById('metaChevron').classList.add('open');
