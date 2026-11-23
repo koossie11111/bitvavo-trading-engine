@@ -1,5 +1,5 @@
 """Bitvavo self-improving trading engine (paper by default)."""
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
 import json
 import os
 import sqlite3
@@ -292,12 +292,14 @@ class TradingEngine:
         self.auto_detect = _bool("AUTO_DETECT_HOLDINGS", "true")
         self.excluded = set(_csv("EXCLUDED_MARKETS", "SHIB-EUR"))
         self.scan_all_eur = _bool("SCAN_ALL_EUR_MARKETS", "true")
-        self.scan_workers = max(2, min(12, int(os.getenv("SCAN_WORKERS", "6"))))
-        self.scan_batch_size = max(10, min(50, int(os.getenv("SCAN_BATCH_SIZE", "25"))))
-        self.h4_cache_ttl = max(60, int(os.getenv("H4_CACHE_TTL_SEC", "1800")))
+        self.scan_workers = max(2, min(8, int(os.getenv("SCAN_WORKERS", "4"))))
+        self.scan_batch_size = max(10, min(40, int(os.getenv("SCAN_BATCH_SIZE", "15"))))
+        self.markets_cache_ttl = max(120, int(os.getenv("MARKETS_CACHE_TTL_SEC", "600")))
+        self.h4_cache_ttl = max(120, int(os.getenv("H4_CACHE_TTL_SEC", "1800")))
         self.scan_interval = max(60, int(os.getenv("SCAN_INTERVAL_SEC", "300")))
         self.auto_trade = _bool("AUTO_TRADE_ENABLED", "true")
-        self.auto_ai_every_n_trades = max(2, int(os.getenv("AUTO_AI_EVERY_N_TRADES", "5")))
+        self.auto_ai_every_n_trades = max(2, int(os.getenv("AUTO_AI_EVERY_N_TRADES", "4")))
+        self.auto_ai_interval_sec = max(1800, int(os.getenv("AUTO_AI_INTERVAL_SEC", "21600")))
         self._eur_markets_cache = (0.0, [])
         self._h4_cache = {}
         self.last_scan = None
@@ -359,7 +361,7 @@ class TradingEngine:
         with self.lock, self._conn() as c:
             c.execute("INSERT OR REPLACE INTO state VALUES(?,?)", (key, str(value)))
 
-    def _recent_logs(self, n=20):
+    def _recent_logs(self, n=25):
         with self._conn() as c:
             rows = c.execute("SELECT ts,msg FROM logs ORDER BY id DESC LIMIT ?", (n,)).fetchall()
         return [f"{r['ts']} {r['msg']}" for r in reversed(rows)]
@@ -367,7 +369,7 @@ class TradingEngine:
     def _say(self, msg):
         line = f"{now_iso()} {msg}"
         self.log.append(line)
-        self.log = self.log[-50:]
+        self.log = self.log[-60:]
         try:
             with self.lock, self._conn() as c:
                 c.execute("INSERT INTO logs(ts,msg) VALUES(?,?)", (now_iso(), msg))
@@ -382,26 +384,26 @@ class TradingEngine:
 
     # ---------- market data ----------
     @staticmethod
-    def _http(url, retries=2):
-        req = urllib.request.Request(url, headers={"User-Agent": "trading-engine/1.2"})
+    def _http(url, retries=2, timeout=8):
+        req = urllib.request.Request(url, headers={"User-Agent": "trading-engine/1.3"})
         for attempt in range(retries + 1):
             try:
-                with urllib.request.urlopen(req, timeout=12) as r:
+                with urllib.request.urlopen(req, timeout=timeout) as r:
                     return json.loads(r.read())
             except urllib.error.HTTPError as e:
                 if e.code == 429 and attempt < retries:
-                    time.sleep(0.6 * (attempt + 1))
+                    time.sleep(0.5 * (attempt + 1))
                     continue
                 raise
             except Exception:
                 if attempt < retries:
-                    time.sleep(0.3 * (attempt + 1))
+                    time.sleep(0.25 * (attempt + 1))
                     continue
                 raise
 
     def candles(self, market, limit=100, interval="15m", end=None):
         url = f"{API}/{market}/candles?interval={interval}&limit={limit}" + (f"&end={end}" if end else "")
-        df = pd.DataFrame(self._http(url), columns=["ts", "open", "high", "low", "close", "volume"])
+        df = pd.DataFrame(self._http(url, retries=1, timeout=8), columns=["ts", "open", "high", "low", "close", "volume"])
         df = df.astype({"ts": "int64", "open": float, "high": float, "low": float, "close": float, "volume": float})
         return df.sort_values("ts").reset_index(drop=True)
 
@@ -443,10 +445,10 @@ class TradingEngine:
     def _all_eur_markets(self):
         now = time.time()
         ts, cached = self._eur_markets_cache
-        if cached and now - ts < 3600:
+        if cached and now - ts < self.markets_cache_ttl:
             return [m for m in cached if m not in self.excluded and "SHIB" not in m]
         try:
-            raw = self._http(f"{API}/markets")
+            raw = self._http(f"{API}/markets", retries=2, timeout=10)
             found = []
             for item in raw:
                 m = str(item.get("market", "")).upper()
@@ -455,7 +457,10 @@ class TradingEngine:
                     found.append(m)
             found = sorted(set(found))
             if found:
+                new_listings = [m for m in found if m not in cached] if cached else []
                 self._eur_markets_cache = (now, found)
+                if new_listings and cached:
+                    self._say(f"Nieuwe EUR-munten ontdekt op Bitvavo: {', '.join(new_listings[:10])}")
                 return [m for m in found if m not in self.excluded]
         except Exception as e:
             self._say(f"Kon alle EUR-markten niet ophalen: {e}")
@@ -548,18 +553,25 @@ class TradingEngine:
             )
         self._set("cash", self.cash() + t["qty"] * price)
         self._say(f"VERKOOP {t['market']} @ {price:.4f} P&L €{pnl:.2f} ({reason})")
-        self._maybe_auto_ai()
+        self._maybe_auto_ai(trigger="trades")
 
-    def _maybe_auto_ai(self):
+    def _maybe_auto_ai(self, trigger="periodic"):
         if not os.getenv("GEMINI_API_KEY"):
             return
         try:
             with self._conn() as c:
                 closed_cnt = c.execute("SELECT COUNT(*) AS n FROM trades WHERE status='closed'").fetchone()["n"]
                 has_candidate = c.execute("SELECT 1 FROM strategies WHERE status='candidate'").fetchone()
+            if has_candidate:
+                return
+            now = time.time()
             last_ai_at = int(self._get("last_ai_closed_count", "0"))
-            if closed_cnt >= last_ai_at + self.auto_ai_every_n_trades and not has_candidate:
+            last_ai_ts = float(self._get("last_ai_ts", "0") or 0)
+            by_trades = closed_cnt >= last_ai_at + self.auto_ai_every_n_trades and closed_cnt > 0
+            by_time = (now - last_ai_ts) >= self.auto_ai_interval_sec
+            if by_trades or (trigger == "periodic" and by_time):
                 self._set("last_ai_closed_count", closed_cnt)
+                self._set("last_ai_ts", now)
                 threading.Thread(target=self._safe_propose_ai, daemon=True).start()
         except Exception:
             pass
@@ -701,7 +713,7 @@ class TradingEngine:
             self._scheduler_started = True
 
         def _loop():
-            self._say(f"Autobot gestart (scan elke {self.scan_interval}s, auto_trade={self.auto_trade})")
+            self._say(f"Autobot 24/7 actief (scan elke {self.scan_interval}s, auto_trade={self.auto_trade})")
             try:
                 self.ensure_v2_candidate()
             except Exception:
@@ -709,6 +721,7 @@ class TradingEngine:
             while not self._stop_event.is_set():
                 if self.auto_trade:
                     self.start_background_scan(source="auto")
+                self._maybe_auto_ai(trigger="periodic")
                 self._stop_event.wait(self.scan_interval)
 
         threading.Thread(target=_loop, daemon=True).start()
@@ -721,46 +734,55 @@ class TradingEngine:
             self.is_scanning = True
             self.scan_log = []
             version, p = self.active_strategy()
-            v2 = is_v2(p)
-            breaker = ""
-            if v2:
+        v2 = is_v2(p)
+        breaker = ""
+        if v2:
+            try:
+                breaker = self._btc_breaker()
+            except Exception as e:
+                self.scan_log.append(f"BTC-check mislukt: {e}")
+            if breaker:
+                self.scan_log.append(f"Circuit breaker actief: {breaker}")
+        prices, signals = {}, {}
+        target_markets = self.scan_markets()
+        total = len(target_markets)
+        batch_size = self.scan_batch_size
+        workers = min(self.scan_workers, batch_size)
+        for idx in range(0, total, batch_size):
+            done_cnt = min(idx + batch_size, total)
+            self.scan_progress = f"{done_cnt}/{total}"
+            batch = target_markets[idx : idx + batch_size]
+            batch_results = {m: {"error": "timeout"} for m in batch}
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {pool.submit(self._analyze_one, m, p, breaker, v2): m for m in batch}
                 try:
-                    breaker = self._btc_breaker()
-                except Exception as e:
-                    self.scan_log.append(f"BTC-check mislukt: {e}")
-                if breaker:
-                    self.scan_log.append(f"Circuit breaker actief: {breaker}")
-            prices, signals = {}, {}
-            target_markets = self.scan_markets()
-            total = len(target_markets)
-            batch_size = self.scan_batch_size
-            workers = min(self.scan_workers, batch_size)
-            for idx in range(0, total, batch_size):
-                self.scan_progress = f"{min(idx + batch_size, total)}/{total}"
-                batch = target_markets[idx : idx + batch_size]
-                batch_results = {}
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    futures = {pool.submit(self._analyze_one, m, p, breaker, v2): m for m in batch}
-                    for fut in as_completed(futures):
+                    for fut in as_completed(futures, timeout=25):
                         m = futures[fut]
                         try:
-                            batch_results[m] = fut.result()
+                            batch_results[m] = fut.result(timeout=2)
                         except Exception as e:
                             batch_results[m] = {"error": str(e)}
-                for m in batch:
-                    res = batch_results[m]
-                    signals[m] = res
-                    if "price" in res:
-                        prices[m] = res["price"]
-                        self.scan_log.append(
-                            f"{m}: {res.get('regime', '')} {res['signal']} {res.get('reason', '')} RSI {res['rsi']}".replace("  ", " ")
-                        )
-                    else:
-                        self.scan_log.append(f"{m}: fout {res.get('error', 'onbekend')}")
-                # Tussentijds bijwerken zodat de UI al live meeloopt
+                except FuturesTimeoutError:
+                    for fut, m in futures.items():
+                        if not fut.done():
+                            batch_results[m] = {"error": "batch timeout"}
+            for m in batch:
+                res = batch_results[m]
+                signals[m] = res
+                if "price" in res:
+                    prices[m] = res["price"]
+                    self.scan_log.append(
+                        f"{m}: {res.get('regime', '')} {res['signal']} {res.get('reason', '')} RSI {res['rsi']}".replace("  ", " ")
+                    )
+                else:
+                    self.scan_log.append(f"{m}: fout {res.get('error', 'onbekend')}")
+            with self.lock:
                 self.last_signals = {m: {k: v for k, v in s.items() if not k.startswith("_")} for m, s in signals.items()}
-                if idx + batch_size < total:
-                    time.sleep(0.1)
+            if done_cnt % 60 == 0 or done_cnt == total:
+                self._say(f"Scan voortgang ({source}): {done_cnt}/{total} markten")
+            if idx + batch_size < total:
+                time.sleep(0.15)
+        with self.lock:
             eq = self.equity(prices)
             day_eq = self._day_start_equity(eq)
             dd = (eq - day_eq) / day_eq * 100 if day_eq else 0.0
@@ -939,7 +961,7 @@ class TradingEngine:
             "You are a quantitative research agent for a multi-regime (ADX trend/range) 15-minute crypto strategy with a 4H trend filter, breakeven lock and ATR trailing stop. Do not change the key engine. "
             f"Current params: {json.dumps(cur)}. Allowed ranges: "
             f"{json.dumps({k: [v[0], v[1]] for k, v in PARAM_BOUNDS_V2.items()})}. "
-            f"Recent closed trades: {json.dumps(recent)}. Propose ONE improved parameter set. "
+            f"Recent closed trades: {json.dumps(recent)}. Propose ONE improved parameter set that generates healthy out-of-sample trades while protecting drawdown. "
             'Reply with JSON only: {"params": {...all keys...}, "rationale": "short Dutch explanation"}.'
         )
         client = genai.Client(api_key=key)
@@ -964,7 +986,7 @@ class TradingEngine:
                 ),
             )
             version = cur_.lastrowid
-        self._say(f"AI kandidaat v{version} (OOS {bt['out_of_sample']['net_pnl_pct']}%) wacht op goedkeuring")
+        self._say(f"AI kandidaat v{version} (OOS {bt['out_of_sample']['net_pnl_pct']}%, {bt['out_of_sample']['trades']} trades) wacht op goedkeuring")
         return {"version": version, "status": "candidate", "candidate": bt, "baseline": base}
 
     def approve(self, version):
