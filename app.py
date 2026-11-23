@@ -1,5 +1,6 @@
-"""FastAPI dashboard & API with session auth, brute-force protection, CSRF and full UI."""
+"""FastAPI dashboard & API with session auth, brute-force protection, CSRF and background bot."""
 from collections import defaultdict, deque
+from contextlib import asynccontextmanager
 import hashlib
 import hmac
 import json
@@ -14,8 +15,17 @@ from pydantic import BaseModel
 
 from engine import TradingEngine
 
-app = FastAPI(title="Bitvavo Trading Engine")
 engine = TradingEngine()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    engine.start_scheduler()
+    yield
+    engine.stop_scheduler()
+
+
+app = FastAPI(title="Bitvavo Trading Engine", lifespan=lifespan)
 
 # ---------- security configuration ----------
 MAX_FAILED_ATTEMPTS = 5
@@ -438,6 +448,15 @@ function renderAll() {
   const scanTxt = state.last_scan ? new Date(state.last_scan).toLocaleTimeString("nl-NL") : "nog niet";
   document.getElementById("metaLine").textContent = `Laatste scan: ${scanTxt} · strategie v${state.active_version || "-"} (${state.engine || "V2"})`;
 
+  const scanBtn = document.getElementById("scanBtn");
+  if (state.is_scanning) {
+    scanBtn.disabled = true;
+    scanBtn.textContent = `Bezig met scannen (${state.scan_progress || "..."})...`;
+  } else {
+    scanBtn.disabled = false;
+    scanBtn.textContent = "Nu scannen";
+  }
+
   document.getElementById("equityVal").textContent = fmtEur(state.equity);
   const totPct = Number(state.pnl_total_pct || 0);
   const totEl = document.getElementById("totalPnlSub");
@@ -459,16 +478,17 @@ function renderAll() {
 function renderMarkets() {
   const q = (document.getElementById("searchInput").value || "").trim().toUpperCase();
   const signals = state.signals || {};
-  const list = Object.keys(signals).length ? Object.keys(signals) : (state.markets || []);
-  const filtered = list.filter(m => !q || m.includes(q));
-  document.getElementById("marketsTitle").textContent = `MARKTEN (${list.length} EUR-PAREN)`;
+  const baseList = (state.markets && state.markets.length) ? state.markets : Object.keys(signals);
+  const merged = Array.from(new Set([...baseList, ...Object.keys(signals)])).sort();
+  const filtered = merged.filter(m => !q || m.includes(q));
+  document.getElementById("marketsTitle").textContent = `MARKTEN (${merged.length} EUR-PAREN)`;
 
   const container = document.getElementById("marketsList");
   if (!filtered.length) {
     container.innerHTML = `<div class="row-sub">Geen markten gevonden.</div>`;
     return;
   }
-  container.innerHTML = filtered.slice(0, 120).map(m => {
+  container.innerHTML = filtered.map(m => {
     const s = signals[m] || {};
     const priceStr = s.price !== undefined ? fmtEur(s.price) : "-";
     const reg = s.regime || "";
@@ -567,18 +587,12 @@ function renderStrategies() {
 }
 
 async function triggerScan() {
-  const btn = document.getElementById("scanBtn");
-  btn.disabled = true;
-  btn.textContent = "Scannen...";
   showError("");
   try {
     await apiPost("/api/scan");
     await refreshStatus();
   } catch (err) {
     showError("Scan mislukt: " + err.message);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "Nu scannen";
   }
 }
 
@@ -641,7 +655,7 @@ function populateChartSelect() {
   const sel = document.getElementById("chartMarket");
   const list = (state && state.markets && state.markets.length) ? state.markets : ["BTC-EUR", "ETH-EUR", "SOL-EUR"];
   const cur = sel.value || "BTC-EUR";
-  sel.innerHTML = list.slice(0, 80).map(m => `<option value="${m}" ${m === cur ? "selected" : ""}>${m}</option>`).join("");
+  sel.innerHTML = list.map(m => `<option value="${m}" ${m === cur ? "selected" : ""}>${m}</option>`).join("");
 }
 
 async function loadChart() {
@@ -664,7 +678,7 @@ async function loadChart() {
 }
 
 refreshStatus();
-setInterval(refreshStatus, 15000);
+setInterval(refreshStatus, 5000);
 </script>
 </body>
 </html>
@@ -755,7 +769,8 @@ def candles(request: Request, market: str = "BTC-EUR", limit: int = 80):
 def scan(request: Request):
     sess = _require_auth(request)
     _require_csrf(request, sess)
-    return engine.scan()
+    started = engine.start_background_scan(source="manual")
+    return {"ok": True, "started": started, "is_scanning": engine.is_scanning}
 
 
 @app.post("/api/buy")
