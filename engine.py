@@ -1,4 +1,4 @@
-"""Bitvavo self-improving trading engine (paper by default)."""
+"""Bitvavo self-improving trading engine (paper by default) with multi-bot daily arena."""
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
 import json
 import os
@@ -41,6 +41,7 @@ API = "https://api.bitvavo.com/v2"
 V2_ENGINE = "V2_PRO_REGIME"
 V2_LABEL = "V2.0_MULTI_REGIME"
 FEE = 0.0025  # Bitvavo taker fee per side
+
 DEFAULT_PARAMS_V2 = {
     "engine": V2_ENGINE,
     "adx_trend": 25.0,
@@ -56,6 +57,47 @@ DEFAULT_PARAMS_V2 = {
     "be_lock_pct": 0.6,
     "rsi_exit": 75.0,
 }
+
+TOURNAMENT_BOTS = {
+    "trend_rider": {
+        "name": "Trend Rider",
+        "params": {
+            **DEFAULT_PARAMS_V2,
+            "adx_trend": 23.0,
+            "rsi_trend_min": 38.0,
+            "rsi_trend_max": 66.0,
+            "vol_mult_trend": 1.15,
+            "atr_trail": 1.9,
+            "rsi_exit": 78.0,
+        },
+    },
+    "range_sniper": {
+        "name": "Range Sniper",
+        "params": {
+            **DEFAULT_PARAMS_V2,
+            "adx_range": 22.0,
+            "rsi_range_max": 35.0,
+            "vol_mult_range": 1.05,
+            "atr_stop": 1.5,
+            "be_trigger_pct": 1.0,
+            "be_lock_pct": 0.6,
+        },
+    },
+    "safe_shield": {
+        "name": "Strakke Stop",
+        "params": {
+            **DEFAULT_PARAMS_V2,
+            "adx_trend": 27.0,
+            "vol_mult_trend": 1.4,
+            "atr_stop": 1.3,
+            "atr_trail": 1.3,
+            "be_trigger_pct": 1.0,
+            "be_lock_pct": 0.6,
+            "rsi_exit": 72.0,
+        },
+    },
+}
+
 PARAM_BOUNDS_V2 = {
     "adx_trend": (20.0, 40.0, float),
     "adx_range": (10.0, 25.0, float),
@@ -94,6 +136,10 @@ PARAM_BOUNDS = {
 
 def now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def today_str():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
 def _csv(name, default):
@@ -351,6 +397,30 @@ class TradingEngine:
                 )
             if not c.execute("SELECT 1 FROM state WHERE key='cash'").fetchone():
                 c.execute("INSERT INTO state VALUES('cash',?)", (str(self.start_capital),))
+            self._init_tournament_state_locked(c)
+
+    def _init_tournament_state_locked(self, c):
+        row = c.execute("SELECT value FROM state WHERE key='tournament_bots'").fetchone()
+        if row:
+            return
+        per_bot = round(self.start_capital / len(TOURNAMENT_BOTS), 2)
+        bots_state = {
+            bot_id: {
+                "id": bot_id,
+                "name": cfg["name"],
+                "cash": per_bot,
+                "day": today_str(),
+                "day_equity": per_bot,
+                "closed_trades": 0,
+                "wins": 0,
+                "realized_pnl": 0.0,
+                "cake_days": 0,
+                "last_cake_day": "",
+            }
+            for bot_id, cfg in TOURNAMENT_BOTS.items()
+        }
+        c.execute("INSERT OR REPLACE INTO state VALUES('tournament_bots',?)", (json.dumps(bots_state),))
+        c.execute("INSERT OR REPLACE INTO state VALUES('tournament_positions',?)", ("{}",))
 
     def _get(self, key, default=None):
         with self._conn() as c:
@@ -385,7 +455,7 @@ class TradingEngine:
     # ---------- market data ----------
     @staticmethod
     def _http(url, retries=2, timeout=8):
-        req = urllib.request.Request(url, headers={"User-Agent": "trading-engine/1.3"})
+        req = urllib.request.Request(url, headers={"User-Agent": "trading-engine/1.4"})
         for attempt in range(retries + 1):
             try:
                 with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -425,7 +495,6 @@ class TradingEngine:
         return row
 
     def history(self, market, interval, total):
-        """Page backwards through public candles (max 1000 per request)."""
         frames, end = [], None
         while sum(len(f) for f in frames) < total:
             df = self.candles(market, min(1000, total), interval, end)
@@ -490,7 +559,7 @@ class TradingEngine:
                 ms.append(t["market"])
         return [m for m in ms if m not in self.excluded]
 
-    # ---------- accounting ----------
+    # ---------- accounting & reliable daily equity ----------
     def open_trades(self):
         with self._conn() as c:
             return [dict(r) for r in c.execute("SELECT * FROM trades WHERE status='open'")]
@@ -502,13 +571,150 @@ class TradingEngine:
         prices = prices or {}
         return self.cash() + sum(t["qty"] * prices.get(t["market"], t["entry_price"]) for t in self.open_trades())
 
-    def _day_start_equity(self, eq):
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        if self._get("day") != today:
-            self._set("day", today)
-            self._set("day_equity", eq)
-            self._set("halted", "0")
-        return float(self._get("day_equity", eq))
+    def _sync_day_equity(self, eq):
+        """Ensure day_equity is anchored once per UTC day and persisted in SQLite."""
+        today = today_str()
+        with self.lock, self._conn() as c:
+            cur_day_row = c.execute("SELECT value FROM state WHERE key='day'").fetchone()
+            cur_eq_row = c.execute("SELECT value FROM state WHERE key='day_equity'").fetchone()
+            cur_day = cur_day_row["value"] if cur_day_row else None
+            if cur_day != today or not cur_eq_row:
+                c.execute("INSERT OR REPLACE INTO state VALUES('day',?)", (today,))
+                c.execute("INSERT OR REPLACE INTO state VALUES('day_equity',?)", (str(round(eq, 6)),))
+                c.execute("INSERT OR REPLACE INTO state VALUES('halted','0')")
+                return float(eq)
+            return float(cur_eq_row["value"])
+
+    # ---------- multi-bot daily tournament ----------
+    def _update_tournament_locked(self, signals):
+        bots = json.loads(self._get("tournament_bots", "{}") or "{}")
+        positions = json.loads(self._get("tournament_positions", "{}") or "{}")
+        if not bots:
+            return
+        today = today_str()
+        per_bot_cap = self.start_capital / len(TOURNAMENT_BOTS)
+        order_size = max(self.min_order, per_bot_cap * 0.15)
+
+        for bot_id, cfg in TOURNAMENT_BOTS.items():
+            b = bots.setdefault(
+                bot_id,
+                {
+                    "id": bot_id,
+                    "name": cfg["name"],
+                    "cash": per_bot_cap,
+                    "day": today,
+                    "day_equity": per_bot_cap,
+                    "closed_trades": 0,
+                    "wins": 0,
+                    "realized_pnl": 0.0,
+                    "cake_days": 0,
+                    "last_cake_day": "",
+                },
+            )
+            p = cfg["params"]
+            b_pos = positions.setdefault(bot_id, {})
+
+            # Check exits on open bot positions
+            for m in list(b_pos.keys()):
+                pos = b_pos[m]
+                sig = signals.get(m) or {}
+                price = sig.get("price")
+                if not price:
+                    continue
+                pos["hi"] = max(pos.get("hi", pos["entry"]), price)
+                if price >= pos["entry"] * (1 + p["be_trigger_pct"] / 100):
+                    pos["stop"] = max(pos["stop"], pos["entry"] * (1 + p["be_lock_pct"] / 100))
+                pos["stop"] = max(pos["stop"], pos["hi"] - p["atr_trail"] * (sig.get("atr") or (price * 0.01)))
+                rsi_v = sig.get("rsi") or 50.0
+                if price <= pos["stop"] or rsi_v >= p["rsi_exit"]:
+                    pnl = (price - pos["entry"]) * pos["qty"] - (pos["qty"] * price * FEE)
+                    b["cash"] += pos["qty"] * price
+                    b["closed_trades"] += 1
+                    b["realized_pnl"] = round(b.get("realized_pnl", 0.0) + pnl, 4)
+                    if pnl > 0:
+                        b["wins"] += 1
+                    del b_pos[m]
+
+            # Open new bot position if slot available (max 2 per bot)
+            if len(b_pos) < 2 and b["cash"] >= order_size:
+                for m, sig in signals.items():
+                    if m in b_pos or m in self.excluded or "price" not in sig:
+                        continue
+                    reg = sig.get("regime", "")
+                    if reg == "PAUSE":
+                        continue
+                    rsi_v = sig.get("rsi")
+                    adx_v = sig.get("adx")
+                    if rsi_v is None or adx_v is None:
+                        continue
+                    ok_trend = reg == "TREND" and adx_v >= p["adx_trend"] and p["rsi_trend_min"] <= rsi_v <= p["rsi_trend_max"]
+                    ok_range = reg == "RANGE" and adx_v < p["adx_range"] and rsi_v <= p["rsi_range_max"]
+                    if ok_trend or ok_range:
+                        price = float(sig["price"])
+                        atr_v = float(sig.get("atr") or (price * 0.01))
+                        qty = order_size / price
+                        b["cash"] -= order_size
+                        b_pos[m] = {
+                            "market": m,
+                            "entry": price,
+                            "qty": qty,
+                            "stop": price - p["atr_stop"] * atr_v,
+                            "hi": price,
+                        }
+                        break
+
+        # Compute live equity & day PnL per bot; award daily cake 🎂 once per day
+        standings = []
+        for bot_id, cfg in TOURNAMENT_BOTS.items():
+            b = bots[bot_id]
+            b_pos = positions.get(bot_id, {})
+            pos_val = sum(
+                pos["qty"] * ((signals.get(m) or {}).get("price") or pos["entry"])
+                for m, pos in b_pos.items()
+            )
+            eq = b["cash"] + pos_val
+            if b.get("day") != today:
+                # Award yesterday's winner cake if not yet awarded
+                prev_day = b.get("day")
+                if prev_day and b.get("last_cake_day") != prev_day:
+                    pass
+                b["day"] = today
+                b["day_equity"] = eq
+            day_eq = float(b.get("day_equity") or eq)
+            day_pnl_pct = ((eq - day_eq) / day_eq * 100) if day_eq else 0.0
+            standings.append({
+                "id": bot_id,
+                "name": cfg["name"],
+                "equity": round(eq, 2),
+                "day_pnl_pct": round(day_pnl_pct, 2),
+                "open_count": len(b_pos),
+                "closed_trades": b.get("closed_trades", 0),
+                "wins": b.get("wins", 0),
+                "cake_days": b.get("cake_days", 0),
+            })
+
+        standings.sort(key=lambda x: (x["day_pnl_pct"], x["equity"]), reverse=True)
+        leader = standings[0] if standings else None
+        if leader and bots[leader["id"]].get("last_cake_day") != today:
+            bots[leader["id"]]["cake_days"] = bots[leader["id"]].get("cake_days", 0) + 1
+            bots[leader["id"]]["last_cake_day"] = today
+            leader["cake_days"] = bots[leader["id"]]["cake_days"]
+            self._say(f"🎂 Dagkoploper/taartwinnaar: {leader['name']} ({leader['day_pnl_pct']:+.2f}%)")
+
+        for s in standings:
+            s["has_cake"] = bool(leader and s["id"] == leader["id"])
+
+        with self._conn() as c:
+            c.execute("INSERT OR REPLACE INTO state VALUES('tournament_bots',?)", (json.dumps(bots),))
+            c.execute("INSERT OR REPLACE INTO state VALUES('tournament_positions',?)", (json.dumps(positions),))
+            c.execute("INSERT OR REPLACE INTO state VALUES('tournament_standings',?)", (json.dumps(standings),))
+
+    def get_tournament_standings(self):
+        raw = self._get("tournament_standings", "[]")
+        try:
+            return json.loads(raw or "[]")
+        except Exception:
+            return []
 
     # ---------- execution ----------
     def _open(self, market, price, atr_v, version, p, equity, regime=None):
@@ -636,7 +842,6 @@ class TradingEngine:
         }
 
     def _btc_breaker(self):
-        """True-ish reason string when BTC-EUR fell more than 1.5% over the last 4 closed 15m candles."""
         df = self.candles("BTC-EUR", 20, "15m")
         drop = (df["close"].iloc[-2] / df["close"].iloc[-6] - 1) * 100
         return f"BTC {drop:.1f}% in 1 uur" if drop < -1.5 else ""
@@ -644,7 +849,7 @@ class TradingEngine:
     def _analyze_v2(self, m, p, btc_breaker):
         d15 = add_v2_indicators(self.candles(m, 100, "15m"))
         h4 = self._cached_4h_row(m)
-        c = d15.iloc[-2]  # last fully closed 15m candle
+        c = d15.iloc[-2]
         price = float(d15.iloc[-1].close)
         breaker = btc_breaker
         if not breaker and c.atr_pct > 2.5 * c.atr_avg:
@@ -784,7 +989,7 @@ class TradingEngine:
                 time.sleep(0.15)
         with self.lock:
             eq = self.equity(prices)
-            day_eq = self._day_start_equity(eq)
+            day_eq = self._sync_day_equity(eq)
             dd = (eq - day_eq) / day_eq * 100 if day_eq else 0.0
             if dd <= -self.max_daily_loss and self._get("halted") != "1":
                 self._set("halted", "1")
@@ -815,7 +1020,9 @@ class TradingEngine:
                         continue
                     if self._open(m, s["price"], s["_atr"], version, p, eq, s.get("regime")):
                         open_m.add(m)
-            self.last_signals = {m: {k: v for k, v in s.items() if not k.startswith("_")} for m, s in signals.items()}
+            clean_signals = {m: {k: v for k, v in s.items() if not k.startswith("_")} for m, s in signals.items()}
+            self._update_tournament_locked(clean_signals)
+            self.last_signals = clean_signals
             self.last_scan = now_iso()
             self.is_scanning = False
             self.scan_progress = ""
@@ -826,7 +1033,6 @@ class TradingEngine:
 
     # ---------- backtesting ----------
     def _backtest_data(self, bars=4000):
-        """15m + 4h history per market plus BTC 1h drop series; cached for 30 minutes."""
         cache = getattr(self, "_bt_cache", None)
         if cache and time.time() - cache[0] < 1800:
             return cache[1]
@@ -846,8 +1052,6 @@ class TradingEngine:
         return data
 
     def backtest_params(self, params, data=None, oos_frac=0.3):
-        """Multi-regime backtest across default markets, 0.25% fee per side. The last
-        oos_frac of the time range is reported as out-of-sample."""
         p = sanitize_params({**params, "engine": V2_ENGINE})
         data = data or self._backtest_data()
         t0 = min(d["ts"].iloc[0] for d in data.values())
@@ -869,7 +1073,6 @@ class TradingEngine:
         }
 
     def ensure_v2_candidate(self):
-        """Store V2.0_MULTI_REGIME as a candidate (never auto-approved)."""
         with self._conn() as c:
             if c.execute("SELECT 1 FROM strategies WHERE label=?", (V2_LABEL,)).fetchone():
                 return None
@@ -902,7 +1105,6 @@ class TradingEngine:
 
     @staticmethod
     def _fallback_models(client, primary):
-        """Other flash/pro text models from the API list, newest-looking first."""
         names = []
         try:
             for m in client.models.list():
@@ -922,7 +1124,6 @@ class TradingEngine:
         return names[:2]
 
     def _generate_with_retry(self, client, model, prompt, attempts=3):
-        """Retry on 503/overload with backoff, then try other available models."""
         last = None
         for name in [model, None]:
             candidates = [name] if name else self._fallback_models(client, model)
@@ -950,6 +1151,11 @@ class TradingEngine:
         _, cur = self.active_strategy()
         if not is_v2(cur):
             cur = dict(DEFAULT_PARAMS_V2)
+        standings = self.get_tournament_standings()
+        leader = standings[0] if standings else None
+        seed_params = cur
+        if leader and leader["id"] in TOURNAMENT_BOTS:
+            seed_params = TOURNAMENT_BOTS[leader["id"]]["params"]
         with self._conn() as c:
             recent = [
                 dict(r)
@@ -959,8 +1165,8 @@ class TradingEngine:
             ]
         prompt = (
             "You are a quantitative research agent for a multi-regime (ADX trend/range) 15-minute crypto strategy with a 4H trend filter, breakeven lock and ATR trailing stop. Do not change the key engine. "
-            f"Current params: {json.dumps(cur)}. Allowed ranges: "
-            f"{json.dumps({k: [v[0], v[1]] for k, v in PARAM_BOUNDS_V2.items()})}. "
+            f"Active params: {json.dumps(cur)}. Top tournament bot ({leader['name'] if leader else 'default'}) params: {json.dumps(seed_params)}. "
+            f"Allowed ranges: {json.dumps({k: [v[0], v[1]] for k, v in PARAM_BOUNDS_V2.items()})}. "
             f"Recent closed trades: {json.dumps(recent)}. Propose ONE improved parameter set that generates healthy out-of-sample trades while protecting drawdown. "
             'Reply with JSON only: {"params": {...all keys...}, "rationale": "short Dutch explanation"}.'
         )
@@ -1003,7 +1209,7 @@ class TradingEngine:
     def status(self):
         prices = {m: s["price"] for m, s in self.last_signals.items() if "price" in s}
         eq = self.equity(prices)
-        day_eq = float(self._get("day_equity", eq))
+        day_eq = self._sync_day_equity(eq)
         with self._conn() as c:
             closed = [dict(r) for r in c.execute("SELECT * FROM trades WHERE status='closed' ORDER BY id DESC LIMIT 20")]
             strategies = [dict(r) for r in c.execute("SELECT * FROM strategies ORDER BY version DESC LIMIT 10")]
@@ -1032,6 +1238,7 @@ class TradingEngine:
             "active_version": version,
             "active_params": params,
             "strategies": strategies,
+            "tournament": self.get_tournament_standings(),
             "markets": all_markets,
             "excluded": sorted(self.excluded),
             "gemini_configured": bool(os.getenv("GEMINI_API_KEY")),
