@@ -135,6 +135,8 @@ def index():
         button.success:hover { background: #15803d; }
         button.danger { background: #dc2626; padding: 5px 10px; font-size: 12px; }
         button.danger:hover { background: #b91c1c; }
+        button.buy-btn { background: #16a34a; padding: 4px 10px; font-size: 11px; border-radius: 999px; }
+        button.buy-btn:hover { background: #15803d; }
         .grid-kpi {
           display: grid;
           grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
@@ -186,7 +188,37 @@ def index():
         }
         .badge-active { background: rgba(34, 197, 94, 0.18); color: #86efac; }
         .badge-cand { background: rgba(245, 158, 11, 0.18); color: #fcd34d; }
-        .badge-koop { background: rgba(59, 130, 246, 0.22); color: #93c5fd; }
+        .badge-sell-now {
+          display: inline-block;
+          margin-top: 4px;
+          padding: 2px 8px;
+          border-radius: 999px;
+          font-size: 11px;
+          font-weight: 700;
+          background: rgba(239, 68, 68, 0.22);
+          color: #fca5a5;
+          border: 1px solid rgba(239, 68, 68, 0.45);
+        }
+        .alert-item {
+          display: flex;
+          justify-content: space-between;
+          align-items: flex-start;
+          gap: 12px;
+          padding: 9px 12px;
+          border-radius: 10px;
+          background: var(--panel-2);
+          border: 1px solid var(--border);
+          margin-bottom: 8px;
+          font-size: 13px;
+        }
+        .alert-sell-now {
+          border-color: rgba(239, 68, 68, 0.55);
+          background: rgba(127, 29, 29, 0.24);
+        }
+        .alert-buy {
+          border-color: rgba(34, 197, 94, 0.45);
+          background: rgba(20, 83, 45, 0.22);
+        }
         input[type="text"] {
           background: var(--panel-2);
           color: var(--text);
@@ -227,6 +259,14 @@ def index():
       </div>
 
       <div id="kpis" class="grid-kpi"></div>
+
+      <div class="card" style="margin-bottom: 18px;">
+        <div class="section-title">
+          <span>Meldingen (App &amp; Telefoon)</span>
+          <span id="pushStatusBadge" class="badge">App-meldingen actief</span>
+        </div>
+        <div id="alertsBox">Laden...</div>
+      </div>
 
       <div class="grid-2">
         <div class="card">
@@ -286,6 +326,7 @@ def index():
 
       <script>
         let latestData = null;
+        let seenAlertKeys = new Set();
 
         function setToast(msg) {
           document.getElementById('toast').textContent = msg || '';
@@ -304,10 +345,31 @@ def index():
           return `<span class="${cls}">${n >= 0 ? '+' : ''}€${n.toFixed(2)}</span>`;
         }
 
+        function triggerBrowserNotify(title, body) {
+          if (!('Notification' in window)) return;
+          if (Notification.permission === 'granted') {
+            new Notification(title, { body });
+          } else if (Notification.permission === 'default') {
+            Notification.requestPermission().then(perm => {
+              if (perm === 'granted') new Notification(title, { body });
+            }).catch(() => {});
+          }
+        }
+
         async function refreshStatus() {
           const r = await fetch('/api/status?_=' + Date.now());
           const d = await r.json();
           latestData = d;
+          const alerts = d.alerts || [];
+          alerts.slice(0, 3).forEach(a => {
+            const k = `${a.ts}|${a.title}`;
+            if (!seenAlertKeys.has(k)) {
+              seenAlertKeys.add(k);
+              if (seenAlertKeys.size > 1 && (a.kind === 'sell_now' || a.kind === 'buy')) {
+                triggerBrowserNotify(a.title, a.message);
+              }
+            }
+          });
           renderAll(d);
         }
 
@@ -345,6 +407,7 @@ def index():
             </div>
           `;
 
+          renderAlerts(d.alerts || [], Boolean(d.push_enabled), d.ntfy_topic || '');
           renderTournament(d.tournament || []);
           renderSentiment(sent);
           renderOpenTrades(d.open_trades || []);
@@ -354,6 +417,31 @@ def index():
 
           document.getElementById('lastScanLabel').textContent = d.last_scan ? ('Laatste scan: ' + d.last_scan) : '';
           document.getElementById('logsBox').textContent = (d.log || []).slice(-35).join('\\n') || 'Geen logs';
+        }
+
+        function renderAlerts(alerts, pushEnabled, topic) {
+          const badge = document.getElementById('pushStatusBadge');
+          badge.textContent = pushEnabled ? `Telefoonpush actief (${topic})` : 'App-meldingen actief (ntfy optioneel)';
+          if (!alerts.length) {
+            document.getElementById('alertsBox').innerHTML =
+              '<div class="muted">Nog geen koop- of verkoopmeldingen. Klik op een KOOP-knop bij Marktsignalen om te testen.</div>';
+            return;
+          }
+          document.getElementById('alertsBox').innerHTML = alerts.slice(0, 6).map(a => {
+            const cls = a.kind === 'sell_now' ? 'alert-item alert-sell-now' : (a.kind === 'buy' ? 'alert-item alert-buy' : 'alert-item');
+            const act = a.kind === 'sell_now' && a.market
+              ? `<button class="danger" onclick="manualSell('${a.market}')">Verkoop nu</button>`
+              : '';
+            return `
+              <div class="${cls}">
+                <div>
+                  <strong>${a.title}</strong> <span class="muted">(${(a.ts || '').replace('T', ' ').slice(11, 19)})</span>
+                  <div style="margin-top:2px;">${a.message}</div>
+                </div>
+                ${act}
+              </div>
+            `;
+          }).join('');
         }
 
         function renderTournament(rows) {
@@ -417,13 +505,16 @@ def index():
           const body = trades.map(t => {
             const cur = (sigs[t.market] && sigs[t.market].price) || t.entry_price;
             const pnl = (cur - t.entry_price) * t.qty;
+            const sellBadge = t.sell_now
+              ? `<div class="badge-sell-now">VERKOOP NU · ${t.sell_reason || 'signaal'}</div>`
+              : '';
             return `
               <tr>
-                <td><strong>${t.market}</strong><br><span class="muted">${t.regime || ''}</span></td>
+                <td><strong>${t.market}</strong><br><span class="muted">${t.regime || ''}</span>${sellBadge}</td>
                 <td>€${Number(t.entry_price).toFixed(4)}<br><span class="muted">nu €${Number(cur).toFixed(4)}</span></td>
                 <td>€${Number(t.stop_price || t.stop || 0).toFixed(4)}</td>
                 <td>${fmtEur(pnl)}</td>
-                <td><button class="danger" onclick="manualSell('${t.market}')">Sluit</button></td>
+                <td><button class="danger" onclick="manualSell('${t.market}')">${t.sell_now ? 'Verkoop nu' : 'Sluit'}</button></td>
               </tr>
             `;
           }).join('');
@@ -504,7 +595,9 @@ def index():
             return;
           }
           const body = entries.slice(0, 60).map(([m, s]) => {
-            const sigCls = s.signal === 'KOOP' ? 'badge badge-koop' : 'badge';
+            const sigHtml = s.signal === 'KOOP'
+              ? `<button class="buy-btn" onclick="manualBuy('${m}')">KOOP</button>`
+              : `<span class="badge">${s.signal || '-'}</span>`;
             return `
               <tr>
                 <td><strong>${m}</strong></td>
@@ -512,7 +605,7 @@ def index():
                 <td>${s.regime || '-'}</td>
                 <td>${s.rsi ?? '-'}</td>
                 <td>${s.adx ?? '-'}</td>
-                <td><span class="${sigCls}">${s.signal || '-'}</span></td>
+                <td>${sigHtml}</td>
               </tr>
             `;
           }).join('');
@@ -528,6 +621,18 @@ def index():
           setToast('Scan gestart...');
           await fetch('/api/scan', { method: 'POST' });
           setTimeout(refreshStatus, 600);
+        }
+
+        async function manualBuy(market) {
+          setToast(`${market} kopen...`);
+          const r = await fetch('/api/buy', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ market }),
+          });
+          const j = await r.json().catch(() => ({}));
+          setToast(r.ok ? `${market} gekocht @ €${Number(j.price || 0).toFixed(4)}` : `Fout: ${j.detail || 'kopen mislukt'}`);
+          refreshStatus();
         }
 
         async function proposeAi() {
@@ -557,7 +662,7 @@ def index():
             body: JSON.stringify({ market }),
           });
           if (r.ok) {
-            setToast(`${market} gesloten`);
+            setToast(`${market} verkocht`);
             refreshStatus();
           }
         }
