@@ -1,4 +1,4 @@
-"""Bitvavo trading engine met multi-regime strategie, toernooi en AI-voorstellen."""
+"""Bitvavo trading engine met multi-regime strategie, toernooi, AI-voorstellen en meldingen."""
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
 from datetime import datetime, timezone
 import json
@@ -329,6 +329,8 @@ class TradingEngine:
         self.min_order = float(os.getenv("MIN_ORDER_EUR", "6.0"))
         self.max_positions = int(os.getenv("MAX_OPEN_POSITIONS", "3"))
         self.max_daily_loss = float(os.getenv("MAX_DAILY_LOSS_PCT", "5.0"))
+        self.ntfy_topic = os.getenv("NTFY_TOPIC", "").strip()
+        self.ntfy_server = os.getenv("NTFY_SERVER", "https://ntfy.sh").strip().rstrip("/")
         self.default_markets = _csv(
             "DEFAULT_MARKETS",
             "BTC-EUR,ETH-EUR,SOL-EUR,XRP-EUR,ADA-EUR,LINK-EUR,AVAX-EUR,DOT-EUR,SUI-EUR",
@@ -354,6 +356,8 @@ class TradingEngine:
         self.scan_progress = ""
         self.log = []
         self.scan_log = []
+        self.alerts = []
+        self._last_alert_keys = {}
         self._scheduler_started = False
         self._stop_event = threading.Event()
         self._init_db()
@@ -437,6 +441,46 @@ class TradingEngine:
         with self._conn() as c:
             rows = c.execute("SELECT ts,msg FROM logs ORDER BY id DESC LIMIT ?", (n,)).fetchall()
         return [f"{r['ts']} {r['msg']}" for r in reversed(rows)]
+
+    def _push_phone_notification(self, title, body):
+        if not self.ntfy_topic:
+            return
+        url = f"{self.ntfy_server}/{self.ntfy_topic}"
+        req = urllib.request.Request(
+            url,
+            data=body.encode("utf-8"),
+            headers={
+                "Title": title[:120],
+                "Priority": "high",
+                "Tags": "chart_with_upwards_trend,bell",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5):
+                pass
+        except Exception:
+            pass
+
+    def notify(self, kind, market, title, message, cooldown_sec=900, push_phone=True):
+        key = f"{kind}:{market}:{title}"
+        now = time.time()
+        with self.lock:
+            prev = self._last_alert_keys.get(key, 0.0)
+            if now - prev < cooldown_sec:
+                return
+            self._last_alert_keys[key] = now
+            entry = {
+                "ts": now_iso(),
+                "kind": kind,
+                "market": market,
+                "title": title,
+                "message": message,
+            }
+            self.alerts.insert(0, entry)
+            self.alerts = self.alerts[:25]
+        if push_phone and self.ntfy_topic:
+            threading.Thread(target=self._push_phone_notification, args=(title, message), daemon=True).start()
 
     def _say(self, msg):
         line = f"{now_iso()} {msg}"
@@ -805,10 +849,12 @@ class TradingEngine:
                 ),
             )
         self._set("cash", self.cash() - size)
-        self._say(
+        msg = (
             f"KOOP {market} @ {price:.4f} (€{size:.2f}) {regime or ''} "
             f"[F&G {sent.get('fng_score')} · breedte {sent.get('breadth_pct')}%]".strip()
         )
+        self._say(msg)
+        self.notify("buy", market, f"KOOP {market}", f"{msg} — stop rond {stop:.4f}", cooldown_sec=60)
         return True
 
     def _close(self, t, price, reason):
@@ -825,8 +871,28 @@ class TradingEngine:
                 (price, pnl, now_iso(), reason, t["id"]),
             )
         self._set("cash", self.cash() + t["qty"] * price)
-        self._say(f"VERKOOP {t['market']} @ {price:.4f} P&L €{pnl:.2f} ({reason})")
+        msg = f"VERKOOP {t['market']} @ {price:.4f} P&L €{pnl:+.2f} ({reason})"
+        self._say(msg)
+        self.notify("sell", t["market"], f"VERKOCHT {t['market']}", msg, cooldown_sec=60)
         self._maybe_auto_ai(trigger="trades")
+
+    def _check_sell_now_advice(self, t, s, stop, eff_rsi_exit, p):
+        price = float(s["price"])
+        entry = float(t["entry_price"])
+        pnl_eur = (price - entry) * float(t["qty"])
+        reasons = []
+        if price <= stop * 1.004:
+            reasons.append(f"dicht bij/onder stop (€{stop:.4f})")
+        if (s.get("rsi") or 0) >= eff_rsi_exit:
+            reasons.append(f"RSI {s.get('rsi')} >= {eff_rsi_exit:.1f}")
+        if t.get("regime") == "RANGE" and s.get("_bbm") and price >= float(s["_bbm"]) and price >= entry * (1 + p["be_lock_pct"] / 100):
+            reasons.append("Bollinger-midden bereikt met winstlock")
+        if reasons:
+            adv_text = " · ".join(reasons)
+            msg = f"VERKOOP NU {t['market']} @ €{price:.4f} (P&L €{pnl_eur:+.2f}) — {adv_text}"
+            self.notify("sell_now", t["market"], f"VERKOOP NU: {t['market']}", msg, cooldown_sec=900)
+            return adv_text
+        return ""
 
     def _maybe_auto_ai(self, trigger="periodic"):
         if not os.getenv("GEMINI_API_KEY"):
@@ -951,6 +1017,8 @@ class TradingEngine:
             self._close(t, price, "rsi_take_profit")
         elif t.get("regime") == "RANGE" and price >= s["_bbm"] and price >= e * (1 + p["be_lock_pct"] / 100):
             self._close(t, price, "bollinger_middle")
+        else:
+            self._check_sell_now_advice(t, s, stop, eff_rsi_exit, p)
 
     def _analyze_one(self, m, p, breaker, v2):
         return self._analyze_v2(m, p, breaker) if v2 else self._analyze_legacy(m, p)
@@ -1257,11 +1325,39 @@ class TradingEngine:
         prices = {m: s["price"] for m, s in self.last_signals.items() if "price" in s}
         eq = self.equity(prices)
         day_eq = self._sync_day_equity(eq)
+        _, params = self.active_strategy()
+        sent = self.get_sentiment_context()
+        eff_rsi_exit = min(90.0, max(65.0, float(params.get("rsi_exit", 75.0)) + sent.get("rsi_exit_shift", 0.0)))
+        open_list = []
+        for t in self.open_trades():
+            sig = self.last_signals.get(t["market"]) or {}
+            cur_px = float(sig.get("price") or t["entry_price"])
+            stop_px = float(t.get("stop_price") or t.get("stop") or 0.0)
+            pnl_eur = (cur_px - float(t["entry_price"])) * float(t["qty"])
+            sell_reasons = []
+            if stop_px > 0 and cur_px <= stop_px * 1.004:
+                sell_reasons.append(f"dicht bij/onder stop (€{stop_px:.4f})")
+            if (sig.get("rsi") or 0) >= eff_rsi_exit:
+                sell_reasons.append(f"RSI {sig.get('rsi')} >= {eff_rsi_exit:.1f}")
+            if t.get("regime") == "RANGE" and sig.get("bbm") and cur_px >= float(sig["bbm"]) and cur_px >= float(t["entry_price"]) * (1 + float(params.get("be_lock_pct", 0.6)) / 100):
+                sell_reasons.append("Bollinger-midden met winstlock")
+            t["sell_now"] = bool(sell_reasons)
+            t["sell_reason"] = " · ".join(sell_reasons)
+            if t["sell_now"]:
+                self.notify(
+                    "sell_now",
+                    t["market"],
+                    f"VERKOOP NU: {t['market']}",
+                    f"{t['market']} @ €{cur_px:.4f} (P&L €{pnl_eur:+.2f}) — {t['sell_reason']}",
+                    cooldown_sec=900,
+                )
+            open_list.append(t)
+
         with self._conn() as c:
             closed = [dict(r) for r in c.execute("SELECT * FROM trades WHERE status='closed' ORDER BY id DESC LIMIT 20")]
             strategies = [dict(r) for r in c.execute("SELECT * FROM strategies ORDER BY version DESC LIMIT 10")]
         total_pnl = sum(t["pnl_eur"] or 0 for t in closed)
-        version, params = self.active_strategy()
+        version = self.active_strategy()[0]
         for s in strategies:
             s["params"] = json.loads(s["params"])
             s["backtest"] = json.loads(s["backtest"]) if s["backtest"] else None
@@ -1274,11 +1370,14 @@ class TradingEngine:
             "pnl_today_pct": round((eq - day_eq) / day_eq * 100, 2) if day_eq else 0.0,
             "halted": self._get("halted") == "1",
             "max_daily_loss_pct": self.max_daily_loss,
-            "open_trades": self.open_trades(),
+            "open_trades": open_list,
             "closed_trades": closed,
             "closed_pnl_eur": round(total_pnl, 2),
             "signals": self.last_signals,
-            "sentiment": self.get_sentiment_context(),
+            "sentiment": sent,
+            "alerts": list(self.alerts[:12]),
+            "push_enabled": bool(self.ntfy_topic),
+            "ntfy_topic": self.ntfy_topic,
             "last_scan": self.last_scan,
             "is_scanning": self.is_scanning,
             "scan_progress": self.scan_progress,
