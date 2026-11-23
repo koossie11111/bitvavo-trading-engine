@@ -1,4 +1,4 @@
-"""Bitvavo trading engine met multi-regime strategie, toernooi, AI-voorstellen en meldingen."""
+"""Bitvavo trading engine met multi-regime strategie, toernooi, AI-voorstellen en actuele meldingen."""
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
 from datetime import datetime, timezone
 import json
@@ -462,6 +462,13 @@ class TradingEngine:
         except Exception:
             pass
 
+    def _prune_stale_alerts_locked(self, open_markets):
+        open_set = set(open_markets)
+        self.alerts = [
+            a for a in self.alerts
+            if not (a.get("kind") == "sell_now" and a.get("market") and a.get("market") not in open_set)
+        ]
+
     def notify(self, kind, market, title, message, cooldown_sec=900, push_phone=True):
         key = f"{kind}:{market}:{title}"
         now = time.time()
@@ -470,6 +477,10 @@ class TradingEngine:
             if now - prev < cooldown_sec:
                 return
             self._last_alert_keys[key] = now
+            self.alerts = [
+                a for a in self.alerts
+                if not (a.get("kind") == kind and a.get("market") == market)
+            ]
             entry = {
                 "ts": now_iso(),
                 "kind": kind,
@@ -478,7 +489,7 @@ class TradingEngine:
                 "message": message,
             }
             self.alerts.insert(0, entry)
-            self.alerts = self.alerts[:25]
+            self.alerts = self.alerts[:12]
         if push_phone and self.ntfy_topic:
             threading.Thread(target=self._push_phone_notification, args=(title, message), daemon=True).start()
 
@@ -871,6 +882,8 @@ class TradingEngine:
                 (price, pnl, now_iso(), reason, t["id"]),
             )
         self._set("cash", self.cash() + t["qty"] * price)
+        with self.lock:
+            self.alerts = [a for a in self.alerts if a.get("market") != t["market"]]
         msg = f"VERKOOP {t['market']} @ {price:.4f} P&L €{pnl:+.2f} ({reason})"
         self._say(msg)
         self.notify("sell", t["market"], f"VERKOCHT {t['market']}", msg, cooldown_sec=60)
@@ -892,6 +905,11 @@ class TradingEngine:
             msg = f"VERKOOP NU {t['market']} @ €{price:.4f} (P&L €{pnl_eur:+.2f}) — {adv_text}"
             self.notify("sell_now", t["market"], f"VERKOOP NU: {t['market']}", msg, cooldown_sec=900)
             return adv_text
+        with self.lock:
+            self.alerts = [
+                a for a in self.alerts
+                if not (a.get("kind") == "sell_now" and a.get("market") == t["market"])
+            ]
         return ""
 
     def _maybe_auto_ai(self, trigger="periodic"):
@@ -1147,6 +1165,8 @@ class TradingEngine:
                         continue
                     if self._open(m, s["price"], s["_atr"], version, p, eq, s.get("regime"), sent=sent):
                         open_m.add(m)
+            current_open = [t["market"] for t in self.open_trades()]
+            self._prune_stale_alerts_locked(current_open)
             clean_signals = {m: {k: v for k, v in s.items() if not k.startswith("_")} for m, s in signals.items()}
             self._update_tournament_locked(clean_signals)
             self.last_signals = clean_signals
@@ -1328,8 +1348,13 @@ class TradingEngine:
         _, params = self.active_strategy()
         sent = self.get_sentiment_context()
         eff_rsi_exit = min(90.0, max(65.0, float(params.get("rsi_exit", 75.0)) + sent.get("rsi_exit_shift", 0.0)))
+        open_trades_raw = self.open_trades()
+        open_markets_now = [t["market"] for t in open_trades_raw]
+        with self.lock:
+            self._prune_stale_alerts_locked(open_markets_now)
+
         open_list = []
-        for t in self.open_trades():
+        for t in open_trades_raw:
             sig = self.last_signals.get(t["market"]) or {}
             cur_px = float(sig.get("price") or t["entry_price"])
             stop_px = float(t.get("stop_price") or t.get("stop") or 0.0)
@@ -1351,6 +1376,12 @@ class TradingEngine:
                     f"{t['market']} @ €{cur_px:.4f} (P&L €{pnl_eur:+.2f}) — {t['sell_reason']}",
                     cooldown_sec=900,
                 )
+            else:
+                with self.lock:
+                    self.alerts = [
+                        a for a in self.alerts
+                        if not (a.get("kind") == "sell_now" and a.get("market") == t["market"])
+                    ]
             open_list.append(t)
 
         with self._conn() as c:
