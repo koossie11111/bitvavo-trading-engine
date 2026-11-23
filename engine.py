@@ -153,7 +153,6 @@ def _bool(name, default):
     return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
 
 
-# ---------- indicators ----------
 def ema(s, n):
     return s.ewm(span=n, adjust=False).mean()
 
@@ -167,3 +166,139 @@ def rsi(close, n):
 
 def atr(df, n):
     pc = df["close"].shift()
+    tr = pd.concat(
+        [df["high"] - df["low"], (df["high"] - pc).abs(), (df["low"] - pc).abs()],
+        axis=1,
+    ).max(axis=1)
+    return tr.ewm(alpha=1 / n, adjust=False).mean()
+
+
+def add_indicators(df, p):
+    df = df.copy()
+    df["ema_f"] = ema(df["close"], p["ema_fast"])
+    df["ema_s"] = ema(df["close"], p["ema_slow"])
+    df["rsi"] = rsi(df["close"], p["rsi_period"])
+    df["atr"] = atr(df, p["atr_period"])
+    return df
+
+
+def sanitize_params(raw):
+    if raw.get("engine") == V2_ENGINE:
+        out = dict(DEFAULT_PARAMS_V2)
+        for k, (lo, hi, typ) in PARAM_BOUNDS_V2.items():
+            if k in raw:
+                try:
+                    out[k] = typ(min(max(float(raw[k]), lo), hi))
+                except (TypeError, ValueError):
+                    pass
+        return out
+    out = dict(DEFAULT_PARAMS)
+    for k, (lo, hi, typ) in PARAM_BOUNDS.items():
+        if k in raw:
+            try:
+                out[k] = typ(min(max(float(raw[k]), lo), hi))
+            except (TypeError, ValueError):
+                pass
+    if out["ema_fast"] >= out["ema_slow"]:
+        out["ema_fast"] = max(3, out["ema_slow"] // 2)
+    return out
+
+
+def is_v2(p):
+    return p.get("engine") == V2_ENGINE
+
+
+def adx(df, n=14):
+    up, dn = df["high"].diff(), -df["low"].diff()
+    plus = pd.Series(np.where((up > dn) & (up > 0), up, 0.0), index=df.index)
+    minus = pd.Series(np.where((dn > up) & (dn > 0), dn, 0.0), index=df.index)
+    a = atr(df, n)
+    pdi = 100 * plus.ewm(alpha=1 / n, adjust=False).mean() / a
+    mdi = 100 * minus.ewm(alpha=1 / n, adjust=False).mean() / a
+    dx = 100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)
+    return dx.ewm(alpha=1 / n, adjust=False).mean()
+
+
+def add_v2_indicators(df):
+    df = df.copy()
+    df["ema20"] = ema(df["close"], 20)
+    df["rsi"] = rsi(df["close"], 14)
+    df["atr"] = atr(df, 14)
+    df["atr_pct"] = df["atr"] / df["close"] * 100
+    df["atr_avg"] = df["atr_pct"].rolling(20).mean()
+    df["bbm"] = df["close"].rolling(20).mean()
+    sd = df["close"].rolling(20).std(ddof=0)
+    df["bbu"], df["bbl"] = df["bbm"] + 2 * sd, df["bbm"] - 2 * sd
+    df["vsma"] = df["volume"].rolling(20).mean()
+    df["adx"] = adx(df, 14)
+    return df
+
+
+def add_4h_indicators(df):
+    df = df.copy()
+    df["ema50"] = ema(df["close"], 50)
+    df["ema200"] = ema(df["close"], 200)
+    return df
+
+
+def classify(adx_v, uptrend, breaker, close, ema20, rsi_v, vol, vsma, bbl, p):
+    if breaker:
+        return "PAUSE", breaker, False
+    if not uptrend:
+        return "PAUSE", "4H geen uptrend", False
+    if adx_v >= p["adx_trend"]:
+        ok = (
+            close > ema20
+            and p["rsi_trend_min"] <= rsi_v <= p["rsi_trend_max"]
+            and vol >= p["vol_mult_trend"] * vsma
+        )
+        return "TREND", "", bool(ok)
+    if adx_v < p["adx_range"]:
+        ok = close <= bbl and rsi_v <= p["rsi_range_max"] and vol >= p["vol_mult_range"] * vsma
+        return "RANGE", "", bool(ok)
+    return "PAUSE", "ADX tussen regimes", False
+
+
+def metrics(trades, size_pct, capital):
+    trades = sorted(trades)
+    n = len(trades)
+    if not n:
+        return {
+            "trades": 0,
+            "win_rate": 0.0,
+            "max_dd_pct": 0.0,
+            "profit_factor": None,
+            "net_pnl_eur": 0.0,
+            "net_pnl_pct": 0.0,
+        }
+    size = capital * size_pct / 100
+    pnl = [r * size for _, r in trades]
+    gw, gl = sum(x for x in pnl if x > 0), -sum(x for x in pnl if x < 0)
+    eq, peak, mdd = capital, capital, 0.0
+    for x in pnl:
+        eq += x
+        peak = max(peak, eq)
+        mdd = min(mdd, (eq - peak) / peak)
+    return {
+        "trades": n,
+        "win_rate": round(sum(1 for x in pnl if x > 0) / n * 100, 1),
+        "max_dd_pct": round(mdd * 100, 2),
+        "profit_factor": round(gw / gl, 2) if gl else None,
+        "net_pnl_eur": round(sum(pnl), 2),
+        "net_pnl_pct": round(sum(pnl) / capital * 100, 2),
+    }
+
+
+def simulate_v2(df, p, market):
+    out, pos, pending = [], None, None
+    rows = df.dropna(subset=["adx", "atr_avg", "vsma", "bbl", "h4c", "h4e50", "btc_drop"]).itertuples()
+    for r in rows:
+        if pending and not pos:
+            e = r.open
+            pos = {"entry": e, "stop": e - p["atr_stop"] * pending[0], "hi": e, "regime": pending[1]}
+        pending = None
+        if pos:
+            e = pos["entry"]
+            if r.low <= pos["stop"]:
+                px = min(pos["stop"], r.open)
+                out
