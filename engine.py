@@ -292,16 +292,22 @@ class TradingEngine:
         self.auto_detect = _bool("AUTO_DETECT_HOLDINGS", "true")
         self.excluded = set(_csv("EXCLUDED_MARKETS", "SHIB-EUR"))
         self.scan_all_eur = _bool("SCAN_ALL_EUR_MARKETS", "true")
-        self.scan_workers = max(2, min(16, int(os.getenv("SCAN_WORKERS", "8"))))
-        self.scan_batch_size = max(10, min(60, int(os.getenv("SCAN_BATCH_SIZE", "32"))))
-        self.h4_cache_ttl = max(60, int(os.getenv("H4_CACHE_TTL_SEC", "900")))
+        self.scan_workers = max(2, min(12, int(os.getenv("SCAN_WORKERS", "6"))))
+        self.scan_batch_size = max(10, min(50, int(os.getenv("SCAN_BATCH_SIZE", "25"))))
+        self.h4_cache_ttl = max(60, int(os.getenv("H4_CACHE_TTL_SEC", "1800")))
+        self.scan_interval = max(60, int(os.getenv("SCAN_INTERVAL_SEC", "300")))
+        self.auto_trade = _bool("AUTO_TRADE_ENABLED", "true")
+        self.auto_ai_every_n_trades = max(2, int(os.getenv("AUTO_AI_EVERY_N_TRADES", "5")))
         self._eur_markets_cache = (0.0, [])
         self._h4_cache = {}
         self.last_scan = None
         self.last_signals = {}
+        self.is_scanning = False
+        self.scan_progress = ""
         self.log = []
         self.scan_log = []
-        self._candidate_done = False
+        self._scheduler_started = False
+        self._stop_event = threading.Event()
         self._init_db()
 
     # ---------- storage ----------
@@ -353,7 +359,7 @@ class TradingEngine:
         with self.lock, self._conn() as c:
             c.execute("INSERT OR REPLACE INTO state VALUES(?,?)", (key, str(value)))
 
-    def _recent_logs(self, n=15):
+    def _recent_logs(self, n=20):
         with self._conn() as c:
             rows = c.execute("SELECT ts,msg FROM logs ORDER BY id DESC LIMIT ?", (n,)).fetchall()
         return [f"{r['ts']} {r['msg']}" for r in reversed(rows)]
@@ -377,19 +383,19 @@ class TradingEngine:
     # ---------- market data ----------
     @staticmethod
     def _http(url, retries=2):
-        req = urllib.request.Request(url, headers={"User-Agent": "trading-engine/1.1"})
+        req = urllib.request.Request(url, headers={"User-Agent": "trading-engine/1.2"})
         for attempt in range(retries + 1):
             try:
                 with urllib.request.urlopen(req, timeout=12) as r:
                     return json.loads(r.read())
             except urllib.error.HTTPError as e:
                 if e.code == 429 and attempt < retries:
-                    time.sleep(0.5 * (attempt + 1))
+                    time.sleep(0.6 * (attempt + 1))
                     continue
                 raise
             except Exception:
                 if attempt < retries:
-                    time.sleep(0.25 * (attempt + 1))
+                    time.sleep(0.3 * (attempt + 1))
                     continue
                 raise
 
@@ -542,6 +548,27 @@ class TradingEngine:
             )
         self._set("cash", self.cash() + t["qty"] * price)
         self._say(f"VERKOOP {t['market']} @ {price:.4f} P&L €{pnl:.2f} ({reason})")
+        self._maybe_auto_ai()
+
+    def _maybe_auto_ai(self):
+        if not os.getenv("GEMINI_API_KEY"):
+            return
+        try:
+            with self._conn() as c:
+                closed_cnt = c.execute("SELECT COUNT(*) AS n FROM trades WHERE status='closed'").fetchone()["n"]
+                has_candidate = c.execute("SELECT 1 FROM strategies WHERE status='candidate'").fetchone()
+            last_ai_at = int(self._get("last_ai_closed_count", "0"))
+            if closed_cnt >= last_ai_at + self.auto_ai_every_n_trades and not has_candidate:
+                self._set("last_ai_closed_count", closed_cnt)
+                threading.Thread(target=self._safe_propose_ai, daemon=True).start()
+        except Exception:
+            pass
+
+    def _safe_propose_ai(self):
+        try:
+            self.propose_ai_improvement()
+        except Exception as e:
+            self._say(f"Automatisch AI-voorstel mislukt: {e}")
 
     def manual_buy(self, market):
         m = str(market).upper().strip()
@@ -581,7 +608,7 @@ class TradingEngine:
             self._close(target, price, "manual_sell")
             return {"market": m, "price": price}
 
-    # ---------- scan ----------
+    # ---------- scan & scheduler ----------
     def _analyze_legacy(self, m, p):
         df = add_indicators(self.candles(m, 100, "15m"), p)
         last = df.iloc[-1]
@@ -649,8 +676,49 @@ class TradingEngine:
     def _analyze_one(self, m, p, breaker, v2):
         return self._analyze_v2(m, p, breaker) if v2 else self._analyze_legacy(m, p)
 
-    def scan(self):
+    def start_background_scan(self, source="manual"):
         with self.lock:
+            if self.is_scanning:
+                return False
+            self.is_scanning = True
+            self.scan_progress = "Starten..."
+
+        def _runner():
+            try:
+                self.scan(source=source)
+            finally:
+                with self.lock:
+                    self.is_scanning = False
+                    self.scan_progress = ""
+
+        threading.Thread(target=_runner, daemon=True).start()
+        return True
+
+    def start_scheduler(self):
+        with self.lock:
+            if self._scheduler_started:
+                return
+            self._scheduler_started = True
+
+        def _loop():
+            self._say(f"Autobot gestart (scan elke {self.scan_interval}s, auto_trade={self.auto_trade})")
+            try:
+                self.ensure_v2_candidate()
+            except Exception:
+                pass
+            while not self._stop_event.is_set():
+                if self.auto_trade:
+                    self.start_background_scan(source="auto")
+                self._stop_event.wait(self.scan_interval)
+
+        threading.Thread(target=_loop, daemon=True).start()
+
+    def stop_scheduler(self):
+        self._stop_event.set()
+
+    def scan(self, source="manual"):
+        with self.lock:
+            self.is_scanning = True
             self.scan_log = []
             version, p = self.active_strategy()
             v2 = is_v2(p)
@@ -664,9 +732,11 @@ class TradingEngine:
                     self.scan_log.append(f"Circuit breaker actief: {breaker}")
             prices, signals = {}, {}
             target_markets = self.scan_markets()
+            total = len(target_markets)
             batch_size = self.scan_batch_size
             workers = min(self.scan_workers, batch_size)
-            for idx in range(0, len(target_markets), batch_size):
+            for idx in range(0, total, batch_size):
+                self.scan_progress = f"{min(idx + batch_size, total)}/{total}"
                 batch = target_markets[idx : idx + batch_size]
                 batch_results = {}
                 with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -687,7 +757,9 @@ class TradingEngine:
                         )
                     else:
                         self.scan_log.append(f"{m}: fout {res.get('error', 'onbekend')}")
-                if idx + batch_size < len(target_markets):
+                # Tussentijds bijwerken zodat de UI al live meeloopt
+                self.last_signals = {m: {k: v for k, v in s.items() if not k.startswith("_")} for m, s in signals.items()}
+                if idx + batch_size < total:
                     time.sleep(0.1)
             eq = self.equity(prices)
             day_eq = self._day_start_equity(eq)
@@ -723,6 +795,10 @@ class TradingEngine:
                         open_m.add(m)
             self.last_signals = {m: {k: v for k, v in s.items() if not k.startswith("_")} for m, s in signals.items()}
             self.last_scan = now_iso()
+            self.is_scanning = False
+            self.scan_progress = ""
+            buy_cnt = sum(1 for s in signals.values() if s.get("_entry"))
+            self._say(f"Scan ({source}) klaar: {len(signals)} markten, {buy_cnt} koopsignalen, {len(self.open_trades())} open")
             self.scan_log.append(f"Scan klaar: {len(signals)} markten, {len(self.open_trades())} open")
             return self.last_signals
 
@@ -914,6 +990,7 @@ class TradingEngine:
         for s in strategies:
             s["params"] = json.loads(s["params"])
             s["backtest"] = json.loads(s["backtest"]) if s["backtest"] else None
+        all_markets = self.scan_markets()
         return {
             "mode": self.mode,
             "equity": round(eq, 2),
@@ -928,10 +1005,12 @@ class TradingEngine:
             "closed_pnl_eur": round(total_pnl, 2),
             "signals": self.last_signals,
             "last_scan": self.last_scan,
+            "is_scanning": self.is_scanning,
+            "scan_progress": self.scan_progress,
             "active_version": version,
             "active_params": params,
             "strategies": strategies,
-            "markets": self.markets(),
+            "markets": all_markets,
             "excluded": sorted(self.excluded),
             "gemini_configured": bool(os.getenv("GEMINI_API_KEY")),
             "log": self._recent_logs(),
