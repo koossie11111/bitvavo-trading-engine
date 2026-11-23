@@ -147,6 +147,10 @@ IDEA_ARCHETYPES = {
         "label": "Ruime Swing-Runner",
         "overrides": {"adx_trend": 24.0, "rsi_trend_min": 35.0, "rsi_trend_max": 68.0, "vol_mult_trend": 1.1, "atr_stop": 2.2, "atr_trail": 2.4, "be_trigger_pct": 1.5, "rsi_exit": 82.0},
     },
+    "breakout_guard": {
+        "label": "Breakout-Wachter",
+        "overrides": {"adx_trend": 28.0, "adx_range": 21.0, "rsi_range_max": 34.0, "vol_mult_trend": 1.5, "atr_stop": 1.9, "atr_trail": 1.8, "rsi_exit": 74.0},
+    },
 }
 
 TOURNAMENT_BOTS = {
@@ -357,35 +361,52 @@ def is_v2(p):
     return p.get("engine") == V2_ENGINE
 
 
-def classify(adx_v, uptrend, breaker, close, ema20, rsi_v, vol, vsma, bbl, p):
+def classify(adx_v, uptrend, breaker, close, ema20, rsi_v, vol, vsma, bbl, p, breadth_pct=None):
     if breaker:
         return "PAUSE", f"Breaker: {breaker}", False
     if not uptrend:
         return "PAUSE", "4H geen uptrend", False
-    if adx_v >= p["adx_trend"]:
+
+    # Brede marktbreedte-aanpassing: bij zwakke breedte (<35%) strenger op breakouts, iets ruimer op range-dips
+    trend_adx_req = float(p["adx_trend"])
+    trend_vol_mult = float(p["vol_mult_trend"])
+    range_adx_req = float(p["adx_range"])
+    range_rsi_max = float(p["rsi_range_max"])
+
+    if breadth_pct is not None and breadth_pct > 0:
+        if breadth_pct < 35.0:
+            trend_adx_req += 2.0
+            trend_vol_mult = round(trend_vol_mult * 1.15, 2)
+            range_adx_req = min(26.0, range_adx_req + 2.0)
+            range_rsi_max = min(40.0, range_rsi_max + 2.0)
+        elif breadth_pct >= 60.0:
+            trend_adx_req = max(18.0, trend_adx_req - 1.5)
+            trend_vol_mult = round(max(0.8, trend_vol_mult * 0.92), 2)
+
+    if adx_v >= trend_adx_req:
         reasons = []
         if not (close > ema20):
             reasons.append("koers <= EMA20")
         if not (p["rsi_trend_min"] <= rsi_v <= p["rsi_trend_max"]):
             reasons.append(f"RSI {rsi_v:.1f} buiten {p['rsi_trend_min']:.0f}-{p['rsi_trend_max']:.0f}")
-        if not (vsma and vol >= p["vol_mult_trend"] * vsma):
+        if not (vsma and vol >= trend_vol_mult * vsma):
             reasons.append("volume te laag voor trend")
         ok = len(reasons) == 0
         return "TREND", ("Klaar voor trend-instap" if ok else ", ".join(reasons)), bool(ok)
-    if adx_v < p["adx_range"]:
+    if adx_v < range_adx_req:
         reasons = []
         if not (close <= bbl):
             reasons.append("koers boven onder-Bollinger")
-        if not (rsi_v <= p["rsi_range_max"]):
-            reasons.append(f"RSI {rsi_v:.1f} > {p['rsi_range_max']:.0f}")
+        if not (rsi_v <= range_rsi_max):
+            reasons.append(f"RSI {rsi_v:.1f} > {range_rsi_max:.0f}")
         if not (vsma and vol >= p["vol_mult_range"] * vsma):
             reasons.append("volume te laag voor dip")
         ok = len(reasons) == 0
         return "RANGE", ("Klaar voor range-dip" if ok else ", ".join(reasons)), bool(ok)
-    return "PAUSE", f"ADX {adx_v:.1f} tussen range ({p['adx_range']:.0f}) en trend ({p['adx_trend']:.0f})", False
+    return "PAUSE", f"ADX {adx_v:.1f} tussen range ({range_adx_req:.0f}) en trend ({trend_adx_req:.0f})", False
 
 
-def metrics(trades, size_pct, capital):
+def metrics(trades, size_pct, capital, extra_slippage_pct=0.0):
     trades = sorted(trades)
     n = len(trades)
     if not n:
@@ -398,7 +419,7 @@ def metrics(trades, size_pct, capital):
             "net_pnl_pct": 0.0,
         }
     size = capital * size_pct / 100
-    pnl = [r * size for _, r in trades]
+    pnl = [(r - extra_slippage_pct / 100) * size for _, r in trades]
     gw, gl = sum(x for x in pnl if x > 0), -sum(x for x in pnl if x < 0)
     eq, peak, mdd = capital, capital, 0.0
     for x in pnl:
@@ -474,11 +495,13 @@ class TradingEngine:
         self.auto_trade = _bool("AUTO_TRADE_ENABLED", "true")
         self.auto_ai_every_n_trades = max(2, int(os.getenv("AUTO_AI_EVERY_N_TRADES", "4")))
         self.auto_ai_interval_sec = max(1800, int(os.getenv("AUTO_AI_INTERVAL_SEC", "21600")))
+        self.coin_stop_cooldown_sec = max(600, int(os.getenv("COIN_STOP_COOLDOWN_SEC", "7200")))
         self._eur_markets_cache = (0.0, [])
         self._h4_cache = {}
         self._fng_cache = (0.0, None)
         self._fng_err_logged_at = 0.0
         self._news_last_fetch = 0.0
+        self._coin_stop_times = {}
         self.last_scan = None
         self.last_signals = {}
         self.is_scanning = False
@@ -786,14 +809,14 @@ class TradingEngine:
             recent_rows = [
                 dict(r)
                 for r in c.execute(
-                    "SELECT uid,source,sphere,title,link,market,sentiment,impact,published_at,fetched_at,"
+                    "SELECT uid,source,sphere,title,link,market,sentiment,impact,published_at,fetched_at,fetched_ts,"
                     "ret_15m,ret_1h,ret_4h FROM news_events ORDER BY fetched_ts DESC LIMIT 30"
                 ).fetchall()
             ]
             active_rows = [
                 dict(r)
                 for r in c.execute(
-                    "SELECT sphere,market,sentiment,impact,ret_15m,ret_1h,ret_4h FROM news_events WHERE fetched_ts >= ?",
+                    "SELECT sphere,market,sentiment,impact,fetched_ts,ret_15m,ret_1h,ret_4h FROM news_events WHERE fetched_ts >= ?",
                     (now - 6 * 3600,),
                 ).fetchall()
             ]
@@ -812,7 +835,16 @@ class TradingEngine:
 
         for sp in SPHERES:
             sp_act = [r for r in active_rows if r["sphere"] == sp]
-            avg_sent = round(sum(r["sentiment"] for r in sp_act) / len(sp_act), 2) if sp_act else 0.0
+            weighted_sum = 0.0
+            weight_tot = 0.0
+            for r in sp_act:
+                age_h = max(0.0, (now - float(r.get("fetched_ts") or now)) / 3600.0)
+                decay = 1.0 if age_h <= 2.0 else (0.6 if age_h <= 4.0 else 0.35)
+                if r.get("impact") == "HOOG":
+                    decay *= 1.25
+                weighted_sum += float(r["sentiment"] or 0) * decay
+                weight_tot += decay
+            avg_sent = round(weighted_sum / weight_tot, 2) if weight_tot > 0 else 0.0
             active_by_sphere[sp] = avg_sent
 
             sp_study = [r for r in study_rows if r["sphere"] == sp]
@@ -838,9 +870,11 @@ class TradingEngine:
 
         for r in active_rows:
             m = r["market"]
+            age_h = max(0.0, (now - float(r.get("fetched_ts") or now)) / 3600.0)
+            fresh_mult = 1.0 if age_h <= 2.0 else 0.5
             if r["sentiment"] > 0:
-                coin_boost[m] = coin_boost.get(m, 0) + r["sentiment"]
-            elif r["sentiment"] <= -2 or (r["sphere"] == "Protocol & Exploits" and r["sentiment"] < 0):
+                coin_boost[m] = round(coin_boost.get(m, 0.0) + float(r["sentiment"]) * fresh_mult, 2)
+            elif r["sentiment"] <= -2 or (r["sphere"] == "Protocol & Exploits" and r["sentiment"] < 0 and age_h <= 4.0):
                 coin_risk.add(m)
 
         return {
@@ -1243,6 +1277,8 @@ class TradingEngine:
                 "UPDATE trades SET status='closed',exit_price=?,pnl_eur=?,closed_at=?,reason=? WHERE id=?",
                 (price, pnl, now_iso(), reason, t["id"]),
             )
+        if reason in ("stop", "trailing_stop") and pnl < 0:
+            self._coin_stop_times[t["market"]] = time.time()
         self._set("cash", self.cash() + t["qty"] * price)
         with self.lock:
             self.alerts = [a for a in self.alerts if a.get("market") != t["market"]]
@@ -1354,14 +1390,16 @@ class TradingEngine:
         drop = (df["close"].iloc[-2] / df["close"].iloc[-6] - 1) * 100
         return f"BTC {drop:.1f}% in 1 uur" if drop < -1.5 else ""
 
-    def _analyze_v2(self, m, p, btc_breaker):
+    def _analyze_v2(self, m, p, btc_breaker, breadth_pct=None):
         d15 = add_v2_indicators(self.candles(m, 100, "15m"))
         h4 = self._cached_4h_row(m)
         c = d15.iloc[-2]
         price = float(d15.iloc[-1].close)
         breaker = btc_breaker or (f"ATR% {c.atr_pct:.2f} > 2.5x gemiddelde" if c.atr_pct > 2.5 * c.atr_avg else "")
         up = h4["trend_4h"]
-        regime, reason, ok = classify(c.adx, up, breaker, c.close, c.ema20, c.rsi, c.volume, c.vsma, c.bbl, p)
+        regime, reason, ok = classify(
+            c.adx, up, breaker, c.close, c.ema20, c.rsi, c.volume, c.vsma, c.bbl, p, breadth_pct=breadth_pct
+        )
         return {
             "price": price,
             "rsi": round(float(c.rsi), 1),
@@ -1401,8 +1439,8 @@ class TradingEngine:
         else:
             self._check_sell_now_advice(t, s, stop, eff_rsi_exit, p)
 
-    def _analyze_one(self, m, p, breaker, v2):
-        return self._analyze_v2(m, p, breaker) if v2 else self._analyze_legacy(m, p)
+    def _analyze_one(self, m, p, breaker, v2, breadth_pct=None):
+        return self._analyze_v2(m, p, breaker, breadth_pct=breadth_pct) if v2 else self._analyze_legacy(m, p)
 
     def start_background_scan(self, source="manual"):
         with self.lock:
@@ -1450,6 +1488,7 @@ class TradingEngine:
             self.is_scanning = True
             self.scan_log = []
             version, p = self.active_strategy()
+            prev_breadth = self.get_sentiment_context().get("breadth_pct")
         v2 = is_v2(p)
         breaker = ""
         if v2:
@@ -1470,7 +1509,10 @@ class TradingEngine:
             batch = target_markets[idx : idx + batch_size]
             batch_results = {m: {"error": "timeout"} for m in batch}
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = {pool.submit(self._analyze_one, m, p, breaker, v2): m for m in batch}
+                futures = {
+                    pool.submit(self._analyze_one, m, p, breaker, v2, prev_breadth): m
+                    for m in batch
+                }
                 try:
                     for fut in as_completed(futures, timeout=25):
                         m = futures[fut]
@@ -1505,21 +1547,30 @@ class TradingEngine:
             coin_risk = set(news_ctx.get("coin_risk") or [])
             coin_boost = news_ctx.get("coin_boost") or {}
             macro_risk_off = bool(news_ctx.get("macro_risk_off"))
+            now_ts = time.time()
 
             for m, s in signals.items():
                 if "price" not in s:
                     continue
-                boost_val = int(coin_boost.get(m, 0) or 0)
+                boost_val = float(coin_boost.get(m, 0.0) or 0.0)
+                last_stop = self._coin_stop_times.get(m, 0.0)
+                in_cooldown = (now_ts - last_stop) < self.coin_stop_cooldown_sec
                 if m in coin_risk:
                     s["news_flag"] = "NIEUWS-RISICO"
                     if s.get("_entry"):
                         s["_entry"] = False
                         s["signal"] = "PAUSE"
                         s["reason"] = "Geblokkeerd door nieuws-risico op munt"
+                elif in_cooldown:
+                    s["news_flag"] = "STOP-COOLDOWN"
+                    if s.get("_entry"):
+                        s["_entry"] = False
+                        s["signal"] = "WACHT"
+                        s["reason"] = "Tijdelijke rust na recente verlies-stop"
                 elif macro_risk_off and s.get("regime") == "TREND":
                     s["news_flag"] = "MACRO RISK-OFF"
                 elif boost_val > 0:
-                    s["news_flag"] = f"NIEUWS +{boost_val}"
+                    s["news_flag"] = f"NIEUWS +{boost_val:.1f}"
                 else:
                     s["news_flag"] = "-"
 
@@ -1556,7 +1607,7 @@ class TradingEngine:
                     if sent["fng_score"] >= 80 and (s.get("rsi") or 0) > (p["rsi_trend_max"] - 3):
                         s["reason"] = "Oververhit (F&G >= 80 & hoge RSI)"
                         continue
-                    news_note = f"nieuws +{coin_boost[m]}" if coin_boost.get(m, 0) > 0 else ""
+                    news_note = f"nieuws +{coin_boost[m]:.1f}" if coin_boost.get(m, 0.0) > 0 else ""
                     if self._open(m, s["price"], s["_atr"], version, p, eq, s.get("regime"), sent=sent, news_note=news_note):
                         open_m.add(m)
             current_open = [t["market"] for t in self.open_trades()]
@@ -1599,15 +1650,20 @@ class TradingEngine:
         t0 = min(d["ts"].iloc[0] for d in data.values())
         t1 = max(d["ts"].iloc[-1] for d in data.values())
         cut = t0 + (t1 - t0) * (1 - oos_frac)
+        recent_cut = t0 + (t1 - t0) * 0.5
         trades = [t for m, d in data.items() for t in simulate_v2(d, p, m)]
         a, b = [t for t in trades if t[0] < cut], [t for t in trades if t[0] >= cut]
-        ins = metrics(a, self.position_pct, self.start_capital)
-        oos = metrics(b, self.position_pct, self.start_capital)
-        score = oos["net_pnl_pct"] + 0.5 * oos["max_dd_pct"] - (2.0 if oos["trades"] < 10 else 0.0)
+        recent_trades = [t for t in trades if t[0] >= recent_cut]
+        ins = metrics(a, self.position_pct, self.start_capital, extra_slippage_pct=0.05)
+        oos = metrics(b, self.position_pct, self.start_capital, extra_slippage_pct=0.05)
+        recent_m = metrics(recent_trades, self.position_pct, self.start_capital, extra_slippage_pct=0.05)
+        blended_oos = 0.65 * oos["net_pnl_pct"] + 0.35 * recent_m["net_pnl_pct"]
+        score = blended_oos + 0.5 * oos["max_dd_pct"] - (2.5 if oos["trades"] < 8 else 0.0)
         return {
             "params": p,
             "in_sample": ins,
             "out_of_sample": oos,
+            "recent_window": recent_m,
             "score": round(score, 3),
             "markets": list(data),
             "fee_per_side_pct": FEE * 100,
@@ -1615,7 +1671,7 @@ class TradingEngine:
         }
 
     def run_idea_factory(self, iterations=120, promote_best=True):
-        """Test combinaties van entry/exit/filter-parameters op In-Sample + Out-of-Sample en bewaart de topresultaten."""
+        """Test combinaties van entry/exit/filter-parameters over In-Sample, Out-of-Sample en recent venster."""
         iters = max(20, min(400, int(iterations or 120)))
         data = self._backtest_data()
         _, cur = self.active_strategy()
@@ -1637,7 +1693,8 @@ class TradingEngine:
             bt = self.backtest_params(candidate, data=data)
             oos = bt["out_of_sample"]
             ins = bt["in_sample"]
-            robust = (oos["trades"] >= 8) and (oos["max_dd_pct"] > -12.0)
+            rec = bt["recent_window"]
+            robust = (oos["trades"] >= 8) and (oos["max_dd_pct"] > -12.0) and (rec["net_pnl_pct"] >= -2.0)
             results.append({
                 "id": f"IF-{i + 1:03d}",
                 "archetype": arch["label"],
@@ -1647,6 +1704,7 @@ class TradingEngine:
                 "oos_win_rate": oos["win_rate"],
                 "oos_dd_pct": oos["max_dd_pct"],
                 "oos_trades": oos["trades"],
+                "recent_pnl_pct": rec["net_pnl_pct"],
                 "ins_pnl_pct": ins["net_pnl_pct"],
                 "params": candidate,
             })
@@ -1677,7 +1735,7 @@ class TradingEngine:
                             "idea_factory",
                             best["score"],
                             json.dumps({"candidate": self.backtest_params(best["params"], data=data)}),
-                            f"Idea Factory ({best['archetype']}): OOS {best['oos_pnl_pct']:+.2f}%, WR {best['oos_win_rate']}%, DD {best['oos_dd_pct']}%",
+                            f"Idea Factory ({best['archetype']}): OOS {best['oos_pnl_pct']:+.2f}%, Recent {best['recent_pnl_pct']:+.2f}%, WR {best['oos_win_rate']}%, DD {best['oos_dd_pct']}%",
                             now_iso(),
                             f"IF-{best['archetype']}",
                         ),
@@ -1721,9 +1779,10 @@ class TradingEngine:
         news = self.get_news_overview()
         factory = self.get_idea_factory_state()
         with self._conn() as c:
-            closed = [dict(r) for r in c.execute("SELECT * FROM trades WHERE status='closed' ORDER BY id DESC LIMIT 40")]
+            closed = [dict(r) for r in c.execute("SELECT * FROM trades WHERE status='closed' ORDER BY id DESC LIMIT 60")]
 
         by_reason = {}
+        by_market = {}
         for t in closed:
             rk = t.get("reason") or "onbekend"
             by_reason.setdefault(rk, {"count": 0, "pnl_eur": 0.0, "wins": 0})
@@ -1732,12 +1791,26 @@ class TradingEngine:
             if float(t.get("pnl_eur") or 0.0) > 0:
                 by_reason[rk]["wins"] += 1
 
+            mk = t.get("market") or "onbekend"
+            by_market[mk] = round(by_market.get(mk, 0.0) + float(t.get("pnl_eur") or 0.0), 2)
+
         by_regime = {}
         for t in closed:
             rg = t.get("regime") or "ONBEKEND"
             by_regime.setdefault(rg, {"count": 0, "pnl_eur": 0.0})
             by_regime[rg]["count"] += 1
             by_regime[rg]["pnl_eur"] = round(by_regime[rg]["pnl_eur"] + float(t.get("pnl_eur") or 0.0), 2)
+
+        sorted_coins = sorted(by_market.items(), key=lambda x: x[1])
+        worst_coins = sorted_coins[:3]
+        best_coins = sorted(by_market.items(), key=lambda x: x[1], reverse=True)[:3]
+
+        filter_counts = {}
+        for s in self.last_signals.values():
+            if isinstance(s, dict) and s.get("reason"):
+                rk = s["reason"]
+                filter_counts[rk] = filter_counts.get(rk, 0) + 1
+        top_filters = sorted(filter_counts.items(), key=lambda x: x[1], reverse=True)[:4]
 
         suggestions = []
         stop_stats = by_reason.get("stop") or by_reason.get("trailing_stop")
@@ -1747,12 +1820,14 @@ class TradingEngine:
             suggestions.append(f"Lage marktbreedte ({sent['breadth_pct']}%): focus op range-dips en vermijd achter breakouts aan rennen in zwakke markten.")
         if news.get("coin_risk"):
             suggestions.append(f"Actieve nieuws-risico's op {', '.join(news['coin_risk'])}: houd deze markten uit nieuwe instappen.")
+        if worst_coins and worst_coins[0][1] < -0.15:
+            suggestions.append(f"Grootste druk op munten: {', '.join(f'{m} ({v:+.2f})' for m, v in worst_coins if v < 0)}.")
         if not suggestions:
             suggestions.append("Systeem draait stabiel: draai een grotere Idea Factory-batch om out-of-sample win-rate en drawdown verder aan te scherpen.")
 
         best_if = factory["top_5"][0] if factory.get("top_5") else None
         best_label = (
-            f"{best_if['archetype']} (OOS {best_if['oos_pnl_pct']:+.2f}%, score {best_if['score']})"
+            f"{best_if['archetype']} (OOS {best_if['oos_pnl_pct']:+.2f}%, Recent {best_if.get('recent_pnl_pct', 0.0):+.2f}%, score {best_if['score']})"
             if best_if
             else "nog niet gedraaid"
         )
@@ -1771,7 +1846,10 @@ class TradingEngine:
                 "sample_size": len(closed),
                 "by_exit_reason": by_reason,
                 "by_regime": by_regime,
+                "best_coins": best_coins,
+                "worst_coins": worst_coins,
             },
+            "top_filter_reasons": top_filters,
             "idea_factory": {
                 "total_tested": factory.get("total_tested", 0),
                 "best_candidate": best_if,
@@ -1785,6 +1863,8 @@ class TradingEngine:
             f"Markt: F&G {sent['fng_score']} ({sent['fng_label']}) | Breedte {sent['breadth_pct']}% | Regimes {sent['trend_count']}T / {sent['range_count']}R",
             f"Nieuws-risico's: {', '.join(news.get('coin_risk') or ['geen'])} | Macro risk-off: {news.get('macro_risk_off')}",
             f"Gesloten trades ({len(closed)}): per exit = {json.dumps(by_reason)} | per regime = {json.dumps(by_regime)}",
+            f"Munten beste/slechtste: {json.dumps({'best': best_coins, 'worst': worst_coins})}",
+            f"Top filterredenen: {json.dumps(top_filters)}",
             f"Idea Factory totaal getest: {factory.get('total_tested', 0)} | Beste: {best_label}",
             "Verbeterpunten voor volgende iteratie:",
         ] + [f"- {s}" for s in suggestions]
