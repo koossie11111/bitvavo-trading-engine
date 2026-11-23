@@ -1,5 +1,6 @@
-"""Bitvavo self-improving trading engine (paper by default) with 2-sided sentiment & daily arena."""
+"""Bitvavo trading engine met multi-regime strategie, toernooi en AI-voorstellen."""
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
+from datetime import datetime, timezone
 import json
 import os
 import sqlite3
@@ -7,17 +8,15 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
 
+from dotenv import load_dotenv
 import numpy as np
 import pandas as pd
-from dotenv import load_dotenv
 
 load_dotenv()
 
 
 def resolve_db_path():
-    """DB_PATH env wins; else /data/trading.db (Railway volume); else a local file."""
     if os.getenv("DB_PATH"):
         path = os.environ["DB_PATH"]
     else:
@@ -41,7 +40,7 @@ FNG_API = "https://api.alternative.me/fng/?limit=2"
 
 V2_ENGINE = "V2_PRO_REGIME"
 V2_LABEL = "V2.0_MULTI_REGIME"
-FEE = 0.0025  # Bitvavo taker fee per side
+FEE = 0.0025
 
 DEFAULT_PARAMS_V2 = {
     "engine": V2_ENGINE,
@@ -173,12 +172,45 @@ def atr(df, n):
     return tr.ewm(alpha=1 / n, adjust=False).mean()
 
 
+def adx(df, n=14):
+    up, dn = df["high"].diff(), -df["low"].diff()
+    plus = pd.Series(np.where((up > dn) & (up > 0), up, 0.0), index=df.index)
+    minus = pd.Series(np.where((dn > up) & (dn > 0), dn, 0.0), index=df.index)
+    a = atr(df, n)
+    pdi = 100 * plus.ewm(alpha=1 / n, adjust=False).mean() / a
+    mdi = 100 * minus.ewm(alpha=1 / n, adjust=False).mean() / a
+    dx = 100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)
+    return dx.ewm(alpha=1 / n, adjust=False).mean()
+
+
 def add_indicators(df, p):
     df = df.copy()
     df["ema_f"] = ema(df["close"], p["ema_fast"])
     df["ema_s"] = ema(df["close"], p["ema_slow"])
     df["rsi"] = rsi(df["close"], p["rsi_period"])
     df["atr"] = atr(df, p["atr_period"])
+    return df
+
+
+def add_v2_indicators(df):
+    df = df.copy()
+    df["ema20"] = ema(df["close"], 20)
+    df["rsi"] = rsi(df["close"], 14)
+    df["atr"] = atr(df, 14)
+    df["atr_pct"] = df["atr"] / df["close"] * 100
+    df["atr_avg"] = df["atr_pct"].rolling(20).mean()
+    df["bbm"] = df["close"].rolling(20).mean()
+    sd = df["close"].rolling(20).std(ddof=0)
+    df["bbu"], df["bbl"] = df["bbm"] + 2 * sd, df["bbm"] - 2 * sd
+    df["vsma"] = df["volume"].rolling(20).mean()
+    df["adx"] = adx(df, 14)
+    return df
+
+
+def add_4h_indicators(df):
+    df = df.copy()
+    df["ema50"] = ema(df["close"], 50)
+    df["ema200"] = ema(df["close"], 200)
     return df
 
 
@@ -206,39 +238,6 @@ def sanitize_params(raw):
 
 def is_v2(p):
     return p.get("engine") == V2_ENGINE
-
-
-def adx(df, n=14):
-    up, dn = df["high"].diff(), -df["low"].diff()
-    plus = pd.Series(np.where((up > dn) & (up > 0), up, 0.0), index=df.index)
-    minus = pd.Series(np.where((dn > up) & (dn > 0), dn, 0.0), index=df.index)
-    a = atr(df, n)
-    pdi = 100 * plus.ewm(alpha=1 / n, adjust=False).mean() / a
-    mdi = 100 * minus.ewm(alpha=1 / n, adjust=False).mean() / a
-    dx = 100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)
-    return dx.ewm(alpha=1 / n, adjust=False).mean()
-
-
-def add_v2_indicators(df):
-    df = df.copy()
-    df["ema20"] = ema(df["close"], 20)
-    df["rsi"] = rsi(df["close"], 14)
-    df["atr"] = atr(df, 14)
-    df["atr_pct"] = df["atr"] / df["close"] * 100
-    df["atr_avg"] = df["atr_pct"].rolling(20).mean()
-    df["bbm"] = df["close"].rolling(20).mean()
-    sd = df["close"].rolling(20).std(ddof=0)
-    df["bbu"], df["bbl"] = df["bbm"] + 2 * sd, df["bbm"] - 2 * sd
-    df["vsma"] = df["volume"].rolling(20).mean()
-    df["adx"] = adx(df, 14)
-    return df
-
-
-def add_4h_indicators(df):
-    df = df.copy()
-    df["ema50"] = ema(df["close"], 50)
-    df["ema200"] = ema(df["close"], 200)
-    return df
 
 
 def classify(adx_v, uptrend, breaker, close, ema20, rsi_v, vol, vsma, bbl, p):
@@ -434,7 +433,7 @@ class TradingEngine:
         with self.lock, self._conn() as c:
             c.execute("INSERT OR REPLACE INTO state VALUES(?,?)", (key, str(value)))
 
-    def _recent_logs(self, n=25):
+    def _recent_logs(self, n=35):
         with self._conn() as c:
             rows = c.execute("SELECT ts,msg FROM logs ORDER BY id DESC LIMIT ?", (n,)).fetchall()
         return [f"{r['ts']} {r['msg']}" for r in reversed(rows)]
@@ -491,24 +490,19 @@ class TradingEngine:
         score = fng["score"]
         if score <= 24:
             stance = "Extreme Fear: defensief op breakouts, alert op range-dips"
-            trail_mult = 0.90
-            rsi_exit_shift = -2.0
+            trail_mult, rsi_exit_shift = 0.90, -2.0
         elif score <= 44:
             stance = "Fear: selectief instappen bij 4H-uptrend bevestiging"
-            trail_mult = 0.95
-            rsi_exit_shift = 0.0
+            trail_mult, rsi_exit_shift = 0.95, 0.0
         elif score <= 55:
             stance = "Neutraal: standaard regime-regels actief"
-            trail_mult = 1.00
-            rsi_exit_shift = 0.0
+            trail_mult, rsi_exit_shift = 1.00, 0.0
         elif score <= 74:
             stance = "Greed (positief momentum): winsten laten doorlopen"
-            trail_mult = 1.12
-            rsi_exit_shift = 2.0
+            trail_mult, rsi_exit_shift = 1.12, 2.0
         else:
             stance = "Extreme Greed (oververhitting): winsten sneller beschermen"
-            trail_mult = 0.85
-            rsi_exit_shift = -3.0
+            trail_mult, rsi_exit_shift = 0.85, -3.0
 
         return {
             "fng_score": score,
@@ -526,7 +520,7 @@ class TradingEngine:
 
     @staticmethod
     def _http(url, retries=2, timeout=8):
-        req = urllib.request.Request(url, headers={"User-Agent": "trading-engine/1.9"})
+        req = urllib.request.Request(url, headers={"User-Agent": "trading-engine/2.0"})
         for attempt in range(retries + 1):
             try:
                 with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -589,18 +583,15 @@ class TradingEngine:
             return [m for m in cached if m not in self.excluded and "SHIB" not in m]
         try:
             raw = self._http(f"{API}/markets", retries=2, timeout=10)
-            found = []
-            for item in raw:
-                m = str(item.get("market", "")).upper()
-                status = str(item.get("status", "")).lower()
-                if m.endswith("-EUR") and "SHIB" not in m and status in ("trading", ""):
-                    found.append(m)
-            found = sorted(set(found))
+            found = sorted({
+                str(item.get("market", "")).upper()
+                for item in raw
+                if str(item.get("market", "")).upper().endswith("-EUR")
+                and "SHIB" not in str(item.get("market", "")).upper()
+                and str(item.get("status", "")).lower() in ("trading", "")
+            })
             if found:
-                new_listings = [m for m in found if m not in cached] if cached else []
                 self._eur_markets_cache = (now, found)
-                if new_listings and cached:
-                    self._say(f"Nieuwe EUR-munten ontdekt op Bitvavo: {', '.join(new_listings[:10])}")
                 return [m for m in found if m not in self.excluded]
         except Exception as e:
             self._say(f"Kon alle EUR-markten niet ophalen: {e}")
@@ -712,8 +703,7 @@ class TradingEngine:
                     reg = sig.get("regime", "")
                     if reg == "PAUSE":
                         continue
-                    rsi_v = sig.get("rsi")
-                    adx_v = sig.get("adx")
+                    rsi_v, adx_v = sig.get("rsi"), sig.get("adx")
                     if rsi_v is None or adx_v is None:
                         continue
                     ok_trend = reg == "TREND" and adx_v >= p["adx_trend"] and p["rsi_trend_min"] <= rsi_v <= p["rsi_trend_max"]
@@ -721,12 +711,11 @@ class TradingEngine:
                     if ok_trend or ok_range:
                         price = float(sig["price"])
                         atr_v = float(sig.get("atr") or (price * 0.01))
-                        qty = order_size / price
                         b["cash"] -= order_size
                         b_pos[m] = {
                             "market": m,
                             "entry": price,
-                            "qty": qty,
+                            "qty": order_size / price,
                             "stop": price - p["atr_stop"] * atr_v,
                             "hi": price,
                             "regime": reg,
@@ -738,10 +727,7 @@ class TradingEngine:
         for bot_id, cfg in TOURNAMENT_BOTS.items():
             b = bots[bot_id]
             b_pos = positions.get(bot_id, {})
-            pos_val = sum(
-                pos["qty"] * ((signals.get(m) or {}).get("price") or pos["entry"])
-                for m, pos in b_pos.items()
-            )
+            pos_val = sum(pos["qty"] * ((signals.get(m) or {}).get("price") or pos["entry"]) for m, pos in b_pos.items())
             eq = b["cash"] + pos_val
             if b.get("day") != today:
                 b["day"] = today
@@ -780,16 +766,14 @@ class TradingEngine:
             c.execute("INSERT OR REPLACE INTO state VALUES('tournament_standings',?)", (json.dumps(standings),))
 
     def get_tournament_standings(self):
-        raw = self._get("tournament_standings", "[]")
         try:
-            return json.loads(raw or "[]")
+            return json.loads(self._get("tournament_standings", "[]") or "[]")
         except Exception:
             return []
 
     def _open(self, market, price, atr_v, version, p, equity, regime=None, sent=None):
         sent = sent or self.get_sentiment_context()
-        size = equity * self.position_pct / 100
-        size = max(size, self.min_order)
+        size = max(equity * self.position_pct / 100, self.min_order)
         if size > self.cash() or size < self.min_order:
             return None
         qty = size / price
@@ -809,22 +793,8 @@ class TradingEngine:
                 "INSERT INTO trades(market,side,mode,qty,entry_price,stop,stop_price,highest_price,take,status,"
                 "strategy_version,opened_at,regime,fng_score,fng_label,breadth_pct) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
-                    market,
-                    "buy",
-                    self.mode,
-                    qty,
-                    price,
-                    stop,
-                    stop,
-                    price,
-                    take,
-                    "open",
-                    version,
-                    now_iso(),
-                    regime,
-                    sent.get("fng_score"),
-                    sent.get("fng_label"),
-                    sent.get("breadth_pct"),
+                    market, "buy", self.mode, qty, price, stop, stop, price, take, "open",
+                    version, now_iso(), regime, sent.get("fng_score"), sent.get("fng_label"), sent.get("breadth_pct"),
                 ),
             )
         self._set("cash", self.cash() - size)
@@ -896,8 +866,7 @@ class TradingEngine:
             price = float(last.close)
             atr_v = float(last.atr) if pd.notna(last.atr) and float(last.atr) > 0 else price * 0.01
             eq = self.equity({m: price})
-            opened = self._open(m, price, atr_v, version, p, eq, regime="MANUAL")
-            if not opened:
+            if not self._open(m, price, atr_v, version, p, eq, regime="MANUAL"):
                 raise ValueError("Onvoldoende cash of ordergrootte onder minimum")
             return {"market": m, "price": price}
 
@@ -908,11 +877,7 @@ class TradingEngine:
             if not target:
                 raise ValueError(f"Geen open positie gevonden voor {m}")
             sig_price = (self.last_signals.get(m) or {}).get("price")
-            if sig_price:
-                price = float(sig_price)
-            else:
-                df = self.candles(m, 5, "15m")
-                price = float(df.iloc[-1].close)
+            price = float(sig_price) if sig_price else float(self.candles(m, 5, "15m").iloc[-1].close)
             self._close(target, price, "manual_sell")
             return {"market": m, "price": price}
 
@@ -940,9 +905,7 @@ class TradingEngine:
         h4 = self._cached_4h_row(m)
         c = d15.iloc[-2]
         price = float(d15.iloc[-1].close)
-        breaker = btc_breaker
-        if not breaker and c.atr_pct > 2.5 * c.atr_avg:
-            breaker = f"ATR% {c.atr_pct:.2f} > 2.5x gemiddelde"
+        breaker = btc_breaker or (f"ATR% {c.atr_pct:.2f} > 2.5x gemiddelde" if c.atr_pct > 2.5 * c.atr_avg else "")
         up = h4["trend_4h"]
         regime, reason, ok = classify(c.adx, up, breaker, c.close, c.ema20, c.rsi, c.volume, c.vsma, c.bbl, p)
         return {
@@ -1068,11 +1031,6 @@ class TradingEngine:
                 signals[m] = res
                 if "price" in res:
                     prices[m] = res["price"]
-                    self.scan_log.append(
-                        f"{m}: {res.get('regime', '')} {res['signal']} {res.get('reason', '')} RSI {res['rsi']}".replace("  ", " ")
-                    )
-                else:
-                    self.scan_log.append(f"{m}: fout {res.get('error', 'onbekend')}")
             with self.lock:
                 self.last_signals = {m: {k: v for k, v in s.items() if not k.startswith("_")} for m, s in signals.items()}
             if done_cnt % 60 == 0 or done_cnt == total:
@@ -1090,7 +1048,6 @@ class TradingEngine:
                     if t["market"] in prices:
                         self._close(t, prices[t["market"]], "daily_hard_stop")
                 self._say(f"HARD STOP: dagverlies {dd:.2f}%")
-                self.scan_log.append(f"HARD STOP: dagverlies {dd:.2f}%")
             halted = self._get("halted") == "1"
             for t in self.open_trades():
                 s = signals.get(t["market"], {})
@@ -1126,7 +1083,6 @@ class TradingEngine:
                 f"Scan ({source}) klaar: {len(signals)} markten, {buy_cnt} signalen, "
                 f"F&G {sent['fng_score']} ({sent['fng_label']}), breedte {sent['breadth_pct']}%"
             )
-            self.scan_log.append(f"Scan klaar: {len(signals)} markten, {len(self.open_trades())} open")
             return self.last_signals
 
     def _backtest_data(self, bars=4000):
@@ -1185,114 +1141,100 @@ class TradingEngine:
                     "builtin",
                     bt["score"],
                     json.dumps({"candidate": bt}),
-                    "4H-trendfilter, ADX-regimes (trend/range), volatiliteits-circuitbreaker, breakeven-lock en ATR-trailing stop",
+                    "4H-trendfilter, ADX-regimes, circuitbreaker, breakeven-lock en ATR-trailing stop",
                     now_iso(),
                     V2_LABEL,
                 ),
             )
-        self._say(f"{V2_LABEL} kandidaat v{cur.lastrowid} opgeslagen (wacht op goedkeuring)")
+        self._say(f"{V2_LABEL} kandidaat v{cur.lastrowid} opgeslagen")
         return cur.lastrowid
 
-    @staticmethod
-    def _is_overloaded(e):
-        code = getattr(e, "code", None) or getattr(e, "status_code", None)
-        msg = str(e).lower()
-        return code in (429, 503) or any(x in msg for x in ("503", "unavailable", "high demand", "overloaded"))
-
-    @staticmethod
-    def _fallback_models(client, primary):
-        names = []
+    def _pick_models(self, client):
+        preferred = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
+        found = []
         try:
             for m in client.models.list():
                 n = (m.name or "").replace("models/", "")
-                actions = getattr(m, "supported_actions", None) or []
-                if (
-                    n.startswith("gemini")
-                    and n != primary
-                    and (not actions or "generateContent" in actions)
-                    and "flash" in n
-                    and not any(x in n for x in ("embedding", "image", "tts", "live", "audio", "vision", "exp", "thinking"))
-                ):
-                    names.append(n)
+                if "flash" in n and not any(x in n for x in ("image", "tts", "live", "audio", "embedding")):
+                    found.append(n)
         except Exception:
             pass
-        names.sort(key=lambda n: ("lite" in n, n))
-        return names[:2]
-
-    def _generate_with_retry(self, client, model, prompt, attempts=3):
-        last = None
-        for name in [model, None]:
-            candidates = [name] if name else self._fallback_models(client, model)
-            for cand in candidates:
-                for i in range(attempts):
-                    try:
-                        return client.models.generate_content(model=cand, contents=prompt), cand
-                    except Exception as e:
-                        last = e
-                        if not self._is_overloaded(e):
-                            if name:
-                                break
-                            raise
-                        self._say(f"Gemini {cand} overbelast (poging {i + 1}/{attempts})")
-                        if i < attempts - 1:
-                            time.sleep(2 ** i)
-        raise last
+        ordered = [m for m in preferred if m in found] + [m for m in found if m not in preferred]
+        return ordered[:3] or preferred[:2]
 
     def propose_ai_improvement(self):
         key = os.getenv("GEMINI_API_KEY")
         if not key:
+            self._say("AI-voorstel fout: GEMINI_API_KEY ontbreekt")
             raise RuntimeError("GEMINI_API_KEY ontbreekt")
-        from google import genai
+        try:
+            from google import genai
 
-        _, cur = self.active_strategy()
-        if not is_v2(cur):
-            cur = dict(DEFAULT_PARAMS_V2)
-        standings = self.get_tournament_standings()
-        leader = standings[0] if standings else None
-        seed_params = cur
-        if leader and leader["id"] in TOURNAMENT_BOTS:
-            seed_params = TOURNAMENT_BOTS[leader["id"]]["params"]
-        sent = self.get_sentiment_context()
-        with self._conn() as c:
-            recent = [
-                dict(r)
-                for r in c.execute(
-                    "SELECT market,pnl_eur,reason,regime,fng_score,fng_label,breadth_pct,strategy_version "
-                    "FROM trades WHERE status='closed' ORDER BY id DESC LIMIT 20"
-                )
-            ]
-        prompt = (
-            "You are a quantitative research agent for a multi-regime (ADX trend/range) 15-minute crypto strategy with a 4H trend filter, breakeven lock, ATR trailing stop and 2-sided market sentiment context (Fear & Greed + market breadth). Do not change the key engine. "
-            f"Active params: {json.dumps(cur)}. Top tournament bot ({leader['name'] if leader else 'default'}) params: {json.dumps(seed_params)}. "
-            f"Current 2-sided sentiment context: {json.dumps({'fng_score': sent['fng_score'], 'fng_label': sent['fng_label'], 'fng_delta': sent['fng_delta'], 'breadth_pct': sent['breadth_pct'], 'stance': sent['stance']})}. "
-            f"Allowed ranges: {json.dumps({k: [v[0], v[1]] for k, v in PARAM_BOUNDS_V2.items()})}. "
-            f"Recent closed trades with sentiment: {json.dumps(recent)}. Propose ONE improved parameter set that balances both bearish/fear protection and bullish/greed trend capture with healthy out-of-sample trades. "
-            'Reply with JSON only: {"params": {...all keys...}, "rationale": "short Dutch explanation"}.'
-        )
-        client = genai.Client(api_key=key)
-        resp, used_model = self._generate_with_retry(client, "gemini-3.8-flash", prompt)
-        text = (resp.text or "").strip().strip("`")
-        if text.startswith("json"):
-            text = text[4:]
-        data = json.loads(text[text.find("{") : text.rfind("}") + 1])
-        bt = self.backtest_params({**data.get("params", {}), "engine": V2_ENGINE})
-        base = self.backtest_params(cur)
-        with self.lock, self._conn() as c:
-            cur_ = c.execute(
-                "INSERT INTO strategies(params,status,source,score,backtest,rationale,created_at) VALUES(?,?,?,?,?,?,?)",
-                (
-                    json.dumps(bt["params"]),
-                    "candidate",
-                    used_model,
-                    bt["score"],
-                    json.dumps({"candidate": bt, "baseline": base}),
-                    str(data.get("rationale", ""))[:500],
-                    now_iso(),
-                ),
+            _, cur = self.active_strategy()
+            if not is_v2(cur):
+                cur = dict(DEFAULT_PARAMS_V2)
+            standings = self.get_tournament_standings()
+            leader = standings[0] if standings else None
+            seed_params = TOURNAMENT_BOTS[leader["id"]]["params"] if (leader and leader["id"] in TOURNAMENT_BOTS) else cur
+            sent = self.get_sentiment_context()
+            with self._conn() as c:
+                recent = [
+                    dict(r)
+                    for r in c.execute(
+                        "SELECT market,pnl_eur,reason,regime,fng_score,fng_label,breadth_pct,strategy_version "
+                        "FROM trades WHERE status='closed' ORDER BY id DESC LIMIT 15"
+                    )
+                ]
+            prompt = (
+                "You are a quantitative research agent for a multi-regime (ADX trend/range) 15-minute crypto strategy with a 4H trend filter, breakeven lock, ATR trailing stop and market sentiment context. Keep engine unchanged. "
+                f"Active params: {json.dumps(cur)}. Leader params: {json.dumps(seed_params)}. "
+                f"Sentiment: {json.dumps({'fng_score': sent['fng_score'], 'fng_label': sent['fng_label'], 'breadth_pct': sent['breadth_pct']})}. "
+                f"Allowed ranges: {json.dumps({k: [v[0], v[1]] for k, v in PARAM_BOUNDS_V2.items()})}. "
+                f"Recent trades: {json.dumps(recent)}. "
+                'Reply with JSON only: {"params": {...all keys...}, "rationale": "korte Nederlandse uitleg"}.'
             )
-            version = cur_.lastrowid
-        self._say(f"AI kandidaat v{version} (OOS {bt['out_of_sample']['net_pnl_pct']}%, {bt['out_of_sample']['trades']} trades) wacht op goedkeuring")
-        return {"version": version, "status": "candidate", "candidate": bt, "baseline": base}
+            client = genai.Client(api_key=key)
+            resp, used_model, last_err = None, None, None
+            for model_name in self._pick_models(client):
+                try:
+                    resp = client.models.generate_content(model=model_name, contents=prompt)
+                    used_model = model_name
+                    break
+                except Exception as e:
+                    last_err = e
+            if resp is None:
+                raise RuntimeError(f"Geen Gemini-model beschikbaar: {last_err}")
+
+            raw = (resp.text or "").strip()
+            if raw.startswith("```"):
+                raw = raw.strip("`")
+                if raw.lower().startswith("json"):
+                    raw = raw[4:].strip()
+            s_idx, e_idx = raw.find("{"), raw.rfind("}")
+            if s_idx == -1 or e_idx == -1:
+                raise ValueError(f"Geen JSON in AI-antwoord: {raw[:160]}")
+            parsed = json.loads(raw[s_idx : e_idx + 1])
+            bt = self.backtest_params({**parsed.get("params", {}), "engine": V2_ENGINE})
+            base = self.backtest_params(cur)
+            with self.lock, self._conn() as c:
+                cur_ = c.execute(
+                    "INSERT INTO strategies(params,status,source,score,backtest,rationale,created_at) VALUES(?,?,?,?,?,?,?)",
+                    (
+                        json.dumps(bt["params"]),
+                        "candidate",
+                        used_model,
+                        bt["score"],
+                        json.dumps({"candidate": bt, "baseline": base}),
+                        str(parsed.get("rationale", ""))[:500],
+                        now_iso(),
+                    ),
+                )
+                version = cur_.lastrowid
+            self._say(f"AI kandidaat v{version} ({used_model}, OOS {bt['out_of_sample']['net_pnl_pct']}%) aangemaakt")
+            return {"version": version, "status": "candidate", "candidate": bt, "baseline": base}
+        except Exception as e:
+            self._say(f"AI-voorstel fout: {e}")
+            raise
 
     def approve(self, version):
         with self.lock, self._conn() as c:
@@ -1316,7 +1258,6 @@ class TradingEngine:
         for s in strategies:
             s["params"] = json.loads(s["params"])
             s["backtest"] = json.loads(s["backtest"]) if s["backtest"] else None
-        all_markets = self.scan_markets()
         return {
             "mode": self.mode,
             "equity": round(eq, 2),
@@ -1338,7 +1279,7 @@ class TradingEngine:
             "active_params": params,
             "strategies": strategies,
             "tournament": self.get_tournament_standings(),
-            "markets": all_markets,
+            "markets": self.scan_markets(),
             "excluded": sorted(self.excluded),
             "gemini_configured": bool(os.getenv("GEMINI_API_KEY")),
             "log": self._recent_logs(),
