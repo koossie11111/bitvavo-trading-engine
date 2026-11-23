@@ -727,7 +727,13 @@ class TradingEngine:
         for bot_id, cfg in TOURNAMENT_BOTS.items():
             b = bots[bot_id]
             b_pos = positions.get(bot_id, {})
-            pos_val = sum(pos["qty"] * ((signals.get(m) or {}).get("price") or pos["entry"]) for m, pos in b_pos.items())
+            pos_val = 0.0
+            open_details = []
+            for m, pos in sorted(b_pos.items()):
+                cur_px = (signals.get(m) or {}).get("price") or pos["entry"]
+                pos_val += pos["qty"] * cur_px
+                pnl_eur = round((cur_px - pos["entry"]) * pos["qty"], 2)
+                open_details.append({"market": m, "pnl_eur": pnl_eur})
             eq = b["cash"] + pos_val
             if b.get("day") != today:
                 b["day"] = today
@@ -741,6 +747,7 @@ class TradingEngine:
                 "day_pnl_pct": round(day_pnl_pct, 2),
                 "open_count": len(b_pos),
                 "open_markets": sorted(b_pos.keys()),
+                "open_details": open_details,
                 "closed_trades": b.get("closed_trades", 0),
                 "wins": b.get("wins", 0),
                 "cake_days": b.get("cake_days", 0),
