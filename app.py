@@ -245,10 +245,10 @@ DASHBOARD_HTML = """<!doctype html>
       font-weight: 700; background: #21262d; border: 1px solid var(--border); margin-left: 8px;
     }
     .sub { color: var(--muted); font-size: 0.88rem; margin-bottom: 16px; }
-    .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; margin-bottom: 16px; }
+    .grid3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; margin-bottom: 16px; }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
     .label { color: var(--muted); font-size: 0.85rem; margin-bottom: 6px; }
-    .big { font-size: 1.75rem; font-weight: 700; }
+    .big { font-size: 1.65rem; font-weight: 700; }
     .pos { color: #3fb950; }
     .neg { color: #f85149; }
     .btn-primary {
@@ -309,7 +309,7 @@ DASHBOARD_HTML = """<!doctype html>
     </div>
     <div class="sub" id="metaLine">Laatste scan: laden...</div>
 
-    <div class="grid2">
+    <div class="grid3">
       <div class="card" style="margin:0;">
         <div class="label">Totaal vermogen</div>
         <div class="big" id="equityVal">-</div>
@@ -320,6 +320,11 @@ DASHBOARD_HTML = """<!doctype html>
         <div class="big" id="todayPnlVal">-</div>
         <div class="row-sub" id="cashSub">-</div>
       </div>
+      <div class="card" style="margin:0;">
+        <div class="label">Marktsentiment & Breedte (2-zijdig)</div>
+        <div class="big" id="sentimentVal">-</div>
+        <div class="row-sub" id="sentimentSub">-</div>
+      </div>
     </div>
 
     <div style="margin: 14px 0;">
@@ -328,7 +333,10 @@ DASHBOARD_HTML = """<!doctype html>
     <div class="banner-err" id="errBanner"></div>
 
     <div class="card">
-      <div class="label" id="marketsTitle">MARKTEN</div>
+      <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px;">
+        <div class="label" id="marketsTitle" style="margin:0;">MARKTEN</div>
+        <button class="btn-ghost" id="filterActiveBtn" onclick="toggleActiveOnly()">Toon alleen kansrijke regimes</button>
+      </div>
       <input class="search" id="searchInput" placeholder="Zoek munt (bijv. BTC, ETH, ADA, LINK)..." oninput="renderMarkets()" />
       <div class="scroll-list" id="marketsList"></div>
     </div>
@@ -344,14 +352,17 @@ DASHBOARD_HTML = """<!doctype html>
     </div>
 
     <div class="card">
-      <div class="label">BOT-TOERNOOI (DAGWINNAAR KRIJGT TAART)</div>
+      <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px;">
+        <div class="label" style="margin:0;">BOT-TOERNOOI (DAGWINNAAR KRIJGT TAART)</div>
+        <button class="btn-ghost" onclick="proposeAi()">AI-voorstel op basis van winnaar</button>
+      </div>
       <div class="row-sub" style="margin-bottom:10px;">Profielen draaien mee op dezelfde marktdata als inspiratie voor het lerende deel — nooit automatisch live.</div>
       <div id="tournamentList"></div>
     </div>
 
     <div class="card">
       <div class="label">AI-ONDERZOEKER</div>
-      <div class="row-sub" style="margin-bottom:10px;">Gemini voorstellen worden nooit automatisch geactiveerd.</div>
+      <div class="row-sub" style="margin-bottom:10px;">Gemini weegt zowel Fear/Greed-sentiment als marktbreedte mee. Voorstellen worden nooit automatisch geactiveerd.</div>
       <button class="btn-ghost" style="width:100%; padding:10px; margin-bottom:12px;" id="aiBtn" onclick="proposeAi()">Nieuwe strategie laten voorstellen</button>
       <div id="strategiesList"></div>
     </div>
@@ -379,6 +390,7 @@ DASHBOARD_HTML = """<!doctype html>
 <script>
 let state = null;
 let chartInstance = null;
+let onlyActiveRegimes = false;
 
 function getCsrf() {
   return (state && state.csrf_token) || sessionStorage.getItem("bte_csrf") || "";
@@ -424,6 +436,14 @@ function showTab(tab) {
     populateChartSelect();
     loadChart();
   }
+}
+
+function toggleActiveOnly() {
+  onlyActiveRegimes = !onlyActiveRegimes;
+  document.getElementById("filterActiveBtn").textContent = onlyActiveRegimes
+    ? "Toon alle 423 EUR-paren"
+    : "Toon alleen kansrijke regimes";
+  renderMarkets();
 }
 
 async function refreshStatus() {
@@ -474,6 +494,12 @@ function renderAll() {
   dayEl.className = "big " + (dayPct >= 0 ? "pos" : "neg");
   document.getElementById("cashSub").textContent = `Beschikbaar ${fmtEur(state.cash)}`;
 
+  const sent = state.sentiment || {};
+  const delta = Number(sent.fng_delta || 0);
+  const deltaTxt = delta ? ` (${delta > 0 ? "+" : ""}${delta})` : "";
+  document.getElementById("sentimentVal").textContent = `${sent.fng_score ?? "-"}/100 · ${sent.fng_label || "-"}${deltaTxt}`;
+  document.getElementById("sentimentSub").textContent = `4H-uptrend breedte: ${sent.breadth_pct ?? 0}% (${sent.trend_count ?? 0} TREND / ${sent.range_count ?? 0} RANGE) · ${sent.stance || ""}`;
+
   renderMarkets();
   renderOpenPositions();
   renderClosedTrades();
@@ -482,17 +508,35 @@ function renderAll() {
   document.getElementById("logBox").textContent = (state.log || []).join("\\n");
 }
 
+function marketRank(m, s) {
+  if (s.signal === "KOOP") return 0;
+  if (s.regime === "TREND" || s.regime === "RANGE") return 1;
+  return 2;
+}
+
 function renderMarkets() {
   const q = (document.getElementById("searchInput").value || "").trim().toUpperCase();
   const signals = state.signals || {};
   const baseList = (state.markets && state.markets.length) ? state.markets : Object.keys(signals);
-  const merged = Array.from(new Set([...baseList, ...Object.keys(signals)])).sort();
-  const filtered = merged.filter(m => !q || m.includes(q));
-  document.getElementById("marketsTitle").textContent = `MARKTEN (${merged.length} EUR-PAREN)`;
+  const merged = Array.from(new Set([...baseList, ...Object.keys(signals)]));
+  merged.sort((a, b) => {
+    const ra = marketRank(a, signals[a] || {});
+    const rb = marketRank(b, signals[b] || {});
+    return ra !== rb ? ra - rb : a.localeCompare(b);
+  });
+  const filtered = merged.filter(m => {
+    if (q && !m.includes(q)) return false;
+    if (onlyActiveRegimes && !q) {
+      const s = signals[m] || {};
+      return s.signal === "KOOP" || s.regime === "TREND" || s.regime === "RANGE";
+    }
+    return true;
+  });
+  document.getElementById("marketsTitle").textContent = `MARKTEN (${filtered.length} / ${merged.length} EUR-PAREN)`;
 
   const container = document.getElementById("marketsList");
   if (!filtered.length) {
-    container.innerHTML = `<div class="row-sub">Geen markten gevonden.</div>`;
+    container.innerHTML = `<div class="row-sub">Geen markten gevonden voor dit filter.</div>`;
     return;
   }
   container.innerHTML = filtered.map(m => {
@@ -531,11 +575,12 @@ function renderOpenPositions() {
     const curPrice = (signals[t.market] && signals[t.market].price) || t.entry_price;
     const pnl = (curPrice - t.entry_price) * t.qty;
     const stop = t.stop_price || t.stop;
+    const sentNote = t.fng_score !== null && t.fng_score !== undefined ? ` · F&G ${t.fng_score}` : "";
     return `
       <div class="row-item">
         <div>
           <div class="row-title">${t.market}</div>
-          <div class="row-sub">instap ${fmtEur(t.entry_price)} · stop ${fmtEur(stop)}${t.regime ? " · " + t.regime : ""}</div>
+          <div class="row-sub">instap ${fmtEur(t.entry_price)} · stop ${fmtEur(stop)}${t.regime ? " · " + t.regime : ""}${sentNote}</div>
         </div>
         <div class="actions">
           <span class="${pnl >= 0 ? "pos" : "neg"}" style="font-weight:700;">${fmtEur(pnl)}</span>
@@ -555,11 +600,12 @@ function renderClosedTrades() {
   }
   el.innerHTML = closed.map(t => {
     const pnl = Number(t.pnl_eur || 0);
+    const sentNote = t.fng_score !== null && t.fng_score !== undefined ? ` · F&G ${t.fng_score} (${t.fng_label || ""})` : "";
     return `
       <div class="row-item">
         <div>
           <div class="row-title">${t.market}</div>
-          <div class="row-sub">${t.reason || ""}</div>
+          <div class="row-sub">${t.reason || ""}${sentNote}</div>
         </div>
         <span class="${pnl >= 0 ? "pos" : "neg"}" style="font-weight:700;">${fmtEur(pnl)}</span>
       </div>
