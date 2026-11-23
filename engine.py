@@ -1,10 +1,11 @@
-"""Bitvavo trading engine met multi-regime strategie, RSS-invloedssferen, 5-bot toernooi en AI-voorstellen."""
+"""Bitvavo trading engine met multi-regime strategie, RSS-invloedssferen, 5-bot toernooi, Idea Factory en AI-voorstellen."""
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
 import json
 import os
+import random
 import re
 import sqlite3
 import threading
@@ -127,6 +128,25 @@ DEFAULT_PARAMS_V2 = {
     "be_trigger_pct": 1.2,
     "be_lock_pct": 0.6,
     "rsi_exit": 75.0,
+}
+
+IDEA_ARCHETYPES = {
+    "trend_momentum": {
+        "label": "Trend Momentum",
+        "overrides": {"adx_trend": 22.0, "rsi_trend_min": 38.0, "rsi_trend_max": 66.0, "vol_mult_trend": 1.15, "atr_trail": 2.0, "rsi_exit": 78.0},
+    },
+    "dip_mean_reversion": {
+        "label": "Dip Mean-Reversion",
+        "overrides": {"adx_range": 22.0, "rsi_range_max": 35.0, "vol_mult_range": 1.05, "atr_stop": 1.5, "be_trigger_pct": 1.0, "rsi_exit": 72.0},
+    },
+    "tight_risk_lock": {
+        "label": "Strakke Risico-Lock",
+        "overrides": {"adx_trend": 27.0, "vol_mult_trend": 1.45, "atr_stop": 1.3, "atr_trail": 1.25, "be_trigger_pct": 1.0, "be_lock_pct": 0.65, "rsi_exit": 71.0},
+    },
+    "wide_swing_runner": {
+        "label": "Ruime Swing-Runner",
+        "overrides": {"adx_trend": 24.0, "rsi_trend_min": 35.0, "rsi_trend_max": 68.0, "vol_mult_trend": 1.1, "atr_stop": 2.2, "atr_trail": 2.4, "be_trigger_pct": 1.5, "rsi_exit": 82.0},
+    },
 }
 
 TOURNAMENT_BOTS = {
@@ -318,6 +338,8 @@ def sanitize_params(raw):
                     out[k] = typ(min(max(float(raw[k]), lo), hi))
                 except (TypeError, ValueError):
                     pass
+        if out["rsi_trend_min"] >= out["rsi_trend_max"]:
+            out["rsi_trend_max"] = min(75.0, out["rsi_trend_min"] + 15.0)
         return out
     out = dict(DEFAULT_PARAMS)
     for k, (lo, hi, typ) in PARAM_BOUNDS.items():
@@ -337,20 +359,30 @@ def is_v2(p):
 
 def classify(adx_v, uptrend, breaker, close, ema20, rsi_v, vol, vsma, bbl, p):
     if breaker:
-        return "PAUSE", breaker, False
+        return "PAUSE", f"Breaker: {breaker}", False
     if not uptrend:
         return "PAUSE", "4H geen uptrend", False
     if adx_v >= p["adx_trend"]:
-        ok = (
-            close > ema20
-            and p["rsi_trend_min"] <= rsi_v <= p["rsi_trend_max"]
-            and vol >= p["vol_mult_trend"] * vsma
-        )
-        return "TREND", "", bool(ok)
+        reasons = []
+        if not (close > ema20):
+            reasons.append("koers <= EMA20")
+        if not (p["rsi_trend_min"] <= rsi_v <= p["rsi_trend_max"]):
+            reasons.append(f"RSI {rsi_v:.1f} buiten {p['rsi_trend_min']:.0f}-{p['rsi_trend_max']:.0f}")
+        if not (vsma and vol >= p["vol_mult_trend"] * vsma):
+            reasons.append("volume te laag voor trend")
+        ok = len(reasons) == 0
+        return "TREND", ("Klaar voor trend-instap" if ok else ", ".join(reasons)), bool(ok)
     if adx_v < p["adx_range"]:
-        ok = close <= bbl and rsi_v <= p["rsi_range_max"] and vol >= p["vol_mult_range"] * vsma
-        return "RANGE", "", bool(ok)
-    return "PAUSE", "ADX tussen regimes", False
+        reasons = []
+        if not (close <= bbl):
+            reasons.append("koers boven onder-Bollinger")
+        if not (rsi_v <= p["rsi_range_max"]):
+            reasons.append(f"RSI {rsi_v:.1f} > {p['rsi_range_max']:.0f}")
+        if not (vsma and vol >= p["vol_mult_range"] * vsma):
+            reasons.append("volume te laag voor dip")
+        ok = len(reasons) == 0
+        return "RANGE", ("Klaar voor range-dip" if ok else ", ".join(reasons)), bool(ok)
+    return "PAUSE", f"ADX {adx_v:.1f} tussen range ({p['adx_range']:.0f}) en trend ({p['adx_trend']:.0f})", False
 
 
 def metrics(trades, size_pct, capital):
@@ -1162,7 +1194,7 @@ class TradingEngine:
         except Exception:
             return []
 
-    def _open(self, market, price, atr_v, version, p, equity, regime=None, sent=None):
+    def _open(self, market, price, atr_v, version, p, equity, regime=None, sent=None, news_note=""):
         sent = sent or self.get_sentiment_context()
         size = max(equity * self.position_pct / 100, self.min_order)
         if size > self.cash() or size < self.min_order:
@@ -1189,9 +1221,10 @@ class TradingEngine:
                 ),
             )
         self._set("cash", self.cash() - size)
+        extra = f" · {news_note}" if news_note else ""
         msg = (
             f"KOOP {market} @ {price:.4f} (€{size:.2f}) {regime or ''} "
-            f"[F&G {sent.get('fng_score')} · breedte {sent.get('breadth_pct')}%]".strip()
+            f"[F&G {sent.get('fng_score')} · breedte {sent.get('breadth_pct')}%{extra}]".strip()
         )
         self._say(msg)
         self.notify("buy", market, f"KOOP {market}", f"{msg} — stop rond {stop:.4f}", cooldown_sec=60)
@@ -1309,6 +1342,7 @@ class TradingEngine:
             "price": float(last.close),
             "rsi": round(float(last.rsi), 1),
             "atr": round(float(last.atr), 4),
+            "reason": "EMA bull + RSI OK" if bull else "Geen EMA/RSI setup",
             "signal": "KOOP" if bull else "WACHT",
             "_atr": float(last.atr),
             "_entry": bull,
@@ -1468,6 +1502,27 @@ class TradingEngine:
         with self.lock:
             self._evaluate_news_outcomes_locked(prices)
             news_ctx = self.get_news_overview()
+            coin_risk = set(news_ctx.get("coin_risk") or [])
+            coin_boost = news_ctx.get("coin_boost") or {}
+            macro_risk_off = bool(news_ctx.get("macro_risk_off"))
+
+            for m, s in signals.items():
+                if "price" not in s:
+                    continue
+                boost_val = int(coin_boost.get(m, 0) or 0)
+                if m in coin_risk:
+                    s["news_flag"] = "NIEUWS-RISICO"
+                    if s.get("_entry"):
+                        s["_entry"] = False
+                        s["signal"] = "PAUSE"
+                        s["reason"] = "Geblokkeerd door nieuws-risico op munt"
+                elif macro_risk_off and s.get("regime") == "TREND":
+                    s["news_flag"] = "MACRO RISK-OFF"
+                elif boost_val > 0:
+                    s["news_flag"] = f"NIEUWS +{boost_val}"
+                else:
+                    s["news_flag"] = "-"
+
             eq = self.equity(prices)
             day_eq = self._sync_day_equity(eq)
             sent = self.get_sentiment_context()
@@ -1499,8 +1554,10 @@ class TradingEngine:
                     if m in open_m or m in self.excluded or not s.get("_entry"):
                         continue
                     if sent["fng_score"] >= 80 and (s.get("rsi") or 0) > (p["rsi_trend_max"] - 3):
+                        s["reason"] = "Oververhit (F&G >= 80 & hoge RSI)"
                         continue
-                    if self._open(m, s["price"], s["_atr"], version, p, eq, s.get("regime"), sent=sent):
+                    news_note = f"nieuws +{coin_boost[m]}" if coin_boost.get(m, 0) > 0 else ""
+                    if self._open(m, s["price"], s["_atr"], version, p, eq, s.get("regime"), sent=sent, news_note=news_note):
                         open_m.add(m)
             current_open = [t["market"] for t in self.open_trades()]
             self._prune_stale_alerts_locked(current_open)
@@ -1555,6 +1612,181 @@ class TradingEngine:
             "markets": list(data),
             "fee_per_side_pct": FEE * 100,
             "days": round((t1 - t0) / 86400_000, 1),
+        }
+
+    def run_idea_factory(self, iterations=120, promote_best=True):
+        """Test combinaties van entry/exit/filter-parameters op In-Sample + Out-of-Sample en bewaart de topresultaten."""
+        iters = max(20, min(400, int(iterations or 120)))
+        data = self._backtest_data()
+        _, cur = self.active_strategy()
+        base_p = cur if is_v2(cur) else dict(DEFAULT_PARAMS_V2)
+        rng = random.Random(int(time.time()) // 60)
+
+        results = []
+        arch_keys = list(IDEA_ARCHETYPES.keys())
+        for i in range(iters):
+            arch_key = arch_keys[i % len(arch_keys)]
+            arch = IDEA_ARCHETYPES[arch_key]
+            candidate = dict(base_p)
+            candidate.update(arch["overrides"])
+            for k, (lo, hi, typ) in PARAM_BOUNDS_V2.items():
+                if rng.random() < 0.55:
+                    val = rng.uniform(lo, hi)
+                    candidate[k] = typ(round(val, 2)) if typ is float else typ(round(val))
+            candidate = sanitize_params({**candidate, "engine": V2_ENGINE})
+            bt = self.backtest_params(candidate, data=data)
+            oos = bt["out_of_sample"]
+            ins = bt["in_sample"]
+            robust = (oos["trades"] >= 8) and (oos["max_dd_pct"] > -12.0)
+            results.append({
+                "id": f"IF-{i + 1:03d}",
+                "archetype": arch["label"],
+                "score": bt["score"],
+                "robust": robust,
+                "oos_pnl_pct": oos["net_pnl_pct"],
+                "oos_win_rate": oos["win_rate"],
+                "oos_dd_pct": oos["max_dd_pct"],
+                "oos_trades": oos["trades"],
+                "ins_pnl_pct": ins["net_pnl_pct"],
+                "params": candidate,
+            })
+
+        results.sort(key=lambda r: (1 if r["robust"] else 0, r["score"]), reverse=True)
+        top_5 = results[:5]
+
+        prev_state = {}
+        try:
+            prev_state = json.loads(self._get("idea_factory_state", "{}") or "{}")
+        except Exception:
+            prev_state = {}
+        total_tested = int(prev_state.get("total_tested", 0)) + iters
+
+        promoted_version = None
+        best = top_5[0] if top_5 else None
+        if promote_best and best and best["robust"]:
+            with self.lock, self._conn() as c:
+                existing_cand = c.execute(
+                    "SELECT version, score FROM strategies WHERE status='candidate' ORDER BY version DESC LIMIT 1"
+                ).fetchone()
+                if not existing_cand or float(best["score"]) > float(existing_cand["score"] or -999):
+                    cur_ = c.execute(
+                        "INSERT INTO strategies(params,status,source,score,backtest,rationale,created_at,label) VALUES(?,?,?,?,?,?,?,?)",
+                        (
+                            json.dumps(best["params"]),
+                            "candidate",
+                            "idea_factory",
+                            best["score"],
+                            json.dumps({"candidate": self.backtest_params(best["params"], data=data)}),
+                            f"Idea Factory ({best['archetype']}): OOS {best['oos_pnl_pct']:+.2f}%, WR {best['oos_win_rate']}%, DD {best['oos_dd_pct']}%",
+                            now_iso(),
+                            f"IF-{best['archetype']}",
+                        ),
+                    )
+                    promoted_version = cur_.lastrowid
+
+        state_payload = {
+            "last_run": now_iso(),
+            "run_count": iters,
+            "total_tested": total_tested,
+            "archetypes_count": len(IDEA_ARCHETYPES),
+            "top_5": top_5,
+            "promoted_version": promoted_version,
+        }
+        self._set("idea_factory_state", json.dumps(state_payload))
+        self._say(
+            f"Idea Factory klaar: {iters} combinaties getest (totaal {total_tested}), "
+            f"beste: {best['archetype']} (OOS {best['oos_pnl_pct']:+.2f}%, score {best['score']})"
+            + (f" -> kandidaat v{promoted_version}" if promoted_version else "")
+        )
+        return state_payload
+
+    def get_idea_factory_state(self):
+        try:
+            raw = json.loads(self._get("idea_factory_state", "{}") or "{}")
+        except Exception:
+            raw = {}
+        return {
+            "last_run": raw.get("last_run"),
+            "run_count": raw.get("run_count", 0),
+            "total_tested": raw.get("total_tested", 0),
+            "archetypes": [v["label"] for v in IDEA_ARCHETYPES.values()],
+            "top_5": raw.get("top_5", []),
+            "promoted_version": raw.get("promoted_version"),
+        }
+
+    def build_improvement_report(self):
+        """Genereert een gestructureerd verbeterlog & diagnose-rapport voor code- en strategie-optimalisatie."""
+        ver, p = self.active_strategy()
+        sent = self.get_sentiment_context()
+        news = self.get_news_overview()
+        factory = self.get_idea_factory_state()
+        with self._conn() as c:
+            closed = [dict(r) for r in c.execute("SELECT * FROM trades WHERE status='closed' ORDER BY id DESC LIMIT 40")]
+
+        by_reason = {}
+        for t in closed:
+            rk = t.get("reason") or "onbekend"
+            by_reason.setdefault(rk, {"count": 0, "pnl_eur": 0.0, "wins": 0})
+            by_reason[rk]["count"] += 1
+            by_reason[rk]["pnl_eur"] = round(by_reason[rk]["pnl_eur"] + float(t.get("pnl_eur") or 0.0), 2)
+            if float(t.get("pnl_eur") or 0.0) > 0:
+                by_reason[rk]["wins"] += 1
+
+        by_regime = {}
+        for t in closed:
+            rg = t.get("regime") or "ONBEKEND"
+            by_regime.setdefault(rg, {"count": 0, "pnl_eur": 0.0})
+            by_regime[rg]["count"] += 1
+            by_regime[rg]["pnl_eur"] = round(by_regime[rg]["pnl_eur"] + float(t.get("pnl_eur") or 0.0), 2)
+
+        suggestions = []
+        stop_stats = by_reason.get("stop") or by_reason.get("trailing_stop")
+        if stop_stats and stop_stats["pnl_eur"] < 0:
+            suggestions.append("Stops leverden per saldo verlies op: test ruimere ATR-stop/trailing of strengere ADX/volume-instap in de Idea Factory.")
+        if sent["breadth_pct"] < 35.0:
+            suggestions.append(f"Lage marktbreedte ({sent['breadth_pct']}%): focus op range-dips en vermijd achter breakouts aan rennen in zwakke markten.")
+        if news.get("coin_risk"):
+            suggestions.append(f"Actieve nieuws-risico's op {', '.join(news['coin_risk'])}: houd deze markten uit nieuwe instappen.")
+        if not suggestions:
+            suggestions.append("Systeem draait stabiel: draai een grotere Idea Factory-batch om out-of-sample win-rate en drawdown verder aan te scherpen.")
+
+        best_if = factory["top_5"][0] if factory.get("top_5") else None
+        report_dict = {
+            "generated_at": now_iso(),
+            "mode": self.mode,
+            "active_strategy": {"version": ver, "engine": p.get("engine"), "params": p},
+            "market_context": {
+                "fng": f"{sent['fng_score']} ({sent['fng_label']})",
+                "breadth_pct": sent["breadth_pct"],
+                "trend_vs_range": f"{sent['trend_count']} TREND / {sent['range_count']} RANGE",
+                "macro_risk_off": news.get("macro_risk_off"),
+                "coin_risk": news.get("coin_risk", []),
+            },
+            "closed_trades_summary": {
+                "sample_size": len(closed),
+                "by_exit_reason": by_reason,
+                "by_regime": by_regime,
+            },
+            "idea_factory": {
+                "total_tested": factory.get("total_tested", 0),
+                "best_candidate": best_if,
+            },
+            "actionable_improvements": suggestions,
+        }
+
+        lines = [
+            f"=== BOT VERBETER-LOG ({report_dict['generated_at']}) ===",
+            f"Mode: {self.mode} | Actieve strategie: v{ver} ({p.get('engine')})",
+            f"Markt: F&G {sent['fng_score']} ({sent['fng_label']}) | Breedte {sent['breadth_pct']}% | Regimes {sent['trend_count']}T / {sent['range_count']}R",
+            f"Nieuws-risico's: {', '.join(news.get('coin_risk') or ['geen'])} | Macro risk-off: {news.get('macro_risk_off')}",
+            f"Gesloten trades ({len(closed)}): per exit = {json.dumps(by_reason)} | per regime = {json.dumps(by_regime)}",
+            f"Idea Factory totaal getest: {factory.get('total_tested', 0)} | Beste: {best_if['archetype'] + f\" (OOS {best_if['oos_pnl_pct']:+.2f}%, score {best_if['score']})\" if best_if else 'nog niet gedraaid'}",
+            "Verbeterpunten voor volgende iteratie:",
+        ] + [f"- {s}" for s in suggestions]
+
+        return {
+            "report": report_dict,
+            "text": "\n".join(lines),
         }
 
     def ensure_v2_candidate(self):
@@ -1615,6 +1847,7 @@ class TradingEngine:
             seed_params = TOURNAMENT_BOTS[leader["id"]]["params"] if (leader and leader["id"] in TOURNAMENT_BOTS) else cur
             sent = self.get_sentiment_context()
             news_ctx = self.get_news_overview()
+            factory_ctx = self.get_idea_factory_state()
             with self._conn() as c:
                 recent = [
                     dict(r)
@@ -1628,6 +1861,7 @@ class TradingEngine:
                 f"Active params: {json.dumps(cur)}. Leader params: {json.dumps(seed_params)}. "
                 f"Sentiment: {json.dumps({'fng_score': sent['fng_score'], 'fng_label': sent['fng_label'], 'breadth_pct': sent['breadth_pct']})}. "
                 f"News spheres study: {json.dumps(news_ctx.get('spheres', []))}. "
+                f"Idea factory top: {json.dumps(factory_ctx.get('top_5', [])[:3])}. "
                 f"Allowed ranges: {json.dumps({k: [v[0], v[1]] for k, v in PARAM_BOUNDS_V2.items()})}. "
                 f"Recent trades: {json.dumps(recent)}. "
                 'Reply with JSON only: {"params": {...all keys...}, "rationale": "korte Nederlandse uitleg"}.'
@@ -1756,6 +1990,8 @@ class TradingEngine:
             "signals": self.last_signals,
             "sentiment": sent,
             "news": self.get_news_overview(),
+            "idea_factory": self.get_idea_factory_state(),
+            "improvement_report": self.build_improvement_report(),
             "alerts": list(self.alerts[:12]),
             "push_enabled": bool(self.ntfy_topic),
             "ntfy_topic": self.ntfy_topic,
