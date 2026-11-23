@@ -262,7 +262,7 @@ def index():
 
       <div class="card" style="margin-bottom: 18px;">
         <div class="section-title">
-          <span>Meldingen (App &amp; Telefoon)</span>
+          <span>Actuele Meldingen (App &amp; Telefoon)</span>
           <span id="pushStatusBadge" class="badge">App-meldingen actief</span>
         </div>
         <div id="alertsBox">Laden...</div>
@@ -360,7 +360,8 @@ def index():
           const r = await fetch('/api/status?_=' + Date.now());
           const d = await r.json();
           latestData = d;
-          const alerts = d.alerts || [];
+          const openMarkets = new Set((d.open_trades || []).map(t => t.market));
+          const alerts = (d.alerts || []).filter(a => !(a.kind === 'sell_now' && a.market && !openMarkets.has(a.market)));
           alerts.slice(0, 3).forEach(a => {
             const k = `${a.ts}|${a.title}`;
             if (!seenAlertKeys.has(k)) {
@@ -370,7 +371,7 @@ def index():
               }
             }
           });
-          renderAll(d);
+          renderAll({ ...d, alerts });
         }
 
         function renderAll(d) {
@@ -424,7 +425,7 @@ def index():
           badge.textContent = pushEnabled ? `Telefoonpush actief (${topic})` : 'App-meldingen actief (ntfy optioneel)';
           if (!alerts.length) {
             document.getElementById('alertsBox').innerHTML =
-              '<div class="muted">Nog geen koop- of verkoopmeldingen. Klik op een KOOP-knop bij Marktsignalen om te testen.</div>';
+              '<div class="muted">Geen openstaande verkoop- of koopmeldingen op dit moment.</div>';
             return;
           }
           document.getElementById('alertsBox').innerHTML = alerts.slice(0, 6).map(a => {
