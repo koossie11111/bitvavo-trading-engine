@@ -122,7 +122,65 @@ def index():
           margin-bottom: 14px;
         }
         h1 { margin: 0; font-size: 22px; font-weight: 700; }
-        .sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
+        .sub-toggle {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          color: var(--muted);
+          font-size: 13px;
+          margin-top: 4px;
+          cursor: pointer;
+          user-select: none;
+          padding: 3px 8px;
+          margin-left: -8px;
+          border-radius: 6px;
+          transition: background 0.15s ease, color 0.15s ease;
+        }
+        .sub-toggle:hover {
+          background: rgba(30, 41, 59, 0.75);
+          color: var(--text);
+        }
+        .sub-chevron {
+          font-size: 11px;
+          display: inline-block;
+          transition: transform 0.15s ease;
+        }
+        .sub-chevron.open {
+          transform: rotate(90deg);
+        }
+        .meta-drawer {
+          display: none;
+          background: var(--panel);
+          border: 1px solid var(--border);
+          border-radius: 12px;
+          padding: 14px 16px;
+          margin-bottom: 14px;
+        }
+        .meta-drawer.open {
+          display: block;
+        }
+        .meta-grid {
+          display: grid;
+          grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+          gap: 14px;
+          font-size: 13px;
+        }
+        .meta-box-title {
+          font-size: 11px;
+          text-transform: uppercase;
+          letter-spacing: 0.05em;
+          color: var(--muted);
+          font-weight: 700;
+          margin-bottom: 6px;
+        }
+        .meta-kv {
+          display: flex;
+          justify-content: space-between;
+          gap: 10px;
+          padding: 4px 0;
+          border-bottom: 1px dashed rgba(40, 53, 72, 0.7);
+        }
+        .meta-kv:last-child { border-bottom: 0; }
         .actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
         .tabs {
           display: flex;
@@ -281,7 +339,10 @@ def index():
       <div class="topbar">
         <div>
           <h1>Bitvavo Trading Engine</h1>
-          <div id="metaSub" class="sub">Laden...</div>
+          <div id="metaToggle" class="sub-toggle" onclick="toggleMetaDrawer()" title="Klik om details in/uit te klappen">
+            <span id="metaChevron" class="sub-chevron">▶</span>
+            <span id="metaSub">Laden...</span>
+          </div>
         </div>
         <div class="actions">
           <span id="toast"></span>
@@ -290,6 +351,10 @@ def index():
           <button class="secondary" onclick="proposeAi()">AI-voorstel</button>
           <button class="secondary" onclick="refreshStatus()">Ververs</button>
         </div>
+      </div>
+
+      <div id="metaDrawer" class="meta-drawer">
+        <div id="metaDrawerContent" class="meta-grid">Laden...</div>
       </div>
 
       <div class="tabs">
@@ -382,6 +447,14 @@ def index():
         let latestData = null;
         let seenAlertKeys = new Set();
 
+        function toggleMetaDrawer() {
+          const drawer = document.getElementById('metaDrawer');
+          const chev = document.getElementById('metaChevron');
+          const isOpen = drawer.classList.toggle('open');
+          chev.classList.toggle('open', isOpen);
+          localStorage.setItem('metaDrawerOpen', isOpen ? '1' : '0');
+        }
+
         function switchTab(name) {
           const isCockpit = name === 'cockpit';
           document.getElementById('tabBtnCockpit').classList.toggle('active', isCockpit);
@@ -438,12 +511,44 @@ def index():
           renderAll({ ...d, alerts });
         }
 
+        function renderMetaDrawer(d) {
+          const p = d.active_params || {};
+          const paramRows = Object.entries(p)
+            .filter(([k]) => k !== 'engine')
+            .map(([k, v]) => `<div class="meta-kv"><span class="muted">${k}</span><strong>${v}</strong></div>`)
+            .join('');
+          const excludedText = (d.excluded && d.excluded.length) ? d.excluded.join(', ') : 'geen';
+
+          document.getElementById('metaDrawerContent').innerHTML = `
+            <div>
+              <div class="meta-box-title">Actieve Strategie (v${d.active_version} · ${d.engine})</div>
+              ${paramRows || '<div class="muted">Geen parameters</div>'}
+            </div>
+            <div>
+              <div class="meta-box-title">Risico &amp; Limieten</div>
+              <div class="meta-kv"><span class="muted">Handelsmodus</span><strong>${d.mode || '-'}</strong></div>
+              <div class="meta-kv"><span class="muted">Startkapitaal</span><strong>€${Number(d.start_capital || 0).toFixed(2)}</strong></div>
+              <div class="meta-kv"><span class="muted">Max dagverlies</span><strong>${Number(d.max_daily_loss_pct || 0).toFixed(1)}%</strong></div>
+              <div class="meta-kv"><span class="muted">Daglimiet geraakt</span><strong>${d.halted ? 'Ja (gepauzeerd)' : 'Nee'}</strong></div>
+              <div class="meta-kv"><span class="muted">Uitgesloten markten</span><strong>${excludedText}</strong></div>
+            </div>
+            <div>
+              <div class="meta-box-title">Koppelingen &amp; Scanner</div>
+              <div class="meta-kv"><span class="muted">Markten in scan</span><strong>${(d.markets || []).length} EUR-markten</strong></div>
+              <div class="meta-kv"><span class="muted">Gemini AI</span><strong>${d.gemini_configured ? 'Actief' : 'Niet ingesteld'}</strong></div>
+              <div class="meta-kv"><span class="muted">Telefoonpush (ntfy)</span><strong>${d.push_enabled ? (d.ntfy_topic || 'Actief') : 'Uit'}</strong></div>
+              <div class="meta-kv"><span class="muted">Laatste scan</span><strong>${d.last_scan || 'Nog niet gescand'}</strong></div>
+            </div>
+          `;
+        }
+
         function renderAll(d) {
           const sent = d.sentiment || {};
           const news = d.news || {};
           document.getElementById('metaSub').textContent =
             `Mode: ${d.mode} · Engine: ${d.engine} · Actieve strategie: v${d.active_version}` +
             (d.halted ? ' · DAGLIMIET ACTIEF (GEPAUZEERD)' : '');
+          renderMetaDrawer(d);
 
           document.getElementById('kpis').innerHTML = `
             <div class="card">
@@ -811,6 +916,10 @@ def index():
 
         const savedTab = localStorage.getItem('activeTab');
         if (savedTab === 'lab') switchTab('lab');
+        if (localStorage.getItem('metaDrawerOpen') === '1') {
+          document.getElementById('metaDrawer').classList.add('open');
+          document.getElementById('metaChevron').classList.add('open');
+        }
         refreshStatus();
         setInterval(refreshStatus, 8000);
       </script>
