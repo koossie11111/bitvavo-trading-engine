@@ -344,6 +344,12 @@ DASHBOARD_HTML = """<!doctype html>
     </div>
 
     <div class="card">
+      <div class="label">BOT-TOERNOOI (DAGWINNAAR KRIJGT TAART)</div>
+      <div class="row-sub" style="margin-bottom:10px;">Profielen draaien mee op dezelfde marktdata als inspiratie voor het lerende deel — nooit automatisch live.</div>
+      <div id="tournamentList"></div>
+    </div>
+
+    <div class="card">
       <div class="label">AI-ONDERZOEKER</div>
       <div class="row-sub" style="margin-bottom:10px;">Gemini voorstellen worden nooit automatisch geactiveerd.</div>
       <button class="btn-ghost" style="width:100%; padding:10px; margin-bottom:12px;" id="aiBtn" onclick="proposeAi()">Nieuwe strategie laten voorstellen</button>
@@ -471,6 +477,7 @@ function renderAll() {
   renderMarkets();
   renderOpenPositions();
   renderClosedTrades();
+  renderTournament();
   renderStrategies();
   document.getElementById("logBox").textContent = (state.log || []).join("\\n");
 }
@@ -555,6 +562,29 @@ function renderClosedTrades() {
           <div class="row-sub">${t.reason || ""}</div>
         </div>
         <span class="${pnl >= 0 ? "pos" : "neg"}" style="font-weight:700;">${fmtEur(pnl)}</span>
+      </div>
+    `;
+  }).join("");
+}
+
+function renderTournament() {
+  const list = state.tournament || [];
+  const el = document.getElementById("tournamentList");
+  if (!list.length) {
+    el.innerHTML = `<div class="row-sub">Nog geen toernooistanden — start of wacht op een scan.</div>`;
+    return;
+  }
+  el.innerHTML = list.map((b, idx) => {
+    const pct = Number(b.day_pnl_pct || 0);
+    const cake = b.has_cake ? " 🎂" : "";
+    const cakeCount = b.cake_days ? ` · ${b.cake_days}x taart` : "";
+    return `
+      <div class="row-item">
+        <div>
+          <div class="row-title">#${idx + 1} ${b.name}${cake}</div>
+          <div class="row-sub">Saldo ${fmtEur(b.equity)} · ${b.open_count || 0} open · ${b.closed_trades || 0} gesloten${cakeCount}</div>
+        </div>
+        <span class="${pct >= 0 ? "pos" : "neg"}" style="font-weight:700;">${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%</span>
       </div>
     `;
   }).join("");
