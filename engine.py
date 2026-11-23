@@ -1,4 +1,4 @@
-"""Bitvavo self-improving trading engine with 2-sided sentiment, market breadth & daily arena."""
+"""Bitvavo self-improving trading engine (paper by default) with 2-sided sentiment & daily arena."""
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
 import json
 import os
@@ -113,6 +113,7 @@ PARAM_BOUNDS_V2 = {
     "be_lock_pct": (0.6, 1.0, float),
     "rsi_exit": (65.0, 90.0, float),
 }
+
 DEFAULT_PARAMS = {
     "ema_fast": 12,
     "ema_slow": 26,
@@ -123,6 +124,7 @@ DEFAULT_PARAMS = {
     "atr_stop": 2.0,
     "atr_take": 3.0,
 }
+
 PARAM_BOUNDS = {
     "ema_fast": (3, 50, int),
     "ema_slow": (10, 200, int),
@@ -260,6 +262,7 @@ def classify(adx_v, uptrend, breaker, close, ema20, rsi_v, vol, vsma, bbl, p):
 
 
 def metrics(trades, size_pct, capital):
+    """trades: list of (exit_ts, net_return_fraction). Fixed position size = size_pct of capital."""
     trades = sorted(trades)
     n = len(trades)
     if not n:
@@ -290,6 +293,7 @@ def metrics(trades, size_pct, capital):
 
 
 def simulate_v2(df, p, market):
+    """df: 15m bars with indicators plus h4c, h4e50, btc_drop. Returns [(exit_ts, net_ret)]."""
     out, pos, pending = [], None, None
     rows = df.dropna(subset=["adx", "atr_avg", "vsma", "bbl", "h4c", "h4e50", "btc_drop"]).itertuples()
     for r in rows:
@@ -348,6 +352,7 @@ class TradingEngine:
         self._eur_markets_cache = (0.0, [])
         self._h4_cache = {}
         self._fng_cache = (0.0, None)
+        self._fng_err_logged_at = 0.0
         self.last_scan = None
         self.last_signals = {}
         self.is_scanning = False
@@ -427,4 +432,508 @@ class TradingEngine:
 
     def _get(self, key, default=None):
         with self._conn() as c:
-            r = c.execute("SELECT
+            r = c.execute("SELECT value FROM state WHERE key=?", (key,)).fetchone()
+        return r["value"] if r else default
+
+    def _set(self, key, value):
+        with self.lock, self._conn() as c:
+            c.execute("INSERT OR REPLACE INTO state VALUES(?,?)", (key, str(value)))
+
+    def _recent_logs(self, n=25):
+        with self._conn() as c:
+            rows = c.execute("SELECT ts,msg FROM logs ORDER BY id DESC LIMIT ?", (n,)).fetchall()
+        return [f"{r['ts']} {r['msg']}" for r in reversed(rows)]
+
+    def _say(self, msg):
+        line = f"{now_iso()} {msg}"
+        self.log.append(line)
+        self.log = self.log[-60:]
+        try:
+            with self.lock, self._conn() as c:
+                c.execute("INSERT INTO logs(ts,msg) VALUES(?,?)", (now_iso(), msg))
+                c.execute("DELETE FROM logs WHERE id <= (SELECT MAX(id) FROM logs) - 500")
+        except sqlite3.Error:
+            pass
+
+    def active_strategy(self):
+        with self._conn() as c:
+            r = c.execute("SELECT * FROM strategies WHERE status='active' ORDER BY version DESC LIMIT 1").fetchone()
+        return r["version"], sanitize_params(json.loads(r["params"]))
+
+    # ---------- 2-sided sentiment & market breadth ----------
+    def get_sentiment_context(self):
+        """Fetch Crypto Fear & Greed (cached 1h) and combine with live market breadth."""
+        now = time.time()
+        ts, cached = self._fng_cache
+        fng = cached
+        if not fng or now - ts > 3600:
+            try:
+                raw = self._http(FNG_API, retries=1, timeout=6)
+                items = raw.get("data") or []
+                if items:
+                    cur = items[0]
+                    prev = items[1] if len(items) > 1 else cur
+                    val = int(cur.get("value", 50))
+                    prev_val = int(prev.get("value", val))
+                    fng = {
+                        "score": val,
+                        "label": str(cur.get("value_classification", "Neutral")),
+                        "delta": val - prev_val,
+                    }
+                    self._fng_cache = (now, fng)
+            except Exception as e:
+                if now - self._fng_err_logged_at > 1800:
+                    self._fng_err_logged_at = now
+                    self._say(f"Fear & Greed tijdelijk niet bereikbaar (fallback actief): {e}")
+                if not fng:
+                    fng = {"score": 50, "label": "Neutral", "delta": 0}
+
+        valid = [s for s in self.last_signals.values() if isinstance(s, dict) and "price" in s]
+        total = len(valid)
+        uptrend_cnt = sum(1 for s in valid if s.get("trend_4h"))
+        trend_cnt = sum(1 for s in valid if s.get("regime") == "TREND")
+        range_cnt = sum(1 for s in valid if s.get("regime") == "RANGE")
+        breadth_pct = round(uptrend_cnt / total * 100, 1) if total else 0.0
+
+        score = fng["score"]
+        if score <= 24:
+            stance = "Extreme Fear: defensief op breakouts, alert op range-dips"
+            trail_mult = 0.90
+            rsi_exit_shift = -2.0
+        elif score <= 44:
+            stance = "Fear: selectief instappen bij 4H-uptrend bevestiging"
+            trail_mult = 0.95
+            rsi_exit_shift = 0.0
+        elif score <= 55:
+            stance = "Neutraal: standaard regime-regels actief"
+            trail_mult = 1.00
+            rsi_exit_shift = 0.0
+        elif score <= 74:
+            stance = "Greed (positief momentum): winsten laten doorlopen"
+            trail_mult = 1.12
+            rsi_exit_shift = 2.0
+        else:
+            stance = "Extreme Greed (oververhitting): winsten sneller beschermen"
+            trail_mult = 0.85
+            rsi_exit_shift = -3.0
+
+        return {
+            "fng_score": score,
+            "fng_label": fng["label"],
+            "fng_delta": fng["delta"],
+            "breadth_pct": breadth_pct,
+            "uptrend_count": uptrend_cnt,
+            "scanned_count": total,
+            "trend_count": trend_cnt,
+            "range_count": range_cnt,
+            "stance": stance,
+            "trail_mult": trail_mult,
+            "rsi_exit_shift": rsi_exit_shift,
+        }
+
+    # ---------- market data ----------
+    @staticmethod
+    def _http(url, retries=2, timeout=8):
+        req = urllib.request.Request(url, headers={"User-Agent": "trading-engine/1.6"})
+        for attempt in range(retries + 1):
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    return json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                if e.code == 429 and attempt < retries:
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+                raise
+            except Exception:
+                if attempt < retries:
+                    time.sleep(0.25 * (attempt + 1))
+                    continue
+                raise
+
+    def candles(self, market, limit=100, interval="15m", end=None):
+        url = f"{API}/{market}/candles?interval={interval}&limit={limit}" + (f"&end={end}" if end else "")
+        df = pd.DataFrame(self._http(url, retries=1, timeout=8), columns=["ts", "open", "high", "low", "close", "volume"])
+        df = df.astype({"ts": "int64", "open": float, "high": float, "low": float, "close": float, "volume": float})
+        return df.sort_values("ts").reset_index(drop=True)
+
+    def _cached_4h_row(self, market):
+        now = time.time()
+        with self.lock:
+            entry = self._h4_cache.get(market)
+        if entry and now - entry[0] < self.h4_cache_ttl:
+            return entry[1]
+        d4 = add_4h_indicators(self.candles(market, 60, "4h"))
+        h4 = d4.iloc[-2]
+        row = {
+            "trend_4h": bool(h4.close > h4.ema50),
+            "ema50_4h": round(float(h4.ema50), 4),
+            "ema200_4h": round(float(h4.ema200), 4),
+        }
+        with self.lock:
+            self._h4_cache[market] = (now, row)
+        return row
+
+    def history(self, market, interval, total):
+        frames, end = [], None
+        while sum(len(f) for f in frames) < total:
+            df = self.candles(market, min(1000, total), interval, end)
+            if df.empty:
+                break
+            frames.append(df)
+            end = int(df["ts"].iloc[0]) - 1
+            if len(df) < 1000:
+                break
+        return pd.concat(frames).drop_duplicates("ts").sort_values("ts").reset_index(drop=True)
+
+    def _client(self):
+        from python_bitvavo_api.bitvavo import Bitvavo
+
+        return Bitvavo({"APIKEY": os.getenv("BITVAVO_API_KEY", ""), "APISECRET": os.getenv("BITVAVO_API_SECRET", "")})
+
+    def _all_eur_markets(self):
+        now = time.time()
+        ts, cached = self._eur_markets_cache
+        if cached and now - ts < self.markets_cache_ttl:
+            return [m for m in cached if m not in self.excluded and "SHIB" not in m]
+        try:
+            raw = self._http(f"{API}/markets", retries=2, timeout=10)
+            found = []
+            for item in raw:
+                m = str(item.get("market", "")).upper()
+                status = str(item.get("status", "")).lower()
+                if m.endswith("-EUR") and "SHIB" not in m and status in ("trading", ""):
+                    found.append(m)
+            found = sorted(set(found))
+            if found:
+                new_listings = [m for m in found if m not in cached] if cached else []
+                self._eur_markets_cache = (now, found)
+                if new_listings and cached:
+                    self._say(f"Nieuwe EUR-munten ontdekt op Bitvavo: {', '.join(new_listings[:10])}")
+                return [m for m in found if m not in self.excluded]
+        except Exception as e:
+            self._say(f"Kon alle EUR-markten niet ophalen: {e}")
+        return [m for m in self.default_markets if m not in self.excluded]
+
+    def scan_markets(self):
+        if self.scan_all_eur:
+            ms = self._all_eur_markets()
+            for t in self.open_trades():
+                if t["market"] not in ms and t["market"] not in self.excluded:
+                    ms.append(t["market"])
+            return ms
+        return self.markets()
+
+    def markets(self):
+        ms = list(self.default_markets)
+        if self.auto_detect and self.mode == "live" and os.getenv("BITVAVO_API_KEY"):
+            try:
+                for b in self._client().balance({}):
+                    m = f"{b['symbol']}-EUR"
+                    if b["symbol"] != "EUR" and float(b.get("available", 0)) > 0 and m not in ms:
+                        ms.append(m)
+            except Exception as e:
+                self._say(f"Holdings detectie mislukt: {e}")
+        for t in self.open_trades():
+            if t["market"] not in ms:
+                ms.append(t["market"])
+        return [m for m in ms if m not in self.excluded]
+
+    # ---------- accounting & reliable daily equity ----------
+    def open_trades(self):
+        with self._conn() as c:
+            return [dict(r) for r in c.execute("SELECT * FROM trades WHERE status='open'")]
+
+    def cash(self):
+        return float(self._get("cash", self.start_capital))
+
+    def equity(self, prices=None):
+        prices = prices or {}
+        return self.cash() + sum(t["qty"] * prices.get(t["market"], t["entry_price"]) for t in self.open_trades())
+
+    def _sync_day_equity(self, eq):
+        """Ensure day_equity is anchored once per UTC day and persisted in SQLite."""
+        today = today_str()
+        with self.lock, self._conn() as c:
+            cur_day_row = c.execute("SELECT value FROM state WHERE key='day'").fetchone()
+            cur_eq_row = c.execute("SELECT value FROM state WHERE key='day_equity'").fetchone()
+            cur_day = cur_day_row["value"] if cur_day_row else None
+            if cur_day != today or not cur_eq_row:
+                c.execute("INSERT OR REPLACE INTO state VALUES('day',?)", (today,))
+                c.execute("INSERT OR REPLACE INTO state VALUES('day_equity',?)", (str(round(eq, 6)),))
+                c.execute("INSERT OR REPLACE INTO state VALUES('halted','0')")
+                return float(eq)
+            return float(cur_eq_row["value"])
+
+    # ---------- multi-bot daily tournament ----------
+    def _update_tournament_locked(self, signals):
+        bots = json.loads(self._get("tournament_bots", "{}") or "{}")
+        positions = json.loads(self._get("tournament_positions", "{}") or "{}")
+        if not bots:
+            return
+        today = today_str()
+        per_bot_cap = self.start_capital / len(TOURNAMENT_BOTS)
+        order_size = max(self.min_order, per_bot_cap * 0.15)
+
+        for bot_id, cfg in TOURNAMENT_BOTS.items():
+            b = bots.setdefault(
+                bot_id,
+                {
+                    "id": bot_id,
+                    "name": cfg["name"],
+                    "cash": per_bot_cap,
+                    "day": today,
+                    "day_equity": per_bot_cap,
+                    "closed_trades": 0,
+                    "wins": 0,
+                    "realized_pnl": 0.0,
+                    "cake_days": 0,
+                    "last_cake_day": "",
+                },
+            )
+            p = cfg["params"]
+            b_pos = positions.setdefault(bot_id, {})
+
+            for m in list(b_pos.keys()):
+                pos = b_pos[m]
+                sig = signals.get(m) or {}
+                price = sig.get("price")
+                if not price:
+                    continue
+                pos["hi"] = max(pos.get("hi", pos["entry"]), price)
+                if price >= pos["entry"] * (1 + p["be_trigger_pct"] / 100):
+                    pos["stop"] = max(pos["stop"], pos["entry"] * (1 + p["be_lock_pct"] / 100))
+                pos["stop"] = max(pos["stop"], pos["hi"] - p["atr_trail"] * (sig.get("atr") or (price * 0.01)))
+                rsi_v = sig.get("rsi") or 50.0
+                if price <= pos["stop"] or rsi_v >= p["rsi_exit"]:
+                    pnl = (price - pos["entry"]) * pos["qty"] - (pos["qty"] * price * FEE)
+                    b["cash"] += pos["qty"] * price
+                    b["closed_trades"] += 1
+                    b["realized_pnl"] = round(b.get("realized_pnl", 0.0) + pnl, 4)
+                    if pnl > 0:
+                        b["wins"] += 1
+                    del b_pos[m]
+
+            if len(b_pos) < 2 and b["cash"] >= order_size:
+                for m, sig in signals.items():
+                    if m in b_pos or m in self.excluded or "price" not in sig:
+                        continue
+                    reg = sig.get("regime", "")
+                    if reg == "PAUSE":
+                        continue
+                    rsi_v = sig.get("rsi")
+                    adx_v = sig.get("adx")
+                    if rsi_v is None or adx_v is None:
+                        continue
+                    ok_trend = reg == "TREND" and adx_v >= p["adx_trend"] and p["rsi_trend_min"] <= rsi_v <= p["rsi_trend_max"]
+                    ok_range = reg == "RANGE" and adx_v < p["adx_range"] and rsi_v <= p["rsi_range_max"]
+                    if ok_trend or ok_range:
+                        price = float(sig["price"])
+                        atr_v = float(sig.get("atr") or (price * 0.01))
+                        qty = order_size / price
+                        b["cash"] -= order_size
+                        b_pos[m] = {
+                            "market": m,
+                            "entry": price,
+                            "qty": qty,
+                            "stop": price - p["atr_stop"] * atr_v,
+                            "hi": price,
+                        }
+                        break
+
+        standings = []
+        for bot_id, cfg in TOURNAMENT_BOTS.items():
+            b = bots[bot_id]
+            b_pos = positions.get(bot_id, {})
+            pos_val = sum(
+                pos["qty"] * ((signals.get(m) or {}).get("price") or pos["entry"])
+                for m, pos in b_pos.items()
+            )
+            eq = b["cash"] + pos_val
+            if b.get("day") != today:
+                b["day"] = today
+                b["day_equity"] = eq
+            day_eq = float(b.get("day_equity") or eq)
+            day_pnl_pct = ((eq - day_eq) / day_eq * 100) if day_eq else 0.0
+            standings.append({
+                "id": bot_id,
+                "name": cfg["name"],
+                "equity": round(eq, 2),
+                "day_pnl_pct": round(day_pnl_pct, 2),
+                "open_count": len(b_pos),
+                "closed_trades": b.get("closed_trades", 0),
+                "wins": b.get("wins", 0),
+                "cake_days": b.get("cake_days", 0),
+            })
+
+        standings.sort(key=lambda x: (x["day_pnl_pct"], x["equity"]), reverse=True)
+        leader = standings[0] if standings else None
+        if leader and bots[leader["id"]].get("last_cake_day") != today:
+            bots[leader["id"]]["cake_days"] = bots[leader["id"]].get("cake_days", 0) + 1
+            bots[leader["id"]]["last_cake_day"] = today
+            leader["cake_days"] = bots[leader["id"]]["cake_days"]
+            self._say(f"🎂 Dagkoploper/taartwinnaar: {leader['name']} ({leader['day_pnl_pct']:+.2f}%)")
+
+        for s in standings:
+            s["has_cake"] = bool(leader and s["id"] == leader["id"])
+
+        with self._conn() as c:
+            c.execute("INSERT OR REPLACE INTO state VALUES('tournament_bots',?)", (json.dumps(bots),))
+            c.execute("INSERT OR REPLACE INTO state VALUES('tournament_positions',?)", (json.dumps(positions),))
+            c.execute("INSERT OR REPLACE INTO state VALUES('tournament_standings',?)", (json.dumps(standings),))
+
+    def get_tournament_standings(self):
+        raw = self._get("tournament_standings", "[]")
+        try:
+            return json.loads(raw or "[]")
+        except Exception:
+            return []
+
+    # ---------- execution ----------
+    def _open(self, market, price, atr_v, version, p, equity, regime=None, sent=None):
+        sent = sent or self.get_sentiment_context()
+        size = equity * self.position_pct / 100
+        size = max(size, self.min_order)
+        if size > self.cash() or size < self.min_order:
+            return None
+        qty = size / price
+        if self.mode == "live":
+            try:
+                res = self._client().placeOrder(market, "buy", "market", {"amountQuote": f"{size:.2f}"})
+                if "error" in res:
+                    self._say(f"Live order fout {market}: {res['error']}")
+                    return None
+            except Exception as e:
+                self._say(f"Live order fout {market}: {e}")
+                return None
+        with self.lock, self._conn() as c:
+            stop = price - p["atr_stop"] * atr_v
+            take = None if is_v2(p) else price + p["atr_take"] * atr_v
+            c.execute(
+                "INSERT INTO trades(market,side,mode,qty,entry_price,stop,stop_price,highest_price,take,status,"
+                "strategy_version,opened_at,regime,fng_score,fng_label,breadth_pct) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    market,
+                    "buy",
+                    self.mode,
+                    qty,
+                    price,
+                    stop,
+                    stop,
+                    price,
+                    take,
+                    "open",
+                    version,
+                    now_iso(),
+                    regime,
+                    sent.get("fng_score"),
+                    sent.get("fng_label"),
+                    sent.get("breadth_pct"),
+                ),
+            )
+        self._set("cash", self.cash() - size)
+        self._say(
+            f"KOOP {market} @ {price:.4f} (€{size:.2f}) {regime or ''} "
+            f"[F&G {sent.get('fng_score')} · breedte {sent.get('breadth_pct')}%]".strip()
+        )
+        return True
+
+    def _close(self, t, price, reason):
+        if t["mode"] == "live":
+            try:
+                self._client().placeOrder(t["market"], "sell", "market", {"amount": f"{t['qty']:.8f}"})
+            except Exception as e:
+                self._say(f"Live verkoop fout {t['market']}: {e}")
+                return
+        pnl = (price - t["entry_price"]) * t["qty"]
+        with self.lock, self._conn() as c:
+            c.execute(
+                "UPDATE trades SET status='closed',exit_price=?,pnl_eur=?,closed_at=?,reason=? WHERE id=?",
+                (price, pnl, now_iso(), reason, t["id"]),
+            )
+        self._set("cash", self.cash() + t["qty"] * price)
+        self._say(f"VERKOOP {t['market']} @ {price:.4f} P&L €{pnl:.2f} ({reason})")
+        self._maybe_auto_ai(trigger="trades")
+
+    def _maybe_auto_ai(self, trigger="periodic"):
+        if not os.getenv("GEMINI_API_KEY"):
+            return
+        try:
+            with self._conn() as c:
+                closed_cnt = c.execute("SELECT COUNT(*) AS n FROM trades WHERE status='closed'").fetchone()["n"]
+                has_candidate = c.execute("SELECT 1 FROM strategies WHERE status='candidate'").fetchone()
+            if has_candidate:
+                return
+            now = time.time()
+            last_ai_at = int(self._get("last_ai_closed_count", "0"))
+            last_ai_ts = float(self._get("last_ai_ts", "0") or 0)
+            by_trades = closed_cnt >= last_ai_at + self.auto_ai_every_n_trades and closed_cnt > 0
+            by_time = (now - last_ai_ts) >= self.auto_ai_interval_sec
+            if by_trades or (trigger == "periodic" and by_time):
+                self._set("last_ai_closed_count", closed_cnt)
+                self._set("last_ai_ts", now)
+                threading.Thread(target=self._safe_propose_ai, daemon=True).start()
+        except Exception:
+            pass
+
+    def _safe_propose_ai(self):
+        try:
+            self.propose_ai_improvement()
+        except Exception as e:
+            self._say(f"Automatisch AI-voorstel mislukt: {e}")
+
+    def manual_buy(self, market):
+        m = str(market).upper().strip()
+        if not m.endswith("-EUR") or m in self.excluded or "SHIB" in m:
+            raise ValueError(f"Markt {m} is uitgesloten of ongeldig")
+        with self.lock:
+            open_m = {t["market"] for t in self.open_trades()}
+            if m in open_m:
+                raise ValueError(f"Er is al een open positie voor {m}")
+            if len(open_m) >= self.max_positions:
+                raise ValueError(f"Maximum van {self.max_positions} open posities bereikt")
+            if self._get("halted") == "1":
+                raise ValueError("Daglimiet bereikt; handel is gepauzeerd")
+            version, p = self.active_strategy()
+            df = add_v2_indicators(self.candles(m, 100, "15m"))
+            last = df.iloc[-1]
+            price = float(last.close)
+            atr_v = float(last.atr) if pd.notna(last.atr) and float(last.atr) > 0 else price * 0.01
+            eq = self.equity({m: price})
+            opened = self._open(m, price, atr_v, version, p, eq, regime="MANUAL")
+            if not opened:
+                raise ValueError("Onvoldoende cash of ordergrootte onder minimum")
+            return {"market": m, "price": price}
+
+    def manual_sell(self, market):
+        m = str(market).upper().strip()
+        with self.lock:
+            target = next((t for t in self.open_trades() if t["market"] == m), None)
+            if not target:
+                raise ValueError(f"Geen open positie gevonden voor {m}")
+            sig_price = (self.last_signals.get(m) or {}).get("price")
+            if sig_price:
+                price = float(sig_price)
+            else:
+                df = self.candles(m, 5, "15m")
+                price = float(df.iloc[-1].close)
+            self._close(target, price, "manual_sell")
+            return {"market": m, "price": price}
+
+    # ---------- scan & scheduler ----------
+    def _analyze_legacy(self, m, p):
+        df = add_indicators(self.candles(m, 100, "15m"), p)
+        last = df.iloc[-1]
+        bull = bool(last.ema_f > last.ema_s and p["rsi_min"] <= last.rsi <= p["rsi_max"])
+        return {
+            "price": float(last.close),
+            "rsi": round(float(last.rsi), 1),
+            "atr": round(float(last.atr), 4),
+            "signal": "KOOP" if bull else "WACHT",
+            "_atr": float(last.atr),
+            "_entry": bull,
+            "_bear": bool(last.ema_f < last.ema_s),
+        }
+
+    def _btc_breaker(self):
+        df = self.candles("BTC-EUR", 20, "15m")
+        drop = (df["close"].iloc[-2] / df["close"].iloc[-6] - 1)
