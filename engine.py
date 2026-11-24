@@ -473,6 +473,104 @@ def simulate_v2(df, p, market):
     return out
 
 
+def simulate_portfolio_v2(data, p, capital, size_pct, max_positions, start_ts=None, end_ts=None):
+    """Portefeuille-simulatie met gedeelde cash, max_positions, cooldown en slippage."""
+    events = []
+    for m, d in data.items():
+        sub = d.copy()
+        sub["btc_drop"] = sub["btc_drop"].fillna(0.0)
+        if start_ts is not None:
+            sub = sub[sub["ts"] >= start_ts]
+        if end_ts is not None:
+            sub = sub[sub["ts"] < end_ts]
+        for r in sub.dropna(subset=["adx", "atr_avg", "vsma", "bbl", "h4c", "h4e50"]).itertuples():
+            events.append((int(r.ts), m, r))
+    events.sort(key=lambda x: (x[0], x[1]))
+
+    cash = float(capital)
+    positions = {}  # market -> dict
+    pending = {}    # market -> (atr, regime)
+    cooldown_until = {}  # market -> ts_ms
+    closed_pnls = []
+    wins = 0
+    eq_curve = [float(capital)]
+
+    for ts, m, r in events:
+        if m in pending and m not in positions and len(positions) < max_positions:
+            if ts >= cooldown_until.get(m, 0):
+                order_amt = max(6.0, capital * size_pct / 100.0)
+                total_cost = order_amt * (1.0 + FEE + 0.0005)
+                if cash >= total_cost and r.open > 0:
+                    e = float(r.open)
+                    qty = order_amt / e
+                    cash -= total_cost
+                    atr_v, reg = pending[m]
+                    positions[m] = {
+                        "entry": e,
+                        "qty": qty,
+                        "stop": e - p["atr_stop"] * atr_v,
+                        "hi": e,
+                        "regime": reg,
+                    }
+        pending.pop(m, None)
+
+        if m in positions:
+            pos = positions[m]
+            e = pos["entry"]
+            if r.low <= pos["stop"]:
+                px = min(pos["stop"], r.open)
+                proceeds = pos["qty"] * px * (1.0 - FEE - 0.0005)
+                cost = pos["qty"] * e * (1.0 + FEE + 0.0005)
+                pnl = proceeds - cost
+                cash += proceeds
+                closed_pnls.append(pnl)
+                if pnl > 0:
+                    wins += 1
+                else:
+                    cooldown_until[m] = ts + 3 * 3600_000
+                del positions[m]
+            else:
+                pos["hi"] = max(pos["hi"], r.high)
+                if r.high >= e * (1 + p["be_trigger_pct"] / 100):
+                    pos["stop"] = max(pos["stop"], e * (1 + p["be_lock_pct"] / 100))
+                pos["stop"] = max(pos["stop"], pos["hi"] - p["atr_trail"] * r.atr)
+                locked = r.close >= e * (1 + p["be_lock_pct"] / 100)
+                if r.rsi >= p["rsi_exit"] or (pos["regime"] == "RANGE" and r.close >= r.bbm and locked):
+                    proceeds = pos["qty"] * r.close * (1.0 - FEE - 0.0005)
+                    cost = pos["qty"] * e * (1.0 + FEE + 0.0005)
+                    pnl = proceeds - cost
+                    cash += proceeds
+                    closed_pnls.append(pnl)
+                    if pnl > 0:
+                        wins += 1
+                    del positions[m]
+
+        breaker = "breaker" if (r.atr_pct > 2.5 * r.atr_avg or r.btc_drop < -1.5) else ""
+        reg, _, ok = classify(r.adx, r.h4c > r.h4e50, breaker, r.close, r.ema20, r.rsi, r.volume, r.vsma, r.bbl, p)
+        if ok and m not in positions and ts >= cooldown_until.get(m, 0):
+            pending[m] = (float(r.atr), reg)
+
+        open_val = sum(pos["qty"] * float(r.close) if km == m else pos["qty"] * pos["entry"] for km, pos in positions.items())
+        eq_curve.append(cash + open_val)
+
+    n = len(closed_pnls)
+    peak, mdd = float(capital), 0.0
+    for eq in eq_curve:
+        peak = max(peak, eq)
+        mdd = min(mdd, (eq - peak) / peak if peak else 0.0)
+    gw = sum(x for x in closed_pnls if x > 0)
+    gl = -sum(x for x in closed_pnls if x < 0)
+    tot_pnl = sum(closed_pnls)
+    return {
+        "trades": n,
+        "win_rate": round(wins / n * 100, 1) if n else 0.0,
+        "max_dd_pct": round(mdd * 100, 2),
+        "profit_factor": round(gw / gl, 2) if gl else None,
+        "net_pnl_eur": round(tot_pnl, 2),
+        "net_pnl_pct": round(tot_pnl / capital * 100, 2) if capital else 0.0,
+    }
+
+
 class TradingEngine:
     def __init__(self, db_path=DB_PATH):
         self.db_path = db_path
@@ -505,6 +603,7 @@ class TradingEngine:
         self.auto_factory_interval_sec = max(3600, int(os.getenv("AUTO_FACTORY_INTERVAL_SEC", "21600")))
         self.auto_factory_iterations = max(40, min(300, int(os.getenv("AUTO_FACTORY_ITERATIONS", "120"))))
         self.coin_stop_cooldown_sec = max(600, int(os.getenv("COIN_STOP_COOLDOWN_SEC", "10800")))
+        self.backtest_bars = max(1500, min(8000, int(os.getenv("BACKTEST_BARS", "6000"))))
         self._eur_markets_cache = (0.0, [])
         self._h4_cache = {}
         self._fng_cache = (0.0, None)
@@ -1004,14 +1103,17 @@ class TradingEngine:
     def history(self, market, interval, total):
         frames, end = [], None
         while sum(len(f) for f in frames) < total:
-            df = self.candles(market, min(1000, total), interval, end)
+            df = self.candles(market, min(1000, total - sum(len(f) for f in frames)), interval, end)
             if df.empty:
                 break
             frames.append(df)
             end = int(df["ts"].iloc[0]) - 1
             if len(df) < 1000:
                 break
-        return pd.concat(frames).drop_duplicates("ts").sort_values("ts").reset_index(drop=True)
+        if not frames:
+            return pd.DataFrame(columns=["ts", "open", "high", "low", "close", "volume"])
+        out = pd.concat(frames).drop_duplicates("ts").sort_values("ts").reset_index(drop=True)
+        return out.tail(total).reset_index(drop=True)
 
     def _client(self):
         from python_bitvavo_api.bitvavo import Bitvavo
@@ -1038,6 +1140,31 @@ class TradingEngine:
         except Exception as e:
             self._say(f"Kon alle EUR-markten niet ophalen: {e}")
         return [m for m in self.default_markets if m not in self.excluded]
+
+    def _top_liquid_eur_markets(self, limit=30):
+        """Sorteert EUR-markten op 24u volume (EUR-waarde) voor realistischer backtesten."""
+        candidates = set(self._all_eur_markets())
+        try:
+            tickers = self._http(f"{API}/ticker/24h", retries=1, timeout=10)
+            scored = []
+            for item in tickers:
+                m = str(item.get("market", "")).upper()
+                if m not in candidates or m in self.excluded or "SHIB" in m:
+                    continue
+                last_px = float(item.get("last") or 0.0)
+                vol_base = float(item.get("volume") or 0.0)
+                vol_eur = vol_base * last_px if last_px > 0 else vol_base
+                scored.append((vol_eur, m))
+            scored.sort(reverse=True)
+            ordered = [m for _, m in scored]
+            for m in self.default_markets:
+                if m in candidates and m not in ordered:
+                    ordered.append(m)
+            return ordered[:limit]
+        except Exception:
+            priority = [m for m in self.default_markets if m in candidates]
+            extras = [m for m in sorted(candidates) if m not in priority]
+            return (priority + extras)[:limit]
 
     def scan_markets(self):
         if self.scan_all_eur:
@@ -1687,14 +1814,12 @@ class TradingEngine:
             )
             return self.last_signals
 
-    def _backtest_data(self, bars=3000):
+    def _backtest_data(self, bars=None):
+        bars = int(bars or self.backtest_bars)
         cache = getattr(self, "_bt_cache", None)
-        if cache and time.time() - cache[0] < 1800:
-            return cache[1]
-        all_eur = self._all_eur_markets()
-        priority = [m for m in self.default_markets if m not in self.excluded]
-        extras = [m for m in all_eur if m not in priority][:21]
-        markets = priority + extras
+        if cache and cache[0] and (time.time() - cache[1]) < 1800 and cache[2] == bars:
+            return cache[0]
+        markets = self._top_liquid_eur_markets(limit=25)
         btc = self.history("BTC-EUR", "15m", bars)
         drop = pd.DataFrame({"ts": btc["ts"], "btc_drop": (btc["close"].pct_change(4) * 100)})
         data = {}
@@ -1703,7 +1828,7 @@ class TradingEngine:
                 d15 = btc if m == "BTC-EUR" else self.history(m, "15m", bars)
                 if len(d15) < 120:
                     continue
-                d4 = add_4h_indicators(self.history(m, "4h", 300))
+                d4 = add_4h_indicators(self.history(m, "4h", max(300, bars // 12)))
                 h4 = pd.DataFrame({"ts": d4["ts"] + 4 * 3600_000 - 15 * 60_000, "h4c": d4["close"], "h4e50": d4["ema50"]})
                 d = add_v2_indicators(d15)
                 d = pd.merge_asof(d.sort_values("ts"), h4.sort_values("ts"), on="ts")
@@ -1712,7 +1837,7 @@ class TradingEngine:
             except Exception:
                 continue
         if data:
-            self._bt_cache = (time.time(), data)
+            self._bt_cache = (data, time.time(), bars)
         return data
 
     def backtest_params(self, params, data=None, oos_frac=0.35):
@@ -1720,21 +1845,27 @@ class TradingEngine:
         data = data or self._backtest_data()
         t0 = min(d["ts"].iloc[0] for d in data.values())
         t1 = max(d["ts"].iloc[-1] for d in data.values())
-        cut = t0 + (t1 - t0) * (1 - oos_frac)
-        pre_oos_start = t0 + (cut - t0) * 0.5
+        cut = int(t0 + (t1 - t0) * (1 - oos_frac))
+        pre_oos_start = int(t0 + (cut - t0) * 0.5)
         trades = [t for m, d in data.items() for t in simulate_v2(d, p, m)]
         a, b = [t for t in trades if t[0] < cut], [t for t in trades if t[0] >= cut]
         recent_trades = [t for t in a if t[0] >= pre_oos_start]
         ins = metrics(a, self.position_pct, self.start_capital, extra_slippage_pct=0.05)
         oos = metrics(b, self.position_pct, self.start_capital, extra_slippage_pct=0.05)
         recent_m = metrics(recent_trades, self.position_pct, self.start_capital, extra_slippage_pct=0.05)
-        blended_oos = 0.70 * oos["net_pnl_pct"] + 0.30 * recent_m["net_pnl_pct"]
-        score = blended_oos + 0.5 * oos["max_dd_pct"] - (2.5 if oos["trades"] < 8 else 0.0)
+
+        pf_oos = simulate_portfolio_v2(
+            data, p, self.start_capital, self.position_pct, self.max_positions, start_ts=cut
+        )
+        blended_oos = 0.55 * oos["net_pnl_pct"] + 0.25 * pf_oos["net_pnl_pct"] + 0.20 * recent_m["net_pnl_pct"]
+        dd_ref = min(oos["max_dd_pct"], pf_oos["max_dd_pct"])
+        score = blended_oos + 0.5 * dd_ref - (2.5 if pf_oos["trades"] < 6 else 0.0)
         return {
             "params": p,
             "in_sample": ins,
             "out_of_sample": oos,
             "recent_window": recent_m,
+            "portfolio_oos": pf_oos,
             "score": round(score, 3),
             "markets": list(data),
             "fee_per_side_pct": FEE * 100,
@@ -1742,7 +1873,7 @@ class TradingEngine:
         }
 
     def run_idea_factory(self, iterations=120, promote_best=True):
-        """Test combinaties van entry/exit/filter-parameters over In-Sample, Out-of-Sample en recent venster."""
+        """Test combinaties van entry/exit/filter-parameters over In-Sample, Out-of-Sample en portefeuille."""
         with self.lock:
             if self._factory_running:
                 return self.get_idea_factory_state()
@@ -1770,7 +1901,13 @@ class TradingEngine:
                 oos = bt["out_of_sample"]
                 ins = bt["in_sample"]
                 rec = bt["recent_window"]
-                robust = (oos["trades"] >= 8) and (oos["max_dd_pct"] > -12.0) and (rec["net_pnl_pct"] >= -2.0)
+                pf_oos = bt["portfolio_oos"]
+                robust = (
+                    (pf_oos["trades"] >= 6)
+                    and (pf_oos["max_dd_pct"] > -10.0)
+                    and (oos["max_dd_pct"] > -12.0)
+                    and (rec["net_pnl_pct"] >= -2.0)
+                )
                 results.append({
                     "id": f"IF-{i + 1:03d}",
                     "archetype": arch["label"],
@@ -1780,6 +1917,9 @@ class TradingEngine:
                     "oos_win_rate": oos["win_rate"],
                     "oos_dd_pct": oos["max_dd_pct"],
                     "oos_trades": oos["trades"],
+                    "pf_oos_pnl_pct": pf_oos["net_pnl_pct"],
+                    "pf_oos_dd_pct": pf_oos["max_dd_pct"],
+                    "pf_oos_trades": pf_oos["trades"],
                     "recent_pnl_pct": rec["net_pnl_pct"],
                     "ins_pnl_pct": ins["net_pnl_pct"],
                     "params": candidate,
@@ -1811,7 +1951,7 @@ class TradingEngine:
                                 "idea_factory",
                                 best["score"],
                                 json.dumps({"candidate": self.backtest_params(best["params"], data=data)}),
-                                f"Idea Factory ({best['archetype']}): OOS {best['oos_pnl_pct']:+.2f}%, Recent {best['recent_pnl_pct']:+.2f}%, WR {best['oos_win_rate']}%, DD {best['oos_dd_pct']}%",
+                                f"Idea Factory ({best['archetype']}): PF-OOS {best['pf_oos_pnl_pct']:+.2f}% ({best['pf_oos_trades']}t), OOS {best['oos_pnl_pct']:+.2f}%, Recent {best['recent_pnl_pct']:+.2f}%",
                                 now_iso(),
                                 f"IF-{best['archetype']}",
                             ),
@@ -1829,7 +1969,7 @@ class TradingEngine:
             self._set("idea_factory_state", json.dumps(state_payload))
             self._say(
                 f"Idea Factory klaar: {iters} combinaties getest (totaal {total_tested}), "
-                f"beste: {best['archetype']} (OOS {best['oos_pnl_pct']:+.2f}%, score {best['score']})"
+                f"beste: {best['archetype']} (PF-OOS {best['pf_oos_pnl_pct']:+.2f}%, score {best['score']})"
                 + (f" -> kandidaat v{promoted_version}" if promoted_version else "")
             )
             return state_payload
@@ -1912,7 +2052,7 @@ class TradingEngine:
 
         best_if = factory["top_5"][0] if factory.get("top_5") else None
         best_label = (
-            f"{best_if['archetype']} (OOS {best_if['oos_pnl_pct']:+.2f}%, Recent {best_if.get('recent_pnl_pct', 0.0):+.2f}%, score {best_if['score']})"
+            f"{best_if['archetype']} (PF-OOS {best_if.get('pf_oos_pnl_pct', best_if['oos_pnl_pct']):+.2f}%, OOS {best_if['oos_pnl_pct']:+.2f}%, Recent {best_if.get('recent_pnl_pct', 0.0):+.2f}%, score {best_if['score']})"
             if best_if
             else "nog niet gedraaid"
         )
