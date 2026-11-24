@@ -3,7 +3,7 @@ import hashlib
 import hmac
 import os
 from pathlib import Path
-from fastapi import Cookie, Depends, FastAPI, Form, Header, HTTPException
+from fastapi import Cookie, Depends, FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel
 
@@ -55,6 +55,10 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Bitvavo Trading Engine", lifespan=lifespan)
 
 
+class LoginPayload(BaseModel):
+    password: str
+
+
 class MarketPayload(BaseModel):
     market: str
 
@@ -78,18 +82,34 @@ LOGIN_HTML = """<!doctype html>
 <title>Login · Bitvavo Trading Engine</title>
 <style>
 body{margin:0;background:#0b111e;color:#e5e7eb;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh}
-form{background:#111827;border:1px solid #1f2937;border-radius:12px;padding:24px;width:320px;box-shadow:0 10px 30px rgba(0,0,0,.4)}
+.box{background:#111827;border:1px solid #1f2937;border-radius:12px;padding:24px;width:320px;box-shadow:0 10px 30px rgba(0,0,0,.4)}
 h2{margin:0 0 14px;font-size:18px}
 input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid #374151;background:#0f172a;color:#fff;margin-bottom:12px}
 button{width:100%;padding:10px;border:0;border-radius:8px;background:#2563eb;color:#fff;font-weight:600;cursor:pointer}
-.err{color:#f87171;font-size:13px;margin-bottom:10px}
+.err{color:#f87171;font-size:13px;margin-bottom:10px;min-height:18px}
 </style></head><body>
-<form method="post" action="/login">
+<div class="box">
   <h2>Bitvavo Trading Engine</h2>
-  __ERR__
-  <input type="password" name="password" placeholder="Dashboard wachtwoord" required autofocus>
-  <button type="submit">Inloggen</button>
-</form></body></html>"""
+  <div class="err" id="err"></div>
+  <input type="password" id="pw" placeholder="Dashboard wachtwoord" required autofocus>
+  <button type="button" id="btn">Inloggen</button>
+</div>
+<script>
+async function doLogin(){
+  const errEl = document.getElementById('err');
+  const pw = document.getElementById('pw').value;
+  errEl.textContent = '';
+  const r = await fetch('/login', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({password: pw})
+  });
+  if(r.ok){ window.location.href = '/'; }
+  else { errEl.textContent = 'Onjuist wachtwoord'; }
+}
+document.getElementById('btn').addEventListener('click', doLogin);
+document.getElementById('pw').addEventListener('keydown', e => { if(e.key === 'Enter') doLogin(); });
+</script></body></html>"""
 
 
 @app.get("/healthz")
@@ -98,20 +118,19 @@ def healthz():
 
 
 @app.get("/login", response_class=HTMLResponse)
-def login_page(err: str = ""):
+def login_page():
     if not DASHBOARD_PASSWORD:
         return RedirectResponse("/", status_code=302)
-    err_html = '<div class="err">Onjuist wachtwoord</div>' if err else ""
-    return HTMLResponse(LOGIN_HTML.replace("__ERR__", err_html))
+    return HTMLResponse(LOGIN_HTML)
 
 
 @app.post("/login")
-def login_submit(password: str = Form(...)):
-    if not DASHBOARD_PASSWORD or hmac.compare_digest(password.strip(), DASHBOARD_PASSWORD):
-        resp = RedirectResponse("/", status_code=302)
+def login_submit(payload: LoginPayload):
+    if not DASHBOARD_PASSWORD or hmac.compare_digest(payload.password.strip(), DASHBOARD_PASSWORD):
+        resp = JSONResponse({"ok": True})
         resp.set_cookie("bv_session", _session_token(), httponly=True, samesite="lax", max_age=86400 * 14)
         return resp
-    return RedirectResponse("/login?err=1", status_code=302)
+    raise HTTPException(status_code=401, detail="Onjuist wachtwoord")
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -135,7 +154,7 @@ def api_improvement_brief():
     return JSONResponse(engine.build_improvement_report())
 
 
-@app.post("/api/scan", dependencies=[Depends(require_token_or_auth)])
+@app.post("/api/scan", dependencies=[Depends(require_auth)])
 def api_scan():
     started = engine.start_background_scan(source="manual")
     return JSONResponse({"ok": True, "started": started, "scanning": engine.is_scanning})
