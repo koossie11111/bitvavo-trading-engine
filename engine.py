@@ -133,23 +133,23 @@ DEFAULT_PARAMS_V2 = {
 IDEA_ARCHETYPES = {
     "trend_momentum": {
         "label": "Trend Momentum",
-        "overrides": {"adx_trend": 21.0, "rsi_trend_min": 36.0, "rsi_trend_max": 68.0, "vol_mult_trend": 1.05, "atr_trail": 2.0, "rsi_exit": 78.0},
+        "overrides": {"adx_trend": 22.0, "rsi_trend_min": 36.0, "rsi_trend_max": 68.0, "vol_mult_trend": 1.1, "atr_trail": 1.9, "rsi_exit": 78.0},
     },
     "dip_mean_reversion": {
         "label": "Dip Mean-Reversion",
-        "overrides": {"adx_range": 23.0, "rsi_range_max": 36.0, "vol_mult_range": 1.0, "atr_stop": 1.5, "be_trigger_pct": 1.0, "rsi_exit": 72.0},
+        "overrides": {"adx_range": 24.0, "rsi_range_max": 37.0, "vol_mult_range": 1.0, "atr_stop": 1.5, "be_trigger_pct": 0.9, "be_lock_pct": 0.6, "rsi_exit": 72.0},
     },
     "tight_risk_lock": {
         "label": "Strakke Risico-Lock",
-        "overrides": {"adx_trend": 26.0, "vol_mult_trend": 1.35, "atr_stop": 1.35, "atr_trail": 1.3, "be_trigger_pct": 1.0, "be_lock_pct": 0.65, "rsi_exit": 71.0},
+        "overrides": {"adx_trend": 27.0, "vol_mult_trend": 1.4, "atr_stop": 1.4, "atr_trail": 1.35, "be_trigger_pct": 0.85, "be_lock_pct": 0.6, "rsi_exit": 71.0},
     },
     "wide_swing_runner": {
         "label": "Ruime Swing-Runner",
-        "overrides": {"adx_trend": 23.0, "rsi_trend_min": 35.0, "rsi_trend_max": 68.0, "vol_mult_trend": 1.05, "atr_stop": 2.2, "atr_trail": 2.4, "be_trigger_pct": 1.5, "rsi_exit": 82.0},
+        "overrides": {"adx_trend": 24.0, "rsi_trend_min": 36.0, "rsi_trend_max": 67.0, "vol_mult_trend": 1.15, "atr_stop": 2.1, "atr_trail": 2.2, "be_trigger_pct": 1.2, "rsi_exit": 80.0},
     },
     "breakout_guard": {
         "label": "Breakout-Wachter",
-        "overrides": {"adx_trend": 27.0, "adx_range": 22.0, "rsi_range_max": 35.0, "vol_mult_trend": 1.4, "atr_stop": 1.9, "atr_trail": 1.8, "rsi_exit": 74.0},
+        "overrides": {"adx_trend": 28.0, "adx_range": 23.0, "rsi_range_max": 36.0, "vol_mult_trend": 1.45, "atr_stop": 1.85, "atr_trail": 1.7, "rsi_exit": 74.0},
     },
 }
 
@@ -227,7 +227,7 @@ PARAM_BOUNDS_V2 = {
     "vol_mult_range": (0.8, 3.0, float),
     "atr_stop": (1.0, 4.0, float),
     "atr_trail": (1.0, 4.0, float),
-    "be_trigger_pct": (1.0, 3.0, float),
+    "be_trigger_pct": (0.8, 3.0, float),
     "be_lock_pct": (0.6, 1.0, float),
     "rsi_exit": (65.0, 90.0, float),
 }
@@ -373,7 +373,12 @@ def classify(adx_v, uptrend, breaker, close, ema20, rsi_v, vol, vsma, bbl, p, br
     range_rsi_max = float(p["rsi_range_max"])
 
     if breadth_pct is not None and breadth_pct > 0:
-        if breadth_pct < 35.0:
+        if breadth_pct < 25.0:
+            trend_adx_req += 3.5
+            trend_vol_mult = round(trend_vol_mult * 1.25, 2)
+            range_adx_req = min(27.0, range_adx_req + 3.0)
+            range_rsi_max = min(40.0, range_rsi_max + 3.0)
+        elif breadth_pct < 35.0:
             trend_adx_req += 2.0
             trend_vol_mult = round(trend_vol_mult * 1.15, 2)
             range_adx_req = min(26.0, range_adx_req + 2.0)
@@ -499,7 +504,7 @@ class TradingEngine:
         self.auto_factory_enabled = _bool("AUTO_FACTORY_ENABLED", "true")
         self.auto_factory_interval_sec = max(3600, int(os.getenv("AUTO_FACTORY_INTERVAL_SEC", "21600")))
         self.auto_factory_iterations = max(40, min(300, int(os.getenv("AUTO_FACTORY_ITERATIONS", "120"))))
-        self.coin_stop_cooldown_sec = max(600, int(os.getenv("COIN_STOP_COOLDOWN_SEC", "7200")))
+        self.coin_stop_cooldown_sec = max(600, int(os.getenv("COIN_STOP_COOLDOWN_SEC", "10800")))
         self._eur_markets_cache = (0.0, [])
         self._h4_cache = {}
         self._fng_cache = (0.0, None)
@@ -927,7 +932,7 @@ class TradingEngine:
         score = fng["score"]
         if score <= 24:
             stance = "Extreme Fear: defensief op breakouts, alert op range-dips"
-            trail_mult, rsi_exit_shift = 0.90, -2.0
+            trail_mult, rsi_exit_shift = 0.88, -2.5
         elif score <= 44:
             stance = "Fear: selectief instappen bij 4H-uptrend bevestiging"
             trail_mult, rsi_exit_shift = 0.95, 0.0
@@ -1451,8 +1456,9 @@ class TradingEngine:
         e, price = t["entry_price"], s["price"]
         hi = max(t.get("highest_price") or e, price)
         stop = t.get("stop_price") or t["stop"]
-        if price >= e * (1 + p["be_trigger_pct"] / 100):
-            stop = max(stop, e * (1 + p["be_lock_pct"] / 100))
+        be_trig = min(float(p["be_trigger_pct"]), 0.9) if (sent.get("breadth_pct") or 50) < 25.0 else float(p["be_trigger_pct"])
+        if price >= e * (1 + be_trig / 100):
+            stop = max(stop, e * (1 + float(p["be_lock_pct"]) / 100))
         eff_trail = p["atr_trail"] * sent.get("trail_mult", 1.0)
         eff_rsi_exit = min(90.0, max(65.0, p["rsi_exit"] + sent.get("rsi_exit_shift", 0.0)))
         stop = max(stop, hi - eff_trail * s["atr"])
@@ -1469,6 +1475,18 @@ class TradingEngine:
 
     def _analyze_one(self, m, p, breaker, v2, breadth_pct=None):
         return self._analyze_v2(m, p, breaker, breadth_pct=breadth_pct) if v2 else self._analyze_legacy(m, p)
+
+    def _heavy_loss_coins_locked(self):
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT market, SUM(pnl_eur) AS tot_pnl, COUNT(*) AS cnt "
+                "FROM trades WHERE status='closed' GROUP BY market"
+            ).fetchall()
+        return {
+            r["market"]: float(r["tot_pnl"] or 0.0)
+            for r in rows
+            if float(r["tot_pnl"] or 0.0) <= -0.15 and int(r["cnt"] or 0) >= 1
+        }
 
     def start_background_scan(self, source="manual"):
         with self.lock:
@@ -1576,6 +1594,7 @@ class TradingEngine:
             coin_risk = set(news_ctx.get("coin_risk") or [])
             coin_boost = news_ctx.get("coin_boost") or {}
             macro_risk_off = bool(news_ctx.get("macro_risk_off"))
+            heavy_losses = self._heavy_loss_coins_locked()
             now_ts = time.time()
 
             for m, s in signals.items():
@@ -1590,6 +1609,12 @@ class TradingEngine:
                         s["_entry"] = False
                         s["signal"] = "PAUSE"
                         s["reason"] = "Geblokkeerd door nieuws-risico op munt"
+                elif m in heavy_losses:
+                    s["news_flag"] = f"VERLIES-DRUK ({heavy_losses[m]:+.2f})"
+                    if s.get("_entry") and boost_val < 1.5:
+                        s["_entry"] = False
+                        s["signal"] = "WACHT"
+                        s["reason"] = f"Geblokkeerd door eerdere verliesdruk ({heavy_losses[m]:+.2f})"
                 elif in_cooldown:
                     s["news_flag"] = "STOP-COOLDOWN"
                     if s.get("_entry"):
