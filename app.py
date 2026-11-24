@@ -190,3 +190,6 @@ def api_ai_propose():
         return JSONResponse({"ok": True, **res})
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+        @app.get("/healthz")
+def healthz():
+    return JSONResponse({"ok": True, "status": "healthy"})
