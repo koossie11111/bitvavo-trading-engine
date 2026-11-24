@@ -3,7 +3,7 @@ import hashlib
 import hmac
 import os
 from pathlib import Path
-from fastapi import Cookie, Depends, FastAPI, Form, Header, HTTPException, Request
+from fastapi import Cookie, Depends, FastAPI, Form, Header, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel
 
@@ -92,6 +92,11 @@ button{width:100%;padding:10px;border:0;border-radius:8px;background:#2563eb;col
 </form></body></html>"""
 
 
+@app.get("/healthz")
+def healthz():
+    return JSONResponse({"ok": True, "status": "healthy"})
+
+
 @app.get("/login", response_class=HTMLResponse)
 def login_page(err: str = ""):
     if not DASHBOARD_PASSWORD:
@@ -130,7 +135,7 @@ def api_improvement_brief():
     return JSONResponse(engine.build_improvement_report())
 
 
-@app.post("/api/scan", dependencies=[Depends(require_auth)])
+@app.post("/api/scan", dependencies=[Depends(require_token_or_auth)])
 def api_scan():
     started = engine.start_background_scan(source="manual")
     return JSONResponse({"ok": True, "started": started, "scanning": engine.is_scanning})
@@ -190,6 +195,3 @@ def api_ai_propose():
         return JSONResponse({"ok": True, **res})
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
-        @app.get("/healthz")
-def healthz():
-    return JSONResponse({"ok": True, "status": "healthy"})
