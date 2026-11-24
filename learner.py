@@ -1,9 +1,4 @@
-"""Losgekoppeld leer-, diagnose- en validatieproces voor Bitvavo Trading Engine.
-
-Communiceert via HTTP met de draaiende app (/api/improvement-brief,
-/api/factory/run en optioneel /api/strategy/switch) en bouwt een gestructureerd
-leerverslag op inclusief stabiliteitscheck en gerichte hypothese.
-"""
+"""Losgekoppeld leer-, diagnose- en validatieproces voor Bitvavo Trading Engine."""
 import argparse
 from datetime import datetime, timezone
 import json
@@ -23,19 +18,22 @@ def now_iso():
 
 class LearnerAgent:
     def __init__(self):
-        self.app_url = os.getenv("TRADING_APP_URL", "http://127.0.0.1:8000").strip().rstrip("/")
+        self.app_url = os.getenv("TRADING_APP_URL", "[http://127.0.0.1:8000](http://127.0.0.1:8000)").strip().rstrip("/")
+        self.api_token = os.getenv("API_TOKEN", "").strip()
         self.interval_sec = max(900, int(os.getenv("LEARNER_INTERVAL_SEC", "21600")))
         self.factory_iterations = max(40, min(300, int(os.getenv("LEARNER_FACTORY_ITERATIONS", "120"))))
         self.auto_switch = os.getenv("LEARNER_AUTO_SWITCH", "false").strip().lower() in ("1", "true", "yes", "on")
         self.ntfy_topic = os.getenv("NTFY_TOPIC", "").strip()
-        self.ntfy_server = os.getenv("NTFY_SERVER", "https://ntfy.sh").strip().rstrip("/")
+        self.ntfy_server = os.getenv("NTFY_SERVER", "[https://ntfy.sh](https://ntfy.sh)").strip().rstrip("/")
         self.report_json_path = os.getenv("LEARNER_REPORT_JSON", "learner_report.json")
         self.report_txt_path = os.getenv("LEARNER_REPORT_TXT", "learner_latest.txt")
 
     def _req(self, method, path, payload=None, timeout=120):
         url = f"{self.app_url}{path}"
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
-        headers = {"User-Agent": "bitvavo-learner/1.1"}
+        headers = {"User-Agent": "bitvavo-learner/1.2"}
+        if self.api_token:
+            headers["X-API-Key"] = self.api_token
         if payload is not None:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -77,29 +75,30 @@ class LearnerAgent:
         rec_pnl = float(best.get("recent_pnl_pct") or -99.0)
         score = float(best.get("score") or -99.0)
 
-        # Controleer of de top-kandidaat zowel voldoende OOS-trades heeft
-        # als niet extreem uiteenloopt tussen OOS en het recente venster.
         divergence = abs(oos_pnl - rec_pnl)
         passed = (
             bool(best.get("robust"))
-            and oos_trades >= 8
-            and oos_dd > -10.0
-            and rec_pnl >= -1.5
-            and divergence <= 3.0
-            and score > -0.60
+            and oos_trades >= 15
+            and oos_dd > -8.0
+            and oos_pnl > 0.0
+            and rec_pnl >= -1.0
+            and divergence <= 2.5
+            and score > -0.25
         )
         reasons = []
         if not best.get("robust"):
             reasons.append("niet gemarkeerd als robuust")
-        if oos_trades < 8:
-            reasons.append(f"te weinig OOS-trades ({oos_trades})")
-        if oos_dd <= -10.0:
+        if oos_trades < 15:
+            reasons.append(f"weinig OOS-trades ({oos_trades}/15)")
+        if oos_dd <= -8.0:
             reasons.append(f"drawdown te groot ({oos_dd}%)")
-        if rec_pnl < -1.5:
-            reasons.append(f"recent venster zwak ({rec_pnl}%)")
-        if divergence > 3.0:
+        if oos_pnl <= 0.0:
+            reasons.append(f"OOS-rendement nog niet positief ({oos_pnl:+.2f}%)")
+        if rec_pnl < -1.0:
+            reasons.append(f"recent venster zwak ({rec_pnl:+.2f}%)")
+        if divergence > 2.5:
             reasons.append(f"verschil OOS vs recent groot ({divergence:.2f}%)")
-        if score <= -0.60:
+        if score <= -0.25:
             reasons.append(f"score onder drempel ({score})")
 
         return {
@@ -151,7 +150,7 @@ class LearnerAgent:
             and stability.get("passed")
             and best_cand
             and best_cand.get("version") != active_ver
-            and float(best_cand.get("score") or -999) > -0.45
+            and float(best_cand.get("score") or -999) > 0.0
         ):
             actions.append("switch_best_candidate")
 
