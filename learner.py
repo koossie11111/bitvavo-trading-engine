@@ -28,10 +28,10 @@ class LearnerAgent:
         self.report_json_path = os.getenv("LEARNER_REPORT_JSON", "learner_report.json")
         self.report_txt_path = os.getenv("LEARNER_REPORT_TXT", "learner_latest.txt")
 
-    def _req(self, method, path, payload=None, timeout=120):
+    def _req(self, method, path, payload=None, timeout=180):
         url = f"{self.app_url}{path}"
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
-        headers = {"User-Agent": "bitvavo-learner/1.2"}
+        headers = {"User-Agent": "bitvavo-learner/1.3"}
         if self.api_token:
             headers["X-API-Key"] = self.api_token
         if payload is not None:
@@ -72,6 +72,8 @@ class LearnerAgent:
         oos_trades = int(best.get("oos_trades") or 0)
         oos_dd = float(best.get("oos_dd_pct") or -99.0)
         oos_pnl = float(best.get("oos_pnl_pct") or -99.0)
+        pf_oos_trades = int(best.get("pf_oos_trades") or 0)
+        pf_oos_dd = float(best.get("pf_oos_dd_pct") or -99.0)
         rec_pnl = float(best.get("recent_pnl_pct") or -99.0)
         score = float(best.get("score") or -99.0)
 
@@ -79,7 +81,9 @@ class LearnerAgent:
         passed = (
             bool(best.get("robust"))
             and oos_trades >= 15
+            and pf_oos_trades >= 6
             and oos_dd > -8.0
+            and pf_oos_dd > -8.0
             and oos_pnl > 0.0
             and rec_pnl >= -1.0
             and divergence <= 2.5
@@ -90,8 +94,10 @@ class LearnerAgent:
             reasons.append("niet gemarkeerd als robuust")
         if oos_trades < 15:
             reasons.append(f"weinig OOS-trades ({oos_trades}/15)")
-        if oos_dd <= -8.0:
-            reasons.append(f"drawdown te groot ({oos_dd}%)")
+        if pf_oos_trades < 6:
+            reasons.append(f"weinig portefeuille-OOS trades ({pf_oos_trades}/6)")
+        if oos_dd <= -8.0 or pf_oos_dd <= -8.0:
+            reasons.append(f"drawdown te groot (OOS {oos_dd}%, PF {pf_oos_dd}%)")
         if oos_pnl <= 0.0:
             reasons.append(f"OOS-rendement nog niet positief ({oos_pnl:+.2f}%)")
         if rec_pnl < -1.0:
@@ -103,7 +109,7 @@ class LearnerAgent:
 
         return {
             "passed": passed,
-            "reason": "Stabiel over OOS en recent venster" if passed else "; ".join(reasons),
+            "reason": "Stabiel over OOS, portefeuille en recent venster" if passed else "; ".join(reasons),
             "best": best,
         }
 
@@ -171,7 +177,7 @@ class LearnerAgent:
                     "POST",
                     "/api/factory/run",
                     {"iterations": self.factory_iterations, "promote_best": True},
-                    timeout=240,
+                    timeout=300,
                 )
                 executed.append(f"Idea Factory gedraaid ({f_res.get('run_count', self.factory_iterations)} comb.)")
             except Exception as e:
