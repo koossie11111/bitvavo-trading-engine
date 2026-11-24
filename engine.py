@@ -1137,8 +1137,11 @@ class TradingEngine:
                 force_news_exit = kind == "news_guard" and m in coin_risk
                 if price <= pos["stop"] or rsi_v >= p["rsi_exit"] or force_news_exit:
                     reason = "news_shield_exit" if force_news_exit else ("rsi_take_profit" if rsi_v >= p["rsi_exit"] else "stop")
-                    pnl = (price - pos["entry"]) * pos["qty"] - (pos["qty"] * price * FEE)
-                    b["cash"] += pos["qty"] * price
+                    gross_proceeds = pos["qty"] * price
+                    net_proceeds = gross_proceeds * (1.0 - FEE)
+                    cost_basis = pos["qty"] * pos["entry"] * (1.0 + FEE)
+                    pnl = net_proceeds - cost_basis
+                    b["cash"] += net_proceeds
                     b["closed_trades"] += 1
                     b["realized_pnl"] = round(b.get("realized_pnl", 0.0) + pnl, 4)
                     if pnl > 0:
@@ -1146,7 +1149,7 @@ class TradingEngine:
                     events.append(f"[{cfg['name']}] VERKOOP {m} @ {price:.4f} P&L €{pnl:+.2f} ({reason})")
                     del b_pos[m]
 
-            if len(b_pos) < 2 and b["cash"] >= order_size:
+            if len(b_pos) < 2 and b["cash"] >= order_size * (1.0 + FEE):
                 if kind == "news_guard" and macro_risk_off:
                     continue
                 for m, sig in signals.items():
@@ -1170,7 +1173,8 @@ class TradingEngine:
                     if ok_entry:
                         price = float(sig["price"])
                         atr_v = float(sig.get("atr") or (price * 0.01))
-                        b["cash"] -= order_size
+                        total_cost = order_size * (1.0 + FEE)
+                        b["cash"] -= total_cost
                         b_pos[m] = {
                             "market": m,
                             "entry": price,
@@ -1191,7 +1195,7 @@ class TradingEngine:
             for m, pos in sorted(b_pos.items()):
                 cur_px = (signals.get(m) or {}).get("price") or pos["entry"]
                 pos_val += pos["qty"] * cur_px
-                pnl_eur = round((cur_px - pos["entry"]) * pos["qty"], 2)
+                pnl_eur = round((cur_px * (1.0 - FEE) - pos["entry"] * (1.0 + FEE)) * pos["qty"], 2)
                 open_details.append({"market": m, "pnl_eur": pnl_eur})
             eq = b["cash"] + pos_val
             if b.get("day") != today:
@@ -1240,13 +1244,14 @@ class TradingEngine:
 
     def _open(self, market, price, atr_v, version, p, equity, regime=None, sent=None, news_note=""):
         sent = sent or self.get_sentiment_context()
-        size = max(equity * self.position_pct / 100, self.min_order)
-        if size > self.cash() or size < self.min_order:
+        order_notional = max(equity * self.position_pct / 100, self.min_order)
+        total_cost = order_notional * (1.0 + FEE) if self.mode != "live" else order_notional
+        if total_cost > self.cash() or order_notional < self.min_order:
             return None
-        qty = size / price
+        qty = order_notional / price
         if self.mode == "live":
             try:
-                res = self._client().placeOrder(market, "buy", "market", {"amountQuote": f"{size:.2f}"})
+                res = self._client().placeOrder(market, "buy", "market", {"amountQuote": f"{order_notional:.2f}"})
                 if "error" in res:
                     self._say(f"Live order fout {market}: {res['error']}")
                     return None
@@ -1264,10 +1269,10 @@ class TradingEngine:
                     version, now_iso(), regime, sent.get("fng_score"), sent.get("fng_label"), sent.get("breadth_pct"),
                 ),
             )
-        self._set("cash", self.cash() - size)
+        self._set("cash", self.cash() - total_cost)
         extra = f" · {news_note}" if news_note else ""
         msg = (
-            f"KOOP {market} @ {price:.4f} (€{size:.2f}) {regime or ''} "
+            f"KOOP {market} @ {price:.4f} (€{order_notional:.2f}) {regime or ''} "
             f"[F&G {sent.get('fng_score')} · breedte {sent.get('breadth_pct')}%{extra}]".strip()
         )
         self._say(msg)
@@ -1281,7 +1286,10 @@ class TradingEngine:
             except Exception as e:
                 self._say(f"Live verkoop fout {t['market']}: {e}")
                 return
-        pnl = (price - t["entry_price"]) * t["qty"]
+        fee_mult = 0.0 if t["mode"] == "live" else FEE
+        proceeds = t["qty"] * price * (1.0 - fee_mult)
+        cost_basis = t["qty"] * t["entry_price"] * (1.0 + fee_mult)
+        pnl = proceeds - cost_basis
         with self.lock, self._conn() as c:
             c.execute(
                 "UPDATE trades SET status='closed',exit_price=?,pnl_eur=?,closed_at=?,reason=? WHERE id=?",
@@ -1289,7 +1297,7 @@ class TradingEngine:
             )
         if reason in ("stop", "trailing_stop") and pnl < 0:
             self._coin_stop_times[t["market"]] = time.time()
-        self._set("cash", self.cash() + t["qty"] * price)
+        self._set("cash", self.cash() + proceeds)
         with self.lock:
             self.alerts = [a for a in self.alerts if a.get("market") != t["market"]]
         msg = f"VERKOOP {t['market']} @ {price:.4f} P&L €{pnl:+.2f} ({reason})"
@@ -1300,7 +1308,7 @@ class TradingEngine:
     def _check_sell_now_advice(self, t, s, stop, eff_rsi_exit, p):
         price = float(s["price"])
         entry = float(t["entry_price"])
-        pnl_eur = (price - entry) * float(t["qty"])
+        pnl_eur = price * (1.0 - FEE) * float(t["qty"]) - entry * (1.0 + FEE) * float(t["qty"])
         reasons = []
         if price <= stop * 1.004:
             reasons.append(f"dicht bij/onder stop (€{stop:.4f})")
@@ -1713,14 +1721,14 @@ class TradingEngine:
         t0 = min(d["ts"].iloc[0] for d in data.values())
         t1 = max(d["ts"].iloc[-1] for d in data.values())
         cut = t0 + (t1 - t0) * (1 - oos_frac)
-        recent_cut = t0 + (t1 - t0) * 0.5
+        pre_oos_start = t0 + (cut - t0) * 0.5
         trades = [t for m, d in data.items() for t in simulate_v2(d, p, m)]
         a, b = [t for t in trades if t[0] < cut], [t for t in trades if t[0] >= cut]
-        recent_trades = [t for t in trades if t[0] >= recent_cut]
+        recent_trades = [t for t in a if t[0] >= pre_oos_start]
         ins = metrics(a, self.position_pct, self.start_capital, extra_slippage_pct=0.05)
         oos = metrics(b, self.position_pct, self.start_capital, extra_slippage_pct=0.05)
         recent_m = metrics(recent_trades, self.position_pct, self.start_capital, extra_slippage_pct=0.05)
-        blended_oos = 0.65 * oos["net_pnl_pct"] + 0.35 * recent_m["net_pnl_pct"]
+        blended_oos = 0.70 * oos["net_pnl_pct"] + 0.30 * recent_m["net_pnl_pct"]
         score = blended_oos + 0.5 * oos["max_dd_pct"] - (2.5 if oos["trades"] < 8 else 0.0)
         return {
             "params": p,
@@ -1854,7 +1862,7 @@ class TradingEngine:
             candidates = [
                 dict(r)
                 for r in c.execute(
-                    "SELECT version, label, source, score, rationale, created_at FROM strategies WHERE status='candidate' ORDER BY version DESC LIMIT 3"
+                    "SELECT version, label, source, score, rationale, created_at FROM strategies WHERE status='candidate' ORDER BY score DESC, version DESC LIMIT 3"
                 ).fetchall()
             ]
 
@@ -2124,7 +2132,7 @@ class TradingEngine:
             sig = self.last_signals.get(t["market"]) or {}
             cur_px = float(sig.get("price") or t["entry_price"])
             stop_px = float(t.get("stop_price") or t.get("stop") or 0.0)
-            pnl_eur = (cur_px - float(t["entry_price"])) * float(t["qty"])
+            pnl_eur = cur_px * (1.0 - FEE) * float(t["qty"]) - float(t["entry_price"]) * (1.0 + FEE) * float(t["qty"])
             sell_reasons = []
             if stop_px > 0 and cur_px <= stop_px * 1.004:
                 sell_reasons.append(f"dicht bij/onder stop (€{stop_px:.4f})")
