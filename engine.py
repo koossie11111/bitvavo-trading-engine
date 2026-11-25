@@ -133,23 +133,23 @@ DEFAULT_PARAMS_V2 = {
 IDEA_ARCHETYPES = {
     "trend_momentum": {
         "label": "Trend Momentum",
-        "overrides": {"adx_trend": 22.0, "rsi_trend_min": 36.0, "rsi_trend_max": 68.0, "vol_mult_trend": 1.1, "atr_trail": 1.9, "rsi_exit": 78.0},
+        "overrides": {"adx_trend": 24.0, "rsi_trend_min": 38.0, "rsi_trend_max": 65.0, "vol_mult_trend": 1.25, "atr_trail": 1.75, "be_trigger_pct": 0.85, "rsi_exit": 76.0},
     },
     "dip_mean_reversion": {
         "label": "Dip Mean-Reversion",
-        "overrides": {"adx_range": 24.0, "rsi_range_max": 37.0, "vol_mult_range": 1.0, "atr_stop": 1.5, "be_trigger_pct": 0.9, "be_lock_pct": 0.6, "rsi_exit": 72.0},
+        "overrides": {"adx_range": 25.0, "rsi_range_max": 37.0, "vol_mult_range": 1.0, "atr_stop": 1.5, "be_trigger_pct": 0.8, "be_lock_pct": 0.6, "rsi_exit": 72.0},
     },
     "tight_risk_lock": {
         "label": "Strakke Risico-Lock",
-        "overrides": {"adx_trend": 27.0, "vol_mult_trend": 1.4, "atr_stop": 1.4, "atr_trail": 1.35, "be_trigger_pct": 0.85, "be_lock_pct": 0.6, "rsi_exit": 71.0},
+        "overrides": {"adx_trend": 28.0, "vol_mult_trend": 1.45, "atr_stop": 1.4, "atr_trail": 1.35, "be_trigger_pct": 0.8, "be_lock_pct": 0.6, "rsi_exit": 71.0},
     },
     "wide_swing_runner": {
         "label": "Ruime Swing-Runner",
-        "overrides": {"adx_trend": 24.0, "rsi_trend_min": 36.0, "rsi_trend_max": 67.0, "vol_mult_trend": 1.15, "atr_stop": 2.1, "atr_trail": 2.2, "be_trigger_pct": 1.2, "rsi_exit": 80.0},
+        "overrides": {"adx_trend": 25.0, "rsi_trend_min": 37.0, "rsi_trend_max": 66.0, "vol_mult_trend": 1.25, "atr_stop": 2.0, "atr_trail": 2.1, "be_trigger_pct": 0.9, "rsi_exit": 79.0},
     },
     "breakout_guard": {
         "label": "Breakout-Wachter",
-        "overrides": {"adx_trend": 28.0, "adx_range": 23.0, "rsi_range_max": 36.0, "vol_mult_trend": 1.45, "atr_stop": 1.85, "atr_trail": 1.7, "rsi_exit": 74.0},
+        "overrides": {"adx_trend": 29.0, "adx_range": 24.0, "rsi_range_max": 36.0, "vol_mult_trend": 1.5, "atr_stop": 1.85, "atr_trail": 1.65, "be_trigger_pct": 0.85, "rsi_exit": 74.0},
     },
 }
 
@@ -159,12 +159,13 @@ TOURNAMENT_BOTS = {
         "kind": "tech",
         "params": {
             **DEFAULT_PARAMS_V2,
-            "adx_trend": 23.0,
+            "adx_trend": 24.0,
             "rsi_trend_min": 38.0,
-            "rsi_trend_max": 66.0,
-            "vol_mult_trend": 1.15,
-            "atr_trail": 1.9,
-            "rsi_exit": 78.0,
+            "rsi_trend_max": 65.0,
+            "vol_mult_trend": 1.2,
+            "atr_trail": 1.8,
+            "be_trigger_pct": 0.85,
+            "rsi_exit": 77.0,
         },
     },
     "range_sniper": {
@@ -172,11 +173,11 @@ TOURNAMENT_BOTS = {
         "kind": "tech",
         "params": {
             **DEFAULT_PARAMS_V2,
-            "adx_range": 22.0,
+            "adx_range": 23.0,
             "rsi_range_max": 35.0,
             "vol_mult_range": 1.05,
             "atr_stop": 1.5,
-            "be_trigger_pct": 1.0,
+            "be_trigger_pct": 0.8,
             "be_lock_pct": 0.6,
         },
     },
@@ -185,11 +186,11 @@ TOURNAMENT_BOTS = {
         "kind": "tech",
         "params": {
             **DEFAULT_PARAMS_V2,
-            "adx_trend": 27.0,
-            "vol_mult_trend": 1.4,
-            "atr_stop": 1.3,
+            "adx_trend": 28.0,
+            "vol_mult_trend": 1.45,
+            "atr_stop": 1.35,
             "atr_trail": 1.3,
-            "be_trigger_pct": 1.0,
+            "be_trigger_pct": 0.8,
             "be_lock_pct": 0.6,
             "rsi_exit": 72.0,
         },
@@ -201,6 +202,7 @@ TOURNAMENT_BOTS = {
             **DEFAULT_PARAMS_V2,
             "atr_stop": 1.5,
             "atr_trail": 1.4,
+            "be_trigger_pct": 0.85,
         },
     },
     "news_surfer": {
@@ -208,21 +210,22 @@ TOURNAMENT_BOTS = {
         "kind": "news_surfer",
         "params": {
             **DEFAULT_PARAMS_V2,
-            "adx_trend": 21.0,
+            "adx_trend": 22.0,
             "rsi_trend_min": 36.0,
-            "rsi_trend_max": 68.0,
-            "atr_trail": 1.8,
-            "rsi_exit": 77.0,
+            "rsi_trend_max": 67.0,
+            "atr_trail": 1.75,
+            "be_trigger_pct": 0.85,
+            "rsi_exit": 76.0,
         },
     },
 }
 
 PARAM_BOUNDS_V2 = {
     "adx_trend": (20.0, 40.0, float),
-    "adx_range": (10.0, 25.0, float),
+    "adx_range": (10.0, 26.0, float),
     "rsi_trend_min": (30.0, 55.0, float),
     "rsi_trend_max": (55.0, 75.0, float),
-    "vol_mult_trend": (0.8, 3.0, float),
+    "vol_mult_trend": (0.9, 3.0, float),
     "rsi_range_max": (15.0, 40.0, float),
     "vol_mult_range": (0.8, 3.0, float),
     "atr_stop": (1.0, 4.0, float),
@@ -373,12 +376,17 @@ def classify(adx_v, uptrend, breaker, close, ema20, rsi_v, vol, vsma, bbl, p, br
     range_rsi_max = float(p["rsi_range_max"])
 
     if breadth_pct is not None and breadth_pct > 0:
-        if breadth_pct < 25.0:
+        if breadth_pct < 20.0:
+            trend_adx_req += 5.0
+            trend_vol_mult = round(trend_vol_mult * 1.35, 2)
+            range_adx_req = min(28.0, range_adx_req + 4.0)
+            range_rsi_max = min(40.0, range_rsi_max + 3.5)
+        elif breadth_pct < 30.0:
             trend_adx_req += 3.5
             trend_vol_mult = round(trend_vol_mult * 1.25, 2)
             range_adx_req = min(27.0, range_adx_req + 3.0)
-            range_rsi_max = min(40.0, range_rsi_max + 3.0)
-        elif breadth_pct < 35.0:
+            range_rsi_max = min(40.0, range_rsi_max + 2.5)
+        elif breadth_pct < 38.0:
             trend_adx_req += 2.0
             trend_vol_mult = round(trend_vol_mult * 1.15, 2)
             range_adx_req = min(26.0, range_adx_req + 2.0)
@@ -488,9 +496,9 @@ def simulate_portfolio_v2(data, p, capital, size_pct, max_positions, start_ts=No
     events.sort(key=lambda x: (x[0], x[1]))
 
     cash = float(capital)
-    positions = {}  # market -> dict
-    pending = {}    # market -> (atr, regime)
-    cooldown_until = {}  # market -> ts_ms
+    positions = {}
+    pending = {}
+    cooldown_until = {}
     closed_pnls = []
     wins = 0
     eq_curve = [float(capital)]
@@ -527,7 +535,7 @@ def simulate_portfolio_v2(data, p, capital, size_pct, max_positions, start_ts=No
                 if pnl > 0:
                     wins += 1
                 else:
-                    cooldown_until[m] = ts + 3 * 3600_000
+                    cooldown_until[m] = ts + 4 * 3600_000
                 del positions[m]
             else:
                 pos["hi"] = max(pos["hi"], r.high)
@@ -594,15 +602,16 @@ class TradingEngine:
         self.scan_batch_size = max(10, min(40, int(os.getenv("SCAN_BATCH_SIZE", "15"))))
         self.markets_cache_ttl = max(120, int(os.getenv("MARKETS_CACHE_TTL_SEC", "600")))
         self.h4_cache_ttl = max(120, int(os.getenv("H4_CACHE_TTL_SEC", "1800")))
-        self.scan_interval = max(60, int(os.getenv("SCAN_INTERVAL_SEC", "300")))
+        self.scan_interval = max(60, int(os.getenv("SCAN_INTERVAL_SEC", "240")))
         self.news_interval_sec = max(300, int(os.getenv("NEWS_INTERVAL_SEC", "900")))
         self.auto_trade = _bool("AUTO_TRADE_ENABLED", "true")
-        self.auto_ai_every_n_trades = max(2, int(os.getenv("AUTO_AI_EVERY_N_TRADES", "4")))
-        self.auto_ai_interval_sec = max(1800, int(os.getenv("AUTO_AI_INTERVAL_SEC", "21600")))
+        self.auto_ai_every_n_trades = max(1, int(os.getenv("AUTO_AI_EVERY_N_TRADES", "2")))
+        self.auto_ai_interval_sec = max(900, int(os.getenv("AUTO_AI_INTERVAL_SEC", "3600")))
+        self.auto_ai_batch_count = max(1, min(4, int(os.getenv("AUTO_AI_BATCH_COUNT", "2"))))
         self.auto_factory_enabled = _bool("AUTO_FACTORY_ENABLED", "true")
-        self.auto_factory_interval_sec = max(3600, int(os.getenv("AUTO_FACTORY_INTERVAL_SEC", "21600")))
-        self.auto_factory_iterations = max(40, min(300, int(os.getenv("AUTO_FACTORY_ITERATIONS", "120"))))
-        self.coin_stop_cooldown_sec = max(600, int(os.getenv("COIN_STOP_COOLDOWN_SEC", "10800")))
+        self.auto_factory_interval_sec = max(900, int(os.getenv("AUTO_FACTORY_INTERVAL_SEC", "3600")))
+        self.auto_factory_iterations = max(60, min(400, int(os.getenv("AUTO_FACTORY_ITERATIONS", "250"))))
+        self.coin_stop_cooldown_sec = max(1800, int(os.getenv("COIN_STOP_COOLDOWN_SEC", "14400")))
         self.backtest_bars = max(1500, min(8000, int(os.getenv("BACKTEST_BARS", "6000"))))
         self._eur_markets_cache = (0.0, [])
         self._h4_cache = {}
@@ -1141,8 +1150,7 @@ class TradingEngine:
             self._say(f"Kon alle EUR-markten niet ophalen: {e}")
         return [m for m in self.default_markets if m not in self.excluded]
 
-    def _top_liquid_eur_markets(self, limit=30):
-        """Sorteert EUR-markten op 24u volume (EUR-waarde) voor realistischer backtesten."""
+    def _top_liquid_eur_markets(self, limit=25):
         candidates = set(self._all_eur_markets())
         try:
             tickers = self._http(f"{API}/ticker/24h", retries=1, timeout=10)
@@ -1461,8 +1469,8 @@ class TradingEngine:
         try:
             with self._conn() as c:
                 closed_cnt = c.execute("SELECT COUNT(*) AS n FROM trades WHERE status='closed'").fetchone()["n"]
-                has_candidate = c.execute("SELECT 1 FROM strategies WHERE status='candidate'").fetchone()
-            if has_candidate:
+                cand_cnt = c.execute("SELECT COUNT(*) AS n FROM strategies WHERE status='candidate'").fetchone()["n"]
+            if cand_cnt >= 6:
                 return
             now = time.time()
             last_ai_at = int(self._get("last_ai_closed_count", "0"))
@@ -1483,10 +1491,6 @@ class TradingEngine:
             if self._factory_running:
                 return
         try:
-            with self._conn() as c:
-                has_candidate = c.execute("SELECT 1 FROM strategies WHERE status='candidate'").fetchone()
-            if has_candidate:
-                return
             now = time.time()
             last_ts = float(self._get("last_factory_ts", "0") or 0)
             if (now - last_ts) >= self.auto_factory_interval_sec:
@@ -1501,7 +1505,7 @@ class TradingEngine:
 
     def _safe_propose_ai(self):
         try:
-            self.propose_ai_improvement()
+            self.propose_ai_improvement(batch_count=self.auto_ai_batch_count)
         except Exception as e:
             self._say(f"Automatisch AI-voorstel mislukt: {e}")
 
@@ -1591,7 +1595,7 @@ class TradingEngine:
         e, price = t["entry_price"], s["price"]
         hi = max(t.get("highest_price") or e, price)
         stop = t.get("stop_price") or t["stop"]
-        be_trig = min(float(p["be_trigger_pct"]), 0.9) if (sent.get("breadth_pct") or 50) < 25.0 else float(p["be_trigger_pct"])
+        be_trig = min(float(p["be_trigger_pct"]), 0.85) if (sent.get("breadth_pct") or 50) < 25.0 else float(p["be_trigger_pct"])
         if price >= e * (1 + be_trig / 100):
             stop = max(stop, e * (1 + float(p["be_lock_pct"]) / 100))
         eff_trail = p["atr_trail"] * sent.get("trail_mult", 1.0)
@@ -1746,7 +1750,7 @@ class TradingEngine:
                         s["reason"] = "Geblokkeerd door nieuws-risico op munt"
                 elif m in heavy_losses:
                     s["news_flag"] = f"VERLIES-DRUK ({heavy_losses[m]:+.2f})"
-                    if s.get("_entry") and boost_val < 1.5:
+                    if s.get("_entry") and boost_val < 2.0:
                         s["_entry"] = False
                         s["signal"] = "WACHT"
                         s["reason"] = f"Geblokkeerd door eerdere verliesdruk ({heavy_losses[m]:+.2f})"
@@ -1792,6 +1796,9 @@ class TradingEngine:
                     if len(open_m) >= self.max_positions:
                         break
                     if m in open_m or m in self.excluded or not s.get("_entry"):
+                        continue
+                    if sent["breadth_pct"] < 15.0 and s.get("regime") == "TREND" and float(coin_boost.get(m, 0.0) or 0.0) < 1.5:
+                        s["reason"] = "Zwakte-filter: TREND geblokkeerd bij breedte < 15%"
                         continue
                     if sent["fng_score"] >= 80 and (s.get("rsi") or 0) > (p["rsi_trend_max"] - 3):
                         s["reason"] = "Oververhit (F&G >= 80 & hoge RSI)"
@@ -1872,18 +1879,18 @@ class TradingEngine:
             "days": round((t1 - t0) / 86400_000, 1),
         }
 
-    def run_idea_factory(self, iterations=120, promote_best=True):
+    def run_idea_factory(self, iterations=250, promote_best=True):
         """Test combinaties van entry/exit/filter-parameters over In-Sample, Out-of-Sample en portefeuille."""
         with self.lock:
             if self._factory_running:
                 return self.get_idea_factory_state()
             self._factory_running = True
         try:
-            iters = max(20, min(400, int(iterations or 120)))
+            iters = max(20, min(400, int(iterations or self.auto_factory_iterations)))
             data = self._backtest_data()
             _, cur = self.active_strategy()
             base_p = cur if is_v2(cur) else dict(DEFAULT_PARAMS_V2)
-            rng = random.Random(int(time.time()) // 60)
+            rng = random.Random(int(time.time()) // 30)
 
             results = []
             arch_keys = list(IDEA_ARCHETYPES.keys())
@@ -1893,7 +1900,7 @@ class TradingEngine:
                 candidate = dict(base_p)
                 candidate.update(arch["overrides"])
                 for k, (lo, hi, typ) in PARAM_BOUNDS_V2.items():
-                    if rng.random() < 0.55:
+                    if rng.random() < 0.60:
                         val = rng.uniform(lo, hi)
                         candidate[k] = typ(round(val, 2)) if typ is float else typ(round(val))
                 candidate = sanitize_params({**candidate, "engine": V2_ENGINE})
@@ -1935,42 +1942,46 @@ class TradingEngine:
                 prev_state = {}
             total_tested = int(prev_state.get("total_tested", 0)) + iters
 
-            promoted_version = None
-            best = top_5[0] if top_5 else None
-            if promote_best and best and best["robust"]:
+            promoted_versions = []
+            robust_top = [r for r in top_5 if r["robust"]][:3]
+            if promote_best and robust_top:
                 with self.lock, self._conn() as c:
-                    existing_cand = c.execute(
-                        "SELECT version, score FROM strategies WHERE status='candidate' ORDER BY version DESC LIMIT 1"
-                    ).fetchone()
-                    if not existing_cand or float(best["score"]) > float(existing_cand["score"] or -999):
-                        cur_ = c.execute(
-                            "INSERT INTO strategies(params,status,source,score,backtest,rationale,created_at,label) VALUES(?,?,?,?,?,?,?,?)",
-                            (
-                                json.dumps(best["params"]),
-                                "candidate",
-                                "idea_factory",
-                                best["score"],
-                                json.dumps({"candidate": self.backtest_params(best["params"], data=data)}),
-                                f"Idea Factory ({best['archetype']}): PF-OOS {best['pf_oos_pnl_pct']:+.2f}% ({best['pf_oos_trades']}t), OOS {best['oos_pnl_pct']:+.2f}%, Recent {best['recent_pnl_pct']:+.2f}%",
-                                now_iso(),
-                                f"IF-{best['archetype']}",
-                            ),
-                        )
-                        promoted_version = cur_.lastrowid
+                    for cand in robust_top:
+                        existing = c.execute(
+                            "SELECT version, score FROM strategies WHERE status='candidate' AND label=?",
+                            (f"IF-{cand['archetype']}",),
+                        ).fetchone()
+                        if not existing or float(cand["score"]) > float(existing["score"] or -999):
+                            cur_ = c.execute(
+                                "INSERT INTO strategies(params,status,source,score,backtest,rationale,created_at,label) VALUES(?,?,?,?,?,?,?,?)",
+                                (
+                                    json.dumps(cand["params"]),
+                                    "candidate",
+                                    "idea_factory",
+                                    cand["score"],
+                                    json.dumps({"candidate": self.backtest_params(cand["params"], data=data)}),
+                                    f"Idea Factory ({cand['archetype']}): PF-OOS {cand['pf_oos_pnl_pct']:+.2f}% ({cand['pf_oos_trades']}t), OOS {cand['oos_pnl_pct']:+.2f}%, Recent {cand['recent_pnl_pct']:+.2f}%",
+                                    now_iso(),
+                                    f"IF-{cand['archetype']}",
+                                ),
+                            )
+                            promoted_versions.append(cur_.lastrowid)
 
+            best = top_5[0] if top_5 else None
             state_payload = {
                 "last_run": now_iso(),
                 "run_count": iters,
                 "total_tested": total_tested,
                 "archetypes_count": len(IDEA_ARCHETYPES),
                 "top_5": top_5,
-                "promoted_version": promoted_version,
+                "promoted_version": promoted_versions[0] if promoted_versions else None,
+                "promoted_versions": promoted_versions,
             }
             self._set("idea_factory_state", json.dumps(state_payload))
             self._say(
                 f"Idea Factory klaar: {iters} combinaties getest (totaal {total_tested}), "
                 f"beste: {best['archetype']} (PF-OOS {best['pf_oos_pnl_pct']:+.2f}%, score {best['score']})"
-                + (f" -> kandidaat v{promoted_version}" if promoted_version else "")
+                + (f" -> kandidaten v{promoted_versions}" if promoted_versions else "")
             )
             return state_payload
         finally:
@@ -1989,6 +2000,7 @@ class TradingEngine:
             "archetypes": [v["label"] for v in IDEA_ARCHETYPES.values()],
             "top_5": raw.get("top_5", []),
             "promoted_version": raw.get("promoted_version"),
+            "promoted_versions": raw.get("promoted_versions", []),
         }
 
     def build_improvement_report(self):
@@ -2002,7 +2014,7 @@ class TradingEngine:
             candidates = [
                 dict(r)
                 for r in c.execute(
-                    "SELECT version, label, source, score, rationale, created_at FROM strategies WHERE status='candidate' ORDER BY score DESC, version DESC LIMIT 3"
+                    "SELECT version, label, source, score, rationale, created_at FROM strategies WHERE status='candidate' ORDER BY score DESC, version DESC LIMIT 5"
                 ).fetchall()
             ]
 
@@ -2162,7 +2174,59 @@ class TradingEngine:
         ordered = [m for m in preferred if m in found] + [m for m in found if m not in preferred]
         return ordered[:4] or preferred[:2]
 
-    def propose_ai_improvement(self):
+    def _generate_single_ai_candidate(self, client, models, cur, seed_params, sent, news_ctx, factory_ctx, recent, focus_hint):
+        prompt = (
+            "You are a quantitative research agent for a multi-regime (ADX trend/range) 15-minute crypto strategy with a 4H trend filter, breakeven lock, ATR trailing stop, market sentiment and news sphere analytics. Keep engine unchanged. "
+            f"Focus instruction: {focus_hint}. "
+            f"Active params: {json.dumps(cur)}. Leader params: {json.dumps(seed_params)}. "
+            f"Sentiment: {json.dumps({'fng_score': sent['fng_score'], 'fng_label': sent['fng_label'], 'breadth_pct': sent['breadth_pct']})}. "
+            f"News spheres study: {json.dumps(news_ctx.get('spheres', []))}. "
+            f"Idea factory top: {json.dumps(factory_ctx.get('top_5', [])[:3])}. "
+            f"Allowed ranges: {json.dumps({k: [v[0], v[1]] for k, v in PARAM_BOUNDS_V2.items()})}. "
+            f"Recent trades: {json.dumps(recent)}. "
+            'Reply with JSON only: {"params": {...all keys...}, "rationale": "korte Nederlandse uitleg"}.'
+        )
+        resp, used_model, last_err = None, None, None
+        for model_name in models:
+            try:
+                resp = client.models.generate_content(model=model_name, contents=prompt)
+                used_model = model_name
+                break
+            except Exception as e:
+                last_err = e
+        if resp is None:
+            raise RuntimeError(f"Geen Gemini-model beschikbaar: {last_err}")
+
+        raw = (resp.text or "").strip()
+        if raw.startswith("```"):
+            raw = raw.strip("`")
+            if raw.lower().startswith("json"):
+                raw = raw[4:].strip()
+        s_idx, e_idx = raw.find("{"), raw.rfind("}")
+        if s_idx == -1 or e_idx == -1:
+            raise ValueError(f"Geen JSON in AI-antwoord: {raw[:160]}")
+        parsed = json.loads(raw[s_idx : e_idx + 1])
+        bt = self.backtest_params({**parsed.get("params", {}), "engine": V2_ENGINE})
+        base = self.backtest_params(cur)
+        with self.lock, self._conn() as c:
+            cur_ = c.execute(
+                "INSERT INTO strategies(params,status,source,score,backtest,rationale,created_at,label) VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    json.dumps(bt["params"]),
+                    "candidate",
+                    used_model,
+                    bt["score"],
+                    json.dumps({"candidate": bt, "baseline": base}),
+                    str(parsed.get("rationale", ""))[:500],
+                    now_iso(),
+                    f"AI-{focus_hint.split(':')[0].strip()}",
+                ),
+            )
+            version = cur_.lastrowid
+        self._say(f"AI kandidaat v{version} ({used_model}, OOS {bt['out_of_sample']['net_pnl_pct']}%) aangemaakt")
+        return {"version": version, "status": "candidate", "candidate": bt, "baseline": base}
+
+    def propose_ai_improvement(self, batch_count=None):
         key = os.getenv("GEMINI_API_KEY")
         if not key:
             self._say("AI-voorstel fout: GEMINI_API_KEY ontbreekt")
@@ -2170,6 +2234,7 @@ class TradingEngine:
         try:
             from google import genai
 
+            count = max(1, min(3, int(batch_count or self.auto_ai_batch_count)))
             _, cur = self.active_strategy()
             if not is_v2(cur):
                 cur = dict(DEFAULT_PARAMS_V2)
@@ -2187,55 +2252,22 @@ class TradingEngine:
                         "FROM trades WHERE status='closed' ORDER BY id DESC LIMIT 15"
                     )
                 ]
-            prompt = (
-                "You are a quantitative research agent for a multi-regime (ADX trend/range) 15-minute crypto strategy with a 4H trend filter, breakeven lock, ATR trailing stop, market sentiment and news sphere analytics. Keep engine unchanged. "
-                f"Active params: {json.dumps(cur)}. Leader params: {json.dumps(seed_params)}. "
-                f"Sentiment: {json.dumps({'fng_score': sent['fng_score'], 'fng_label': sent['fng_label'], 'breadth_pct': sent['breadth_pct']})}. "
-                f"News spheres study: {json.dumps(news_ctx.get('spheres', []))}. "
-                f"Idea factory top: {json.dumps(factory_ctx.get('top_5', [])[:3])}. "
-                f"Allowed ranges: {json.dumps({k: [v[0], v[1]] for k, v in PARAM_BOUNDS_V2.items()})}. "
-                f"Recent trades: {json.dumps(recent)}. "
-                'Reply with JSON only: {"params": {...all keys...}, "rationale": "korte Nederlandse uitleg"}.'
-            )
             client = genai.Client(api_key=key)
-            resp, used_model, last_err = None, None, None
-            for model_name in self._pick_models(client):
-                try:
-                    resp = client.models.generate_content(model=model_name, contents=prompt)
-                    used_model = model_name
-                    break
-                except Exception as e:
-                    last_err = e
-            if resp is None:
-                raise RuntimeError(f"Geen Gemini-model beschikbaar: {last_err}")
-
-            raw = (resp.text or "").strip()
-            if raw.startswith("```"):
-                raw = raw.strip("`")
-                if raw.lower().startswith("json"):
-                    raw = raw[4:].strip()
-            s_idx, e_idx = raw.find("{"), raw.rfind("}")
-            if s_idx == -1 or e_idx == -1:
-                raise ValueError(f"Geen JSON in AI-antwoord: {raw[:160]}")
-            parsed = json.loads(raw[s_idx : e_idx + 1])
-            bt = self.backtest_params({**parsed.get("params", {}), "engine": V2_ENGINE})
-            base = self.backtest_params(cur)
-            with self.lock, self._conn() as c:
-                cur_ = c.execute(
-                    "INSERT INTO strategies(params,status,source,score,backtest,rationale,created_at) VALUES(?,?,?,?,?,?,?)",
-                    (
-                        json.dumps(bt["params"]),
-                        "candidate",
-                        used_model,
-                        bt["score"],
-                        json.dumps({"candidate": bt, "baseline": base}),
-                        str(parsed.get("rationale", ""))[:500],
-                        now_iso(),
-                    ),
+            models = self._pick_models(client)
+            hints = [
+                "Defensief in zwakke marktbreedte: strengere trend- en volume-eisen, snellere break-even",
+                "Range-dip & winstbescherming: sterkere range-dips en gecontroleerde trailing exit",
+                "Gebalanceerde trend + exit: voorkom vroege stops en houd winsten langer vast",
+            ]
+            created = []
+            for idx in range(count):
+                created.append(
+                    self._generate_single_ai_candidate(
+                        client, models, cur, seed_params, sent, news_ctx, factory_ctx, recent, hints[idx % len(hints)]
+                    )
                 )
-                version = cur_.lastrowid
-            self._say(f"AI kandidaat v{version} ({used_model}, OOS {bt['out_of_sample']['net_pnl_pct']}%) aangemaakt")
-            return {"version": version, "status": "candidate", "candidate": bt, "baseline": base}
+            first = created[0]
+            return {**first, "created_versions": [x["version"] for x in created], "batch": created}
         except Exception as e:
             self._say(f"AI-voorstel fout: {e}")
             raise
@@ -2300,7 +2332,7 @@ class TradingEngine:
 
         with self._conn() as c:
             closed = [dict(r) for r in c.execute("SELECT * FROM trades WHERE status='closed' ORDER BY id DESC LIMIT 20")]
-            strategies = [dict(r) for r in c.execute("SELECT * FROM strategies ORDER BY version DESC LIMIT 10")]
+            strategies = [dict(r) for r in c.execute("SELECT * FROM strategies ORDER BY version DESC LIMIT 12")]
         total_pnl = sum(t["pnl_eur"] or 0 for t in closed)
         version = self.active_strategy()[0]
         for s in strategies:
