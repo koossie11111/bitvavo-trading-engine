@@ -1,4 +1,4 @@
-"""Bitvavo trading engine met multi-regime strategie, RSS-invloedssferen, 5-bot toernooi, Idea Factory en AI-voorstellen."""
+"""Bitvavo trading engine met multi-regime strategie, RSS-invloedssferen, 5-bot toernooi, Idea Factory, AI-voorstellen en 06:00-ochtendrapport."""
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -13,6 +13,7 @@ import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
+from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 import numpy as np
@@ -1715,6 +1716,7 @@ class TradingEngine:
                     self.start_background_scan(source="auto")
                 self._maybe_auto_factory()
                 self._maybe_auto_ai(trigger="periodic")
+                self._maybe_morning_snapshot()
                 self._stop_event.wait(self.scan_interval)
 
         threading.Thread(target=_loop, daemon=True).start()
@@ -2036,7 +2038,6 @@ class TradingEngine:
                     else:
                         archived_versions.append(cur_.lastrowid)
 
-                # Houd de kandidatenlijst scherp: maximaal 2 beste kandidaten actief in de wachtrij, oudere zwakkere naar archief
                 cands = c.execute(
                     "SELECT version, score FROM strategies WHERE status='candidate' ORDER BY score DESC, version DESC"
                 ).fetchall()
@@ -2204,6 +2205,97 @@ class TradingEngine:
             "report": report_dict,
             "text": "\n".join(lines),
         }
+
+    def build_morning_snapshot(self):
+        """Maakt een compact ochtendrapport voor analyse (gericht op dagelijkse 06:00-check)."""
+        rep = self.build_improvement_report()
+        r = rep.get("report") or {}
+        prices = {m: s["price"] for m, s in self.last_signals.items() if "price" in s}
+        eq = round(self.equity(prices), 2)
+        day_eq = self._sync_day_equity(eq)
+        day_pct = round((eq - day_eq) / day_eq * 100, 2) if day_eq else 0.0
+        tot_pct = round((eq / self.start_capital - 1) * 100, 2) if self.start_capital else 0.0
+
+        with self._conn() as c:
+            open_pos = [
+                {
+                    "market": t["market"],
+                    "regime": t["regime"],
+                    "entry": t["entry_price"],
+                    "stop": t["stop_price"] or t["stop"],
+                    "qty": t["qty"],
+                }
+                for t in c.execute("SELECT * FROM trades WHERE status='open'").fetchall()
+            ]
+            last_closed = [
+                {
+                    "market": t["market"],
+                    "regime": t["regime"],
+                    "pnl_eur": round(float(t["pnl_eur"] or 0.0), 2),
+                    "reason": t["reason"],
+                    "closed_at": t["closed_at"],
+                }
+                for t in c.execute("SELECT * FROM trades WHERE status='closed' ORDER BY id DESC LIMIT 10").fetchall()
+            ]
+
+        best_cand = (r.get("candidates") or [None])[0]
+        snap = {
+            "snapshot_type": "morning_0600",
+            "generated_at": now_iso(),
+            "mode": self.mode,
+            "portfolio": {
+                "equity_eur": eq,
+                "cash_eur": round(self.cash(), 2),
+                "day_pnl_pct": day_pct,
+                "total_pnl_pct": tot_pct,
+                "halted": self._get("halted") == "1",
+            },
+            "strategy": {
+                "active_version": r.get("active_strategy", {}).get("version"),
+                "best_candidate": best_cand,
+                "archived_count": r.get("archived_count", 0),
+                "idea_factory_tested": r.get("idea_factory", {}).get("total_tested", 0),
+                "idea_factory_best": r.get("idea_factory", {}).get("best_candidate"),
+            },
+            "market": r.get("market_context", {}),
+            "open_positions": open_pos,
+            "recent_closed_trades": last_closed,
+            "closed_summary": r.get("closed_trades_summary", {}),
+            "archive_lessons": r.get("archive_lessons", {}),
+            "actionable_improvements": r.get("actionable_improvements", []),
+            "improvement_log_text": rep.get("text", ""),
+            "recent_logs": self._recent_logs(15),
+        }
+        self._set("morning_snapshot_0600", json.dumps(snap))
+        return snap
+
+    def _maybe_morning_snapshot(self):
+        """Genereert rond 06:00 Nederlandse tijd (Europe/Amsterdam) één keer per dag het ochtendrapport."""
+        try:
+            local_dt = datetime.now(ZoneInfo("Europe/Amsterdam"))
+        except Exception:
+            local_dt = datetime.now()
+
+        day_key = local_dt.strftime("%Y-%m-%d")
+        if local_dt.hour == 6 and local_dt.minute < 15:
+            if self._get("last_morning_snapshot_day", "") != day_key:
+                self._set("last_morning_snapshot_day", day_key)
+                snap = self.build_morning_snapshot()
+                self._say(
+                    f"06:00 ochtendrapport klaar: equity €{snap['portfolio']['equity_eur']:.2f} "
+                    f"({snap['portfolio']['day_pnl_pct']:+.2f}% vandaag)"
+                )
+
+    def get_coach_snapshot(self, refresh_if_missing=True):
+        raw = self._get("morning_snapshot_0600", "")
+        if raw:
+            try:
+                return json.loads(raw)
+            except Exception:
+                pass
+        if refresh_if_missing:
+            return self.build_morning_snapshot()
+        return {}
 
     def switch_strategy(self, version=None, use_best_candidate=False):
         with self.lock, self._conn() as c:
@@ -2458,6 +2550,7 @@ class TradingEngine:
             "news": self.get_news_overview(),
             "idea_factory": self.get_idea_factory_state(),
             "improvement_report": self.build_improvement_report(),
+            "morning_snapshot": self.get_coach_snapshot(refresh_if_missing=False),
             "alerts": list(self.alerts[:12]),
             "push_enabled": bool(self.ntfy_topic),
             "ntfy_topic": self.ntfy_topic,
