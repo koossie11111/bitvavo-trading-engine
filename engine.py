@@ -482,7 +482,6 @@ def simulate_v2(df, p, market):
 
 
 def simulate_portfolio_v2(data, p, capital, size_pct, max_positions, start_ts=None, end_ts=None):
-    """Portefeuille-simulatie met gedeelde cash, max_positions, cooldown en slippage."""
     events = []
     for m, d in data.items():
         sub = d.copy()
@@ -797,6 +796,60 @@ class TradingEngine:
         with self._conn() as c:
             r = c.execute("SELECT * FROM strategies WHERE status='active' ORDER BY version DESC LIMIT 1").fetchone()
         return r["version"], sanitize_params(json.loads(r["params"]))
+
+    def _champion_seed_locked(self, c):
+        """Bepaalt de beste huidige referentie-strategie ('active' of hoogste 'candidate' score) als evolutie-basis."""
+        act = c.execute("SELECT version, params, score FROM strategies WHERE status='active' ORDER BY version DESC LIMIT 1").fetchone()
+        best_cand = c.execute(
+            "SELECT version, params, score FROM strategies WHERE status='candidate' ORDER BY score DESC, version DESC LIMIT 1"
+        ).fetchone()
+        act_p = sanitize_params(json.loads(act["params"])) if act else dict(DEFAULT_PARAMS_V2)
+        act_score = float(act["score"]) if (act and act["score"] is not None) else -999.0
+        if best_cand and best_cand["score"] is not None and float(best_cand["score"]) > act_score:
+            return int(best_cand["version"]), sanitize_params(json.loads(best_cand["params"])), float(best_cand["score"])
+        return (int(act["version"]) if act else 0), act_p, act_score
+
+    def _analyze_archive_lessons_locked(self, c):
+        """Vergelijkt sterke (active/candidate) versies met gearchiveerde ('archive') versies om lessen te extraheren."""
+        good_rows = c.execute(
+            "SELECT version, params, score, rationale FROM strategies WHERE status IN ('active','candidate') ORDER BY score DESC LIMIT 5"
+        ).fetchall()
+        arch_rows = c.execute(
+            "SELECT version, params, score, rationale FROM strategies WHERE status='archive' ORDER BY version DESC LIMIT 12"
+        ).fetchall()
+        good_params = [sanitize_params(json.loads(r["params"])) for r in good_rows if r["params"]]
+        bad_params = [sanitize_params(json.loads(r["params"])) for r in arch_rows if r["params"]]
+
+        avoid_ranges = {}
+        good_means = {}
+        for k, (lo, hi, _) in PARAM_BOUNDS_V2.items():
+            g_vals = [float(p[k]) for p in good_params if k in p]
+            b_vals = [float(p[k]) for p in bad_params if k in p]
+            if g_vals:
+                good_means[k] = round(sum(g_vals) / len(g_vals), 2)
+            if len(b_vals) >= 2:
+                b_avg = sum(b_vals) / len(b_vals)
+                g_avg = (sum(g_vals) / len(g_vals)) if g_vals else b_avg
+                if abs(b_avg - g_avg) > 0.15 * (hi - lo):
+                    avoid_ranges[k] = {"archive_avg": round(b_avg, 2), "winner_avg": round(g_avg, 2)}
+
+        notes = []
+        if "atr_trail" in avoid_ranges and avoid_ranges["atr_trail"]["archive_avg"] > avoid_ranges["atr_trail"]["winner_avg"]:
+            notes.append("Te wijde atr_trail in archief zorgde voor teruggeven winsten.")
+        if "adx_trend" in avoid_ranges and avoid_ranges["adx_trend"]["archive_avg"] < avoid_ranges["adx_trend"]["winner_avg"]:
+            notes.append("Te lage adx_trend in archief leidde tot zwakke trend-instappen.")
+        if "be_trigger_pct" in avoid_ranges and avoid_ranges["be_trigger_pct"]["archive_avg"] > avoid_ranges["be_trigger_pct"]["winner_avg"]:
+            notes.append("Te trage break-even trigger in archief liet trades te vaak naar stop zakken.")
+        if not notes:
+            notes.append("Bouw voort op kampioen-parameters en vermijd grote afwijkingen richting archief-gemiddelden.")
+
+        return {
+            "archive_count": len(arch_rows),
+            "winner_count": len(good_params),
+            "winner_means": good_means,
+            "avoid_ranges": avoid_ranges,
+            "lessons": notes,
+        }
 
     def _classify_news_item(self, title, default_sphere, valid_markets):
         low = title.lower()
@@ -1880,7 +1933,7 @@ class TradingEngine:
         }
 
     def run_idea_factory(self, iterations=250, promote_best=True):
-        """Test combinaties van entry/exit/filter-parameters over In-Sample, Out-of-Sample en portefeuille."""
+        """Evolueert vanaf de beste strategie, archiveert zwakkere versies en leert van archief-verschillen."""
         with self.lock:
             if self._factory_running:
                 return self.get_idea_factory_state()
@@ -1888,20 +1941,27 @@ class TradingEngine:
         try:
             iters = max(20, min(400, int(iterations or self.auto_factory_iterations)))
             data = self._backtest_data()
-            _, cur = self.active_strategy()
-            base_p = cur if is_v2(cur) else dict(DEFAULT_PARAMS_V2)
-            rng = random.Random(int(time.time()) // 30)
+            with self.lock, self._conn() as c:
+                _, seed_p, seed_score = self._champion_seed_locked(c)
+                lessons = self._analyze_archive_lessons_locked(c)
 
+            rng = random.Random(int(time.time()) // 30)
             results = []
             arch_keys = list(IDEA_ARCHETYPES.keys())
             for i in range(iters):
                 arch_key = arch_keys[i % len(arch_keys)]
                 arch = IDEA_ARCHETYPES[arch_key]
-                candidate = dict(base_p)
-                candidate.update(arch["overrides"])
+                candidate = dict(seed_p)
+                for k, v in arch["overrides"].items():
+                    candidate[k] = round(0.65 * float(seed_p.get(k, v)) + 0.35 * float(v), 2)
                 for k, (lo, hi, typ) in PARAM_BOUNDS_V2.items():
-                    if rng.random() < 0.60:
-                        val = rng.uniform(lo, hi)
+                    if rng.random() < 0.45:
+                        cur_val = float(candidate.get(k, (lo + hi) / 2))
+                        span = (hi - lo) * 0.22
+                        val = min(max(cur_val + rng.uniform(-span, span), lo), hi)
+                        av = lessons.get("avoid_ranges", {}).get(k)
+                        if av and abs(val - av["archive_avg"]) < abs(val - av["winner_avg"]):
+                            val = min(max(av["winner_avg"] + rng.uniform(-span * 0.5, span * 0.5), lo), hi)
                         candidate[k] = typ(round(val, 2)) if typ is float else typ(round(val))
                 candidate = sanitize_params({**candidate, "engine": V2_ENGINE})
                 bt = self.backtest_params(candidate, data=data)
@@ -1943,29 +2003,49 @@ class TradingEngine:
             total_tested = int(prev_state.get("total_tested", 0)) + iters
 
             promoted_versions = []
-            robust_top = [r for r in top_5 if r["robust"]][:3]
-            if promote_best and robust_top:
-                with self.lock, self._conn() as c:
-                    for cand in robust_top:
-                        existing = c.execute(
-                            "SELECT version, score FROM strategies WHERE status='candidate' AND label=?",
-                            (f"IF-{cand['archetype']}",),
-                        ).fetchone()
-                        if not existing or float(cand["score"]) > float(existing["score"] or -999):
-                            cur_ = c.execute(
-                                "INSERT INTO strategies(params,status,source,score,backtest,rationale,created_at,label) VALUES(?,?,?,?,?,?,?,?)",
-                                (
-                                    json.dumps(cand["params"]),
-                                    "candidate",
-                                    "idea_factory",
-                                    cand["score"],
-                                    json.dumps({"candidate": self.backtest_params(cand["params"], data=data)}),
-                                    f"Idea Factory ({cand['archetype']}): PF-OOS {cand['pf_oos_pnl_pct']:+.2f}% ({cand['pf_oos_trades']}t), OOS {cand['oos_pnl_pct']:+.2f}%, Recent {cand['recent_pnl_pct']:+.2f}%",
-                                    now_iso(),
-                                    f"IF-{cand['archetype']}",
-                                ),
-                            )
-                            promoted_versions.append(cur_.lastrowid)
+            archived_versions = []
+            champion_threshold = max(seed_score, -0.35)
+            robust_top = [r for r in top_5 if r["robust"]][:2]
+
+            with self.lock, self._conn() as c:
+                for cand in robust_top:
+                    bt_payload = json.dumps({"candidate": self.backtest_params(cand["params"], data=data)})
+                    rat_txt = (
+                        f"Idea Factory ({cand['archetype']}): PF-OOS {cand['pf_oos_pnl_pct']:+.2f}% ({cand['pf_oos_trades']}t), "
+                        f"OOS {cand['oos_pnl_pct']:+.2f}%, Recent {cand['recent_pnl_pct']:+.2f}%"
+                    )
+                    beats_bar = promote_best and float(cand["score"]) >= champion_threshold
+                    status_val = "candidate" if beats_bar else "archive"
+                    if not beats_bar:
+                        rat_txt = f"[ARCHIEF - onder drempel {champion_threshold:.2f}] {rat_txt}"
+                    cur_ = c.execute(
+                        "INSERT INTO strategies(params,status,source,score,backtest,rationale,created_at,label) VALUES(?,?,?,?,?,?,?,?)",
+                        (
+                            json.dumps(cand["params"]),
+                            status_val,
+                            "idea_factory",
+                            cand["score"],
+                            bt_payload,
+                            rat_txt[:500],
+                            now_iso(),
+                            f"IF-{cand['archetype']}",
+                        ),
+                    )
+                    if status_val == "candidate":
+                        promoted_versions.append(cur_.lastrowid)
+                    else:
+                        archived_versions.append(cur_.lastrowid)
+
+                # Houd de kandidatenlijst scherp: maximaal 2 beste kandidaten actief in de wachtrij, oudere zwakkere naar archief
+                cands = c.execute(
+                    "SELECT version, score FROM strategies WHERE status='candidate' ORDER BY score DESC, version DESC"
+                ).fetchall()
+                for row in cands[2:]:
+                    c.execute(
+                        "UPDATE strategies SET status='archive', rationale = '[ARCHIEF - niet top-2 kandidaat] ' || COALESCE(rationale,'') WHERE version=?",
+                        (row["version"],),
+                    )
+                    archived_versions.append(row["version"])
 
             best = top_5[0] if top_5 else None
             state_payload = {
@@ -1976,12 +2056,14 @@ class TradingEngine:
                 "top_5": top_5,
                 "promoted_version": promoted_versions[0] if promoted_versions else None,
                 "promoted_versions": promoted_versions,
+                "archived_versions": archived_versions,
+                "archive_lessons": lessons,
             }
             self._set("idea_factory_state", json.dumps(state_payload))
             self._say(
-                f"Idea Factory klaar: {iters} combinaties getest (totaal {total_tested}), "
-                f"beste: {best['archetype']} (PF-OOS {best['pf_oos_pnl_pct']:+.2f}%, score {best['score']})"
-                + (f" -> kandidaten v{promoted_versions}" if promoted_versions else "")
+                f"Idea Factory klaar: {iters} getest (totaal {total_tested}), beste: {best['archetype']} "
+                f"(PF-OOS {best['pf_oos_pnl_pct']:+.2f}%, score {best['score']})"
+                + (f" -> kandidaat v{promoted_versions}" if promoted_versions else " -> opgeslagen in leer-archief")
             )
             return state_payload
         finally:
@@ -2001,6 +2083,8 @@ class TradingEngine:
             "top_5": raw.get("top_5", []),
             "promoted_version": raw.get("promoted_version"),
             "promoted_versions": raw.get("promoted_versions", []),
+            "archived_versions": raw.get("archived_versions", []),
+            "archive_lessons": raw.get("archive_lessons", {}),
         }
 
     def build_improvement_report(self):
@@ -2014,9 +2098,16 @@ class TradingEngine:
             candidates = [
                 dict(r)
                 for r in c.execute(
-                    "SELECT version, label, source, score, rationale, created_at FROM strategies WHERE status='candidate' ORDER BY score DESC, version DESC LIMIT 5"
+                    "SELECT version, label, source, score, rationale, created_at FROM strategies WHERE status='candidate' ORDER BY score DESC, version DESC LIMIT 3"
                 ).fetchall()
             ]
+            archived = [
+                dict(r)
+                for r in c.execute(
+                    "SELECT version, label, source, score, rationale, created_at FROM strategies WHERE status='archive' ORDER BY version DESC LIMIT 8"
+                ).fetchall()
+            ]
+            lessons = self._analyze_archive_lessons_locked(c)
 
         by_reason = {}
         by_market = {}
@@ -2049,7 +2140,7 @@ class TradingEngine:
                 filter_counts[rk] = filter_counts.get(rk, 0) + 1
         top_filters = sorted(filter_counts.items(), key=lambda x: x[1], reverse=True)[:4]
 
-        suggestions = []
+        suggestions = list(lessons.get("lessons") or [])
         stop_stats = by_reason.get("stop") or by_reason.get("trailing_stop")
         if stop_stats and stop_stats["pnl_eur"] < 0:
             suggestions.append("Stops leverden per saldo verlies op: test ruimere ATR-stop/trailing of strengere ADX/volume-instap in de Idea Factory.")
@@ -2059,8 +2150,6 @@ class TradingEngine:
             suggestions.append(f"Actieve nieuws-risico's op {', '.join(news['coin_risk'])}: houd deze markten uit nieuwe instappen.")
         if worst_coins and worst_coins[0][1] < -0.15:
             suggestions.append(f"Grootste druk op munten: {', '.join(f'{m} ({v:+.2f})' for m, v in worst_coins if v < 0)}.")
-        if not suggestions:
-            suggestions.append("Systeem draait stabiel: draai een grotere Idea Factory-batch om out-of-sample win-rate en drawdown verder aan te scherpen.")
 
         best_if = factory["top_5"][0] if factory.get("top_5") else None
         best_label = (
@@ -2073,6 +2162,8 @@ class TradingEngine:
             "mode": self.mode,
             "active_strategy": {"version": ver, "engine": p.get("engine"), "params": p},
             "candidates": candidates,
+            "archived_count": len(archived),
+            "archive_lessons": lessons,
             "market_context": {
                 "fng": f"{sent['fng_score']} ({sent['fng_label']})",
                 "breadth_pct": sent["breadth_pct"],
@@ -2098,13 +2189,14 @@ class TradingEngine:
 
         lines = [
             f"=== BOT VERBETER-LOG ({report_dict['generated_at']}) ===",
-            f"Mode: {self.mode} | Actieve strategie: v{ver} ({p.get('engine')})",
+            f"Mode: {self.mode} | Actieve strategie: v{ver} ({p.get('engine')}) | Archief-versies: {len(archived)}",
             f"Markt: F&G {sent['fng_score']} ({sent['fng_label']}) | Breedte {sent['breadth_pct']}% | Regimes {sent['trend_count']}T / {sent['range_count']}R",
             f"Nieuws-risico's: {', '.join(news.get('coin_risk') or ['geen'])} | Macro risk-off: {news.get('macro_risk_off')}",
             f"Gesloten trades ({len(closed)}): per exit = {json.dumps(by_reason)} | per regime = {json.dumps(by_regime)}",
             f"Munten beste/slechtste: {json.dumps({'best': best_coins, 'worst': worst_coins})}",
             f"Top filterredenen: {json.dumps(top_filters)}",
             f"Idea Factory totaal getest: {factory.get('total_tested', 0)} | Beste: {best_label}",
+            f"Archief-analyse: {json.dumps(lessons.get('avoid_ranges', {}))}",
             "Verbeterpunten voor volgende iteratie:",
         ] + [f"- {s}" for s in suggestions]
 
@@ -2174,11 +2266,12 @@ class TradingEngine:
         ordered = [m for m in preferred if m in found] + [m for m in found if m not in preferred]
         return ordered[:4] or preferred[:2]
 
-    def _generate_single_ai_candidate(self, client, models, cur, seed_params, sent, news_ctx, factory_ctx, recent, focus_hint):
+    def _generate_single_ai_candidate(self, client, models, cur, seed_params, sent, news_ctx, factory_ctx, lessons, recent, focus_hint, min_score):
         prompt = (
             "You are a quantitative research agent for a multi-regime (ADX trend/range) 15-minute crypto strategy with a 4H trend filter, breakeven lock, ATR trailing stop, market sentiment and news sphere analytics. Keep engine unchanged. "
             f"Focus instruction: {focus_hint}. "
-            f"Active params: {json.dumps(cur)}. Leader params: {json.dumps(seed_params)}. "
+            f"Active params: {json.dumps(cur)}. Champion seed params: {json.dumps(seed_params)}. "
+            f"Archive contrast lessons (avoid archive failure patterns): {json.dumps(lessons)}. "
             f"Sentiment: {json.dumps({'fng_score': sent['fng_score'], 'fng_label': sent['fng_label'], 'breadth_pct': sent['breadth_pct']})}. "
             f"News spheres study: {json.dumps(news_ctx.get('spheres', []))}. "
             f"Idea factory top: {json.dumps(factory_ctx.get('top_5', [])[:3])}. "
@@ -2208,23 +2301,28 @@ class TradingEngine:
         parsed = json.loads(raw[s_idx : e_idx + 1])
         bt = self.backtest_params({**parsed.get("params", {}), "engine": V2_ENGINE})
         base = self.backtest_params(cur)
+        beats = float(bt["score"]) >= float(min_score)
+        status_val = "candidate" if beats else "archive"
+        rat = str(parsed.get("rationale", ""))[:460]
+        if not beats:
+            rat = f"[ARCHIEF - score {bt['score']} < drempel {float(min_score):.2f}] {rat}"
         with self.lock, self._conn() as c:
             cur_ = c.execute(
                 "INSERT INTO strategies(params,status,source,score,backtest,rationale,created_at,label) VALUES(?,?,?,?,?,?,?,?)",
                 (
                     json.dumps(bt["params"]),
-                    "candidate",
+                    status_val,
                     used_model,
                     bt["score"],
                     json.dumps({"candidate": bt, "baseline": base}),
-                    str(parsed.get("rationale", ""))[:500],
+                    rat,
                     now_iso(),
                     f"AI-{focus_hint.split(':')[0].strip()}",
                 ),
             )
             version = cur_.lastrowid
-        self._say(f"AI kandidaat v{version} ({used_model}, OOS {bt['out_of_sample']['net_pnl_pct']}%) aangemaakt")
-        return {"version": version, "status": "candidate", "candidate": bt, "baseline": base}
+        self._say(f"AI versie v{version} ({used_model}, status={status_val}, OOS {bt['out_of_sample']['net_pnl_pct']}%, score {bt['score']})")
+        return {"version": version, "status": status_val, "candidate": bt, "baseline": base}
 
     def propose_ai_improvement(self, batch_count=None):
         key = os.getenv("GEMINI_API_KEY")
@@ -2235,16 +2333,12 @@ class TradingEngine:
             from google import genai
 
             count = max(1, min(3, int(batch_count or self.auto_ai_batch_count)))
-            _, cur = self.active_strategy()
-            if not is_v2(cur):
-                cur = dict(DEFAULT_PARAMS_V2)
-            standings = self.get_tournament_standings()
-            leader = standings[0] if standings else None
-            seed_params = TOURNAMENT_BOTS[leader["id"]]["params"] if (leader and leader["id"] in TOURNAMENT_BOTS) else cur
-            sent = self.get_sentiment_context()
-            news_ctx = self.get_news_overview()
-            factory_ctx = self.get_idea_factory_state()
-            with self._conn() as c:
+            with self.lock, self._conn() as c:
+                _, cur = self.active_strategy()
+                if not is_v2(cur):
+                    cur = dict(DEFAULT_PARAMS_V2)
+                _, seed_params, seed_score = self._champion_seed_locked(c)
+                lessons = self._analyze_archive_lessons_locked(c)
                 recent = [
                     dict(r)
                     for r in c.execute(
@@ -2252,18 +2346,21 @@ class TradingEngine:
                         "FROM trades WHERE status='closed' ORDER BY id DESC LIMIT 15"
                     )
                 ]
+            min_score = max(float(seed_score), -0.35)
+            sent = self.get_sentiment_context()
+            news_ctx = self.get_news_overview()
+            factory_ctx = self.get_idea_factory_state()
             client = genai.Client(api_key=key)
             models = self._pick_models(client)
             hints = [
-                "Defensief in zwakke marktbreedte: strengere trend- en volume-eisen, snellere break-even",
+                "Evalueer op kampioen en archief-lessen: versterk wat werkt, vermijd archief-valkuilen bij lage marktbreedte",
                 "Range-dip & winstbescherming: sterkere range-dips en gecontroleerde trailing exit",
-                "Gebalanceerde trend + exit: voorkom vroege stops en houd winsten langer vast",
             ]
             created = []
             for idx in range(count):
                 created.append(
                     self._generate_single_ai_candidate(
-                        client, models, cur, seed_params, sent, news_ctx, factory_ctx, recent, hints[idx % len(hints)]
+                        client, models, cur, seed_params, sent, news_ctx, factory_ctx, lessons, recent, hints[idx % len(hints)], min_score
                     )
                 )
             first = created[0]
@@ -2332,7 +2429,13 @@ class TradingEngine:
 
         with self._conn() as c:
             closed = [dict(r) for r in c.execute("SELECT * FROM trades WHERE status='closed' ORDER BY id DESC LIMIT 20")]
-            strategies = [dict(r) for r in c.execute("SELECT * FROM strategies ORDER BY version DESC LIMIT 12")]
+            strategies = [
+                dict(r)
+                for r in c.execute(
+                    "SELECT * FROM strategies WHERE status IN ('active','candidate','retired') "
+                    "ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'candidate' THEN 1 ELSE 2 END, version DESC LIMIT 12"
+                ).fetchall()
+            ]
         total_pnl = sum(t["pnl_eur"] or 0 for t in closed)
         version = self.active_strategy()[0]
         for s in strategies:
