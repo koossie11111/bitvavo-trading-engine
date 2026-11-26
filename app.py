@@ -1,10 +1,12 @@
 from contextlib import asynccontextmanager
+import hashlib
 import hmac
 import math
 import os
 from pathlib import Path
+import time
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
@@ -13,30 +15,78 @@ from engine import TradingEngine
 engine = TradingEngine()
 TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "index.html"
 
-# Beveiliging: stel API_TOKEN in (Railway variable). Alle POST-endpoints vereisen dan header X-API-Key.
-# Zet PROTECT_READS=true om ook de GET-endpoints (status, brief) af te schermen.
 API_TOKEN = os.getenv("API_TOKEN", "").strip()
+DASHBOARD_PASSWORD = os.getenv("DASHBOARD_PASSWORD", "").strip()
+SESSION_SECRET = os.getenv("SESSION_SECRET", "").strip()
 PROTECT_READS = os.getenv("PROTECT_READS", "false").strip().lower() in ("1", "true", "yes", "on")
 EXPOSE_NTFY_TOPIC = os.getenv("EXPOSE_NTFY_TOPIC", "false").strip().lower() in ("1", "true", "yes", "on")
+COOKIE_NAME = "bitvavo_session"
+SESSION_TTL_SEC = 7 * 86400
 
 
-def _check_token(x_api_key: str):
-    if not API_TOKEN:
-        if engine.mode == "live":
-            # Zonder token nooit handelsacties toestaan met echt geld.
-            raise HTTPException(status_code=503, detail="Stel API_TOKEN in voordat je live-mode gebruikt")
-        return
-    if not hmac.compare_digest(x_api_key or "", API_TOKEN):
-        raise HTTPException(status_code=401, detail="Niet toegestaan")
+def _signing_key() -> bytes:
+    seed = SESSION_SECRET or API_TOKEN or DASHBOARD_PASSWORD or "bitvavo-dev-secret"
+    return hashlib.sha256(f"bitvavo-session:{seed}".encode("utf-8")).digest()
 
 
-def require_token(x_api_key: str = Header(default="")):
-    _check_token(x_api_key)
+def _create_session_cookie_value() -> str:
+    exp = int(time.time()) + SESSION_TTL_SEC
+    payload = f"ok:{exp}"
+    sig = hmac.new(_signing_key(), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{payload}.{sig}"
 
 
-def require_token_reads(x_api_key: str = Header(default="")):
+def _valid_session_cookie(token: str | None) -> bool:
+    if not token or "." not in token:
+        return False
+    payload, sig = token.rsplit(".", 1)
+    expected = hmac.new(_signing_key(), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        return False
+    parts = payload.split(":")
+    if len(parts) != 2 or parts[0] != "ok":
+        return False
+    try:
+        exp = int(parts[1])
+    except ValueError:
+        return False
+    return exp > int(time.time())
+
+
+def _is_authenticated(request: Request, x_api_key: str = "") -> bool:
+    # Als er geen DASHBOARD_PASSWORD en geen API_TOKEN is ingesteld:
+    # in live-mode blokkeren we acties zonder auth voor veiligheid.
+    if not DASHBOARD_PASSWORD and not API_TOKEN:
+        return engine.mode != "live"
+
+    cookie_val = request.cookies.get(COOKIE_NAME)
+    if DASHBOARD_PASSWORD and _valid_session_cookie(cookie_val):
+        return True
+
+    if API_TOKEN and x_api_key and hmac.compare_digest(x_api_key, API_TOKEN):
+        return True
+
+    # Als alleen API_TOKEN is gezet en geen DASHBOARD_PASSWORD, staat een geldige cookie ook toe
+    if API_TOKEN and not DASHBOARD_PASSWORD and _valid_session_cookie(cookie_val):
+        return True
+
+    return False
+
+
+def _enforce_auth(request: Request, x_api_key: str = ""):
+    if not DASHBOARD_PASSWORD and not API_TOKEN and engine.mode == "live":
+        raise HTTPException(status_code=503, detail="Stel DASHBOARD_PASSWORD of API_TOKEN in voor live-mode")
+    if not _is_authenticated(request, x_api_key=x_api_key):
+        raise HTTPException(status_code=401, detail="Niet ingelogd of ongeldige API-sleutel")
+
+
+def require_token(request: Request, x_api_key: str = Header(default="")):
+    _enforce_auth(request, x_api_key=x_api_key)
+
+
+def require_token_reads(request: Request, x_api_key: str = Header(default="")):
     if PROTECT_READS:
-        _check_token(x_api_key)
+        _enforce_auth(request, x_api_key=x_api_key)
 
 
 @asynccontextmanager
@@ -49,14 +99,13 @@ async def lifespan(app: FastAPI):
 
 
 def _json_safe(o):
-    """NaN/inf zijn geen geldige JSON (Starlette geeft dan een 500). Zet ze om naar null."""
     if isinstance(o, float):
         return o if math.isfinite(o) else None
     if isinstance(o, dict):
         return {k: _json_safe(v) for k, v in o.items()}
     if isinstance(o, (list, tuple, set)):
         return [_json_safe(v) for v in o]
-    if hasattr(o, "item") and not isinstance(o, (str, bytes)):  # numpy-scalars
+    if hasattr(o, "item") and not isinstance(o, (str, bytes)):
         try:
             return _json_safe(o.item())
         except Exception:
@@ -70,6 +119,11 @@ class SafeJSONResponse(JSONResponse):
 
 
 app = FastAPI(title="Bitvavo Trading Engine", lifespan=lifespan, default_response_class=SafeJSONResponse)
+
+
+class LoginPayload(BaseModel):
+    password: str = ""
+    api_key: str = ""
 
 
 class MarketPayload(BaseModel):
@@ -94,6 +148,48 @@ class IdeaFactoryPayload(BaseModel):
 @app.get("/healthz")
 def healthz():
     return {"status": "ok", "mode": engine.mode}
+
+
+@app.get("/api/auth/status")
+def api_auth_status(request: Request, x_api_key: str = Header(default="")):
+    return {
+        "authenticated": _is_authenticated(request, x_api_key=x_api_key),
+        "password_required": bool(DASHBOARD_PASSWORD),
+        "api_token_required": bool(API_TOKEN),
+        "protect_reads": PROTECT_READS,
+        "mode": engine.mode,
+    }
+
+
+@app.post("/api/login")
+def api_login(payload: LoginPayload, response: Response):
+    pwd = (payload.password or "").strip()
+    key = (payload.api_key or "").strip()
+
+    pwd_ok = bool(DASHBOARD_PASSWORD and pwd and hmac.compare_digest(pwd, DASHBOARD_PASSWORD))
+    key_ok = bool(API_TOKEN and key and hmac.compare_digest(key, API_TOKEN))
+
+    if not pwd_ok and not key_ok:
+        raise HTTPException(status_code=401, detail="Onjuist wachtwoord of API-sleutel")
+
+    cookie_val = _create_session_cookie_value()
+    is_https = os.getenv("RAILWAY_ENVIRONMENT") is not None or bool(os.getenv("HTTPS_ONLY", ""))
+    response.set_cookie(
+        key=COOKIE_NAME,
+        value=cookie_val,
+        max_age=SESSION_TTL_SEC,
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+        path="/",
+    )
+    return {"authenticated": True, "message": "Ingelogd"}
+
+
+@app.post("/api/logout")
+def api_logout(response: Response):
+    response.delete_cookie(key=COOKIE_NAME, path="/")
+    return {"authenticated": False}
 
 
 @app.get("/api/status", dependencies=[Depends(require_token_reads)])
