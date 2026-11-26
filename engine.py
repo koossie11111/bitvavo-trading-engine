@@ -2649,10 +2649,9 @@ class TradingEngine:
             "Verbeterpunten voor volgende iteratie:",
         ] + [f"- {s}" for s in suggestions]
 
-        return {
+return {
             "report": report_dict,
-            "text": "
-".join(lines),
+            "text": "\n".join(lines),
         }
 
     # ------------------------------------------------------------------ strategiewissel (champion/challenger)
