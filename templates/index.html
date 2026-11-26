@@ -1,1044 +1,1182 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="nl">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Bitvavo Trading Engine</title>
   <style>
     :root {
-      --bg: #0b1120;
+      --bg: #0b0f17;
       --panel: #111827;
-      --panel-2: #1e293b;
-      --border: #283548;
+      --panel-2: #0f1623;
+      --border: #1f2937;
       --text: #e5e7eb;
-      --muted: #94a3b8;
-      --accent: #3b82f6;
-      --accent-hover: #2563eb;
-      --pos: #22c55e;
-      --neg: #ef4444;
+      --muted: #9ca3af;
+      --green: #10b981;
+      --green-bg: rgba(16, 185, 129, 0.14);
+      --red: #ef4444;
+      --red-bg: rgba(239, 68, 68, 0.14);
+      --amber: #f59e0b;
+      --amber-bg: rgba(245, 158, 11, 0.14);
+      --blue: #3b82f6;
+      --blue-bg: rgba(59, 130, 246, 0.14);
     }
     * { box-sizing: border-box; }
     body {
-      font-family: Inter, system-ui, -apple-system, sans-serif;
       margin: 0;
-      padding: 20px 24px 48px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
       background: var(--bg);
       color: var(--text);
+      font-size: 13px;
+      line-height: 1.45;
     }
+    .wrap { max-width: 1620px; margin: 0 auto; padding: 14px 18px 40px; }
     .topbar {
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      align-items: center;
-      gap: 12px;
-      margin-bottom: 14px;
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 12px; margin-bottom: 12px;
     }
-    h1 { margin: 0; font-size: 22px; font-weight: 700; }
-    .sub-toggle {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      color: var(--muted);
-      font-size: 13px;
-      margin-top: 4px;
-      cursor: pointer;
-      user-select: none;
-      padding: 3px 8px;
-      margin-left: -8px;
-      border-radius: 6px;
-      transition: background 0.15s ease, color 0.15s ease;
+    .title-area h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: 0.2px; }
+    .subtitle { color: var(--muted); font-size: 12px; margin-top: 2px; }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    button {
+      background: #1f2937; color: var(--text); border: 1px solid #374151;
+      border-radius: 6px; padding: 6px 12px; font-size: 12px; font-weight: 600;
+      cursor: pointer; transition: 0.15s ease;
     }
-    .sub-toggle:hover {
-      background: rgba(30, 41, 59, 0.75);
-      color: var(--text);
+    button:hover { background: #2b3748; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+    .btn-primary:hover { background: #2563eb; }
+    .btn-green { background: #16a34a; border-color: #16a34a; color: #fff; }
+    .btn-green:hover { background: #15803d; }
+    .btn-red { background: #dc2626; border-color: #dc2626; color: #fff; padding: 4px 10px; }
+    .btn-red:hover { background: #b91c1c; }
+    .btn-sm { padding: 4px 9px; font-size: 11px; }
+
+    input, select {
+      background: #0d131f; color: var(--text); border: 1px solid #374151;
+      border-radius: 6px; padding: 6px 10px; font-size: 12px; outline: none;
     }
-    .sub-chevron {
-      font-size: 11px;
-      display: inline-block;
-      transition: transform 0.15s ease;
+    input:focus, select:focus { border-color: var(--blue); }
+
+    .auth-buy-bar {
+      display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;
+      background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+      padding: 9px 12px; margin-bottom: 12px;
     }
-    .sub-chevron.open {
-      transform: rotate(90deg);
+    .bar-group { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
+      background: #1f2937; color: var(--muted);
     }
-    .meta-drawer {
-      display: none;
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 14px 16px;
-      margin-bottom: 14px;
-    }
-    .meta-drawer.open { display: block; }
-    .meta-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-      gap: 14px;
-      font-size: 13px;
-    }
-    .meta-box-title {
-      font-size: 11px;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      color: var(--muted);
-      font-weight: 700;
-      margin-bottom: 6px;
-    }
-    .meta-kv {
-      display: flex;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 4px 0;
-      border-bottom: 1px dashed rgba(40, 53, 72, 0.7);
-    }
-    .meta-kv:last-child { border-bottom: 0; }
-    .actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
-    .tabs {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      margin-bottom: 18px;
-      border-bottom: 1px solid var(--border);
-      padding-bottom: 10px;
-    }
-    .tab-btn {
-      background: var(--panel);
-      color: var(--muted);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 8px 16px;
-      font-size: 13px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    .tab-btn.active {
-      background: var(--accent);
-      color: #fff;
-      border-color: var(--accent);
-    }
+    .pill.ok { background: var(--green-bg); color: var(--green); }
+    .pill.warn { background: var(--amber-bg); color: var(--amber); }
+    .pill.bad { background: var(--red-bg); color: var(--red); }
+    .pill.info { background: var(--blue-bg); color: var(--blue); }
+
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+    .tab-btn { background: var(--panel); border-color: var(--border); color: var(--muted); }
+    .tab-btn.active { background: var(--blue); border-color: var(--blue); color: #fff; }
     .tab-pane { display: none; }
     .tab-pane.active { display: block; }
-    button {
-      background: var(--accent);
-      color: #fff;
-      border: 0;
-      border-radius: 8px;
-      padding: 9px 14px;
-      font-size: 13px;
-      font-weight: 600;
-      cursor: pointer;
+
+    .kpi-grid {
+      display: grid; grid-template-columns: repeat(5, minmax(180px, 1fr));
+      gap: 10px; margin-bottom: 12px;
     }
-    button:hover { background: var(--accent-hover); }
-    button.secondary { background: var(--panel-2); border: 1px solid var(--border); }
-    button.secondary:hover { background: #273549; }
-    button.success { background: #16a34a; }
-    button.success:hover { background: #15803d; }
-    button.danger { background: #dc2626; padding: 5px 10px; font-size: 12px; }
-    button.danger:hover { background: #b91c1c; }
-    button.buy-btn { background: #16a34a; padding: 4px 10px; font-size: 11px; border-radius: 999px; }
-    button.buy-btn:hover { background: #15803d; }
-    .grid-kpi {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
-      gap: 12px;
-      margin-bottom: 12px;
-    }
+    @media (max-width: 1150px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
+    @media (max-width: 600px) { .kpi-grid { grid-template-columns: 1fr; } }
+
     .card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 14px 16px;
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 8px; padding: 12px 14px; margin-bottom: 12px;
     }
     .kpi-card {
-      cursor: pointer;
-      user-select: none;
-      transition: border-color 0.15s ease, background 0.15s ease, transform 0.12s ease;
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 8px; padding: 11px 13px;
     }
-    .kpi-card:hover { border-color: #475569; background: #151f32; }
-    .kpi-card.active { border-color: var(--accent); background: #162238; }
-    .kpi-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
-    .kpi-hint { font-size: 10px; color: var(--muted); opacity: 0.85; }
-    .kpi-drawer {
-      display: none;
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 14px 16px;
-      margin-bottom: 18px;
+    .kpi-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.4px; }
+    .kpi-val { font-size: 21px; font-weight: 700; margin: 4px 0 2px; }
+    .kpi-sub { font-size: 11px; color: var(--muted); }
+
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    @media (max-width: 1024px) { .grid-2 { grid-template-columns: 1fr; } }
+
+    .card-hdr {
+      display: flex; justify-content: space-between; align-items: center;
+      gap: 8px; margin-bottom: 10px; font-weight: 700; font-size: 13px;
     }
-    .kpi-drawer.open { display: block; }
-    .kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
-    .kpi-val { font-size: 20px; font-weight: 700; margin-top: 5px; }
-    .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
-    .pos { color: var(--pos); }
-    .neg { color: var(--neg); }
-    .grid-2 {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
-      gap: 16px;
-      margin-bottom: 18px;
-    }
-    .section-title {
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      align-items: center;
-      gap: 8px;
-      margin: 0 0 12px;
-      font-size: 15px;
-      font-weight: 700;
-    }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td {
-      text-align: left;
-      padding: 8px 8px;
-      border-bottom: 1px solid var(--border);
-      vertical-align: middle;
-    }
-    th { color: var(--muted); font-size: 11px; text-transform: uppercase; font-weight: 600; }
-    .badge {
-      display: inline-block;
-      padding: 2px 8px;
-      border-radius: 999px;
-      font-size: 11px;
-      font-weight: 600;
-      background: var(--panel-2);
-      color: var(--text);
-    }
-    .badge-active { background: rgba(34, 197, 94, 0.18); color: #86efac; }
-    .badge-cand { background: rgba(245, 158, 11, 0.18); color: #fcd34d; }
-    .badge-neg { background: rgba(239, 68, 68, 0.22); color: #fca5a5; }
-    .badge-sell-now {
-      display: inline-block;
-      margin-top: 4px;
-      padding: 2px 8px;
-      border-radius: 999px;
-      font-size: 11px;
-      font-weight: 700;
-      background: rgba(239, 68, 68, 0.22);
-      color: #fca5a5;
-      border: 1px solid rgba(239, 68, 68, 0.45);
-    }
+    .table-wrap { max-height: 330px; overflow: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { padding: 7px 8px; border-bottom: 1px solid var(--border); text-align: left; }
+    th { color: var(--muted); font-size: 11px; font-weight: 600; position: sticky; top: 0; background: var(--panel); }
+    tr:hover td { background: rgba(255,255,255,0.02); }
+
+    .pos { color: var(--green); font-weight: 600; }
+    .neg { color: var(--red); font-weight: 600; }
+    .muted { color: var(--muted); }
+
     .alert-item {
-      display: flex;
-      justify-content: space-between;
-      align-items: flex-start;
-      gap: 12px;
-      padding: 9px 12px;
-      border-radius: 10px;
-      background: var(--panel-2);
-      border: 1px solid var(--border);
-      margin-bottom: 8px;
-      font-size: 13px;
+      padding: 8px 10px; border-radius: 6px; margin-bottom: 6px;
+      border-left: 3px solid var(--blue); background: var(--panel-2);
     }
-    .alert-sell-now { border-color: rgba(239, 68, 68, 0.55); background: rgba(127, 29, 29, 0.24); }
-    .alert-buy { border-color: rgba(34, 197, 94, 0.45); background: rgba(20, 83, 45, 0.22); }
-    input[type="text"] {
-      background: var(--panel-2);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 7px 11px;
-      font-size: 13px;
+    .alert-item.buy { border-left-color: var(--green); background: rgba(16, 185, 129, 0.08); }
+    .alert-item.sell, .alert-item.sell_now, .alert-item.news_risk, .alert-item.degrade {
+      border-left-color: var(--red); background: rgba(239, 68, 68, 0.08);
     }
-    .table-wrap { max-height: 360px; overflow: auto; }
-    pre {
-      margin: 0;
-      background: #060a14;
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px;
-      font-size: 12px;
-      line-height: 1.45;
-      max-height: 290px;
-      overflow: auto;
-      white-space: pre-wrap;
-      word-break: break-word;
+    pre.logbox {
+      background: #080c12; border: 1px solid var(--border); border-radius: 6px;
+      padding: 10px; max-height: 290px; overflow: auto; font-size: 11px;
+      white-space: pre-wrap; word-break: break-word; color: #cbd5e1;
     }
-    .muted { color: var(--muted); font-size: 13px; }
-    .coin-list { font-size: 11px; color: var(--muted); margin-top: 2px; }
-    a.news-link { color: #93c5fd; text-decoration: none; }
-    a.news-link:hover { text-decoration: underline; }
-    #toast { font-size: 13px; color: #93c5fd; }
+    .toast {
+      position: fixed; right: 16px; bottom: 16px; z-index: 9999;
+      background: #1f2937; color: #fff; border: 1px solid #374151;
+      padding: 10px 14px; border-radius: 8px; box-shadow: 0 10px 25px rgba(0,0,0,0.45);
+      display: none; max-width: 380px;
+    }
   </style>
 </head>
 <body>
+<div class="wrap">
   <div class="topbar">
-    <div>
+    <div class="title-area">
       <h1>Bitvavo Trading Engine</h1>
-      <div id="metaToggle" class="sub-toggle" onclick="toggleMetaDrawer()" title="Klik om details in/uit te klappen">
-        <span id="metaChevron" class="sub-chevron">▶</span>
-        <span id="metaSub">Laden...</span>
-      </div>
+      <div class="subtitle" id="sub-status">Laden...</div>
     </div>
     <div class="actions">
-      <span id="toast"></span>
-      <button onclick="runScan()">Nu scannen</button>
-      <button class="secondary" onclick="refreshNews()">Nieuws verversen</button>
-      <button class="secondary" onclick="proposeAi()">AI-voorstel</button>
-      <button class="secondary" onclick="refreshStatus()">Ververs</button>
+      <button class="btn-primary" id="btn-scan" onclick="triggerScan()">Nu scannen</button>
+      <button onclick="triggerNews()">Nieuws verversen</button>
+      <button onclick="triggerAi()">AI-voorstel</button>
+      <button onclick="refreshAll()">Ververs</button>
     </div>
   </div>
 
-  <div id="metaDrawer" class="meta-drawer">
-    <div id="metaDrawerContent" class="meta-grid">Laden...</div>
+  <!-- Inlog & Handmatige Koop -->
+  <div class="auth-buy-bar">
+    <div class="bar-group">
+      <input id="auth-input" type="password" placeholder="Dashboard wachtwoord of API-key" style="width:220px;" onkeydown="if(event.key==='Enter') doLogin()" />
+      <button type="button" onclick="doLogin()">Inloggen</button>
+      <button type="button" id="btn-logout" style="display:none;" onclick="doLogout()">Uitloggen</button>
+      <span id="auth-badge" class="pill warn">Controleren...</span>
+      <button type="button" id="btn-resume" class="btn-sm" style="display:none;" onclick="resumeEntries()">Instappen hervatten</button>
+    </div>
+
+    <div class="bar-group">
+      <input id="buy-market" list="market-options" type="text" value="BTC-EUR" placeholder="Markt (bijv. BTC-EUR)" style="width:155px;text-transform:uppercase;" />
+      <datalist id="market-options"></datalist>
+      <button type="button" class="btn-green" id="btn-buy" onclick="doManualBuy()">Koop markt</button>
+    </div>
   </div>
 
   <div class="tabs">
-    <button id="tabBtnCockpit" class="tab-btn active" onclick="switchTab('cockpit')">1. Trading Cockpit</button>
-    <button id="tabBtnLab" class="tab-btn" onclick="switchTab('lab')">2. Nieuws &amp; Lab (5 Bots)</button>
-    <button id="tabBtnFactory" class="tab-btn" onclick="switchTab('factory')">3. Idea Factory &amp; Verbeter-log</button>
+    <button class="tab-btn active" onclick="switchTab('cockpit', this)">1. Trading Cockpit</button>
+    <button class="tab-btn" onclick="switchTab('news', this)">2. Nieuws &amp; Lab (5 Bots)</button>
+    <button class="tab-btn" onclick="switchTab('factory', this)">3. Idea Factory &amp; Verbeter-log</button>
   </div>
 
-  <div id="kpis" class="grid-kpi"></div>
-  <div id="kpiDrawer" class="kpi-drawer"></div>
-
-  <div id="paneCockpit" class="tab-pane active">
-    <div class="card" style="margin-bottom: 18px;">
-      <div class="section-title">
-        <span>Actuele Meldingen (App &amp; Telefoon)</span>
-        <span id="pushStatusBadge" class="badge">App-meldingen actief</span>
+  <!-- TAB 1: COCKPIT -->
+  <div id="tab-cockpit" class="tab-pane active">
+    <div class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">Equity / Cash</div>
+        <div class="kpi-val" id="kpi-equity">€0.00</div>
+        <div class="kpi-sub" id="kpi-cash">Cash: €0.00</div>
       </div>
-      <div id="alertsBox">Laden...</div>
-    </div>
-
-    <div class="grid-2">
-      <div class="card">
-        <div class="section-title"><span>Open Posities</span><span id="openCount" class="badge">0</span></div>
-        <div id="openTradesBox" class="table-wrap">Laden...</div>
+      <div class="kpi-card">
+        <div class="kpi-label">Vandaag</div>
+        <div class="kpi-val" id="kpi-today">0.00%</div>
+        <div class="kpi-sub" id="kpi-total">Totaal: 0.00%</div>
       </div>
-
-      <div class="card">
-        <div class="section-title"><span>Laatste Gesloten Trades</span><span id="closedPnlBadge" class="badge">€0.00</span></div>
-        <div id="closedTradesBox" class="table-wrap">Laden...</div>
+      <div class="kpi-card">
+        <div class="kpi-label">Fear &amp; Greed</div>
+        <div class="kpi-val" id="kpi-fng">-</div>
+        <div class="kpi-sub" id="kpi-fng-sub">-</div>
       </div>
-    </div>
-
-    <div class="grid-2">
-      <div class="card">
-        <div class="section-title">
-          <span>Strategieën &amp; Kandidaten</span>
-          <span id="activeVerBadge" class="badge badge-active">-</span>
-        </div>
-        <div id="strategiesBox" class="table-wrap">Laden...</div>
+      <div class="kpi-card">
+        <div class="kpi-label">Marktbreedte (4H)</div>
+        <div class="kpi-val" id="kpi-breadth">0.0%</div>
+        <div class="kpi-sub" id="kpi-breadth-sub">0/0 markten in uptrend</div>
       </div>
-
-      <div class="card">
-        <div class="section-title">
-          <span>Marktsignalen &amp; Filter-uitleg</span>
-          <input id="marketFilter" type="text" placeholder="Filter munt (bijv. BTC, SOL, KOOP)..." oninput="renderSignals()" />
-        </div>
-        <div id="signalsBox" class="table-wrap">Laden...</div>
+      <div class="kpi-card">
+        <div class="kpi-label">Nieuws &amp; Scanner</div>
+        <div class="kpi-val" id="kpi-news">0 berichten</div>
+        <div class="kpi-sub" id="kpi-scanner">Scanner: -</div>
       </div>
-    </div>
-  </div>
-
-  <div id="paneLab" class="tab-pane">
-    <div class="grid-2">
-      <div class="card">
-        <div class="section-title">
-          <span>Toernooi (3 Tech-bots + 2 Nieuws-bots)</span>
-          <span class="muted">Dagkoploper krijgt 🎂</span>
-        </div>
-        <div id="tournamentBox">Laden...</div>
-      </div>
-
-      <div class="card">
-        <div class="section-title">
-          <span>Invloedssferen — Risico &amp; Baten (14d meting)</span>
-          <span id="sentBadge" class="badge">-</span>
-        </div>
-        <div id="spheresBox">Laden...</div>
-        <div id="sentimentBox" style="margin-top: 12px;"></div>
-      </div>
-    </div>
-
-    <div class="card" style="margin-bottom: 18px;">
-      <div class="section-title">
-        <span>Live Nieuwsradar (CoinDesk, Cointelegraph, Decrypt, CryptoSlate)</span>
-        <span id="newsRiskBadge" class="badge">Laden...</span>
-      </div>
-      <div id="newsFeedBox" class="table-wrap">Laden...</div>
     </div>
 
     <div class="card">
-      <div class="section-title">
-        <span>Engine &amp; Bot Logs</span>
-        <span id="lastScanLabel" class="muted"></span>
+      <div class="card-hdr">
+        <span>Nieuwsradar &amp; Scanner Status</span>
+        <span class="muted" id="last-scan-ts">-</span>
       </div>
-      <pre id="logsBox">Laden...</pre>
+      <div style="display:flex;flex-wrap:wrap;gap:16px;font-size:12px;">
+        <div>Nieuws-risico munten: <strong id="detail-risk">-</strong></div>
+        <div>Macro risk-off: <strong id="detail-macro">-</strong></div>
+        <div>Regimes: <strong id="detail-regimes">-</strong></div>
+        <div>Advies: <span class="muted" id="detail-stance">-</span></div>
+      </div>
     </div>
-  </div>
 
-  <div id="paneFactory" class="tab-pane">
+    <div class="card">
+      <div class="card-hdr">
+        <span>Actuele Meldingen</span>
+        <span class="muted" id="alerts-count">0 meldingen</span>
+      </div>
+      <div id="alerts-list"><span class="muted">Geen actieve meldingen.</span></div>
+    </div>
+
     <div class="grid-2">
       <div class="card">
-        <div class="section-title">
-          <span>Idea Factory (Combinaties &amp; Out-of-Sample Test)</span>
-          <div style="display:flex;gap:8px;">
-            <button class="success" onclick="runIdeaFactory(120)">Test 120 combinaties</button>
-            <button class="secondary" onclick="runIdeaFactory(250)">250 test</button>
-          </div>
+        <div class="card-hdr">
+          <span>Open Posities</span>
+          <span class="pill" id="open-count">0</span>
         </div>
-        <div id="factorySummaryBox" style="margin-bottom:10px;">Laden...</div>
-        <div id="factoryTopBox" class="table-wrap">Laden...</div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Markt</th>
+                <th>Entry / Nu</th>
+                <th>Stop</th>
+                <th>Ongerealiseerd</th>
+                <th>Actie</th>
+              </tr>
+            </thead>
+            <tbody id="open-tbody"></tbody>
+          </table>
+        </div>
       </div>
 
       <div class="card">
-        <div class="section-title">
-          <span>Verbeter-log voor Bottie &amp; Zelfdiagnose</span>
-          <button class="secondary" onclick="copyImprovementReport()">Kopieer Verbeter-log</button>
+        <div class="card-hdr">
+          <span>Laatste Gesloten Trades</span>
+          <span id="closed-pnl-badge" class="pill">€0.00</span>
         </div>
-        <div id="improvementInsightsBox" style="margin-bottom:10px;">Laden...</div>
-        <pre id="improvementReportBox">Laden...</pre>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Markt</th>
+                <th>Resultaat</th>
+                <th>Reden</th>
+                <th>Gesloten</th>
+              </tr>
+            </thead>
+            <tbody id="closed-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-hdr">
+          <span>Strategieën &amp; Kandidaten</span>
+          <span class="pill info" id="active-strat-badge">-</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Versie</th>
+                <th>Status</th>
+                <th>Bron</th>
+                <th>Backtest / Poort</th>
+                <th>Actie</th>
+              </tr>
+            </thead>
+            <tbody id="strat-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <span>Marktsignalen &amp; Filter-uitleg</span>
+          <input id="signal-filter" type="text" placeholder="Filter munt (bijv. BTC, SOL)..." oninput="renderSignals()" style="width:190px;" />
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Markt &amp; Reden</th>
+                <th>Prijs</th>
+                <th>Regime</th>
+                <th>RSI</th>
+                <th>ADX</th>
+                <th>Signaal</th>
+                <th>Koop</th>
+              </tr>
+            </thead>
+            <tbody id="signals-tbody"></tbody>
+          </table>
+        </div>
       </div>
     </div>
   </div>
 
-  <script>
-    let latestData = null;
-    let seenAlertKeys = new Set();
-    let activeKpiKey = null;
+  <!-- TAB 2: NIEUWS & 5 BOTS -->
+  <div id="tab-news" class="tab-pane">
+    <div class="card">
+      <div class="card-hdr"><span>5-Bot Toernooi (Virtuele Strijd)</span></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Bot</th>
+              <th>Type</th>
+              <th>Equity</th>
+              <th>Dag %</th>
+              <th>Trades (Wins)</th>
+              <th>Open posities</th>
+              <th>Taartdagen</th>
+            </tr>
+          </thead>
+          <tbody id="tournament-tbody"></tbody>
+        </table>
+      </div>
+    </div>
 
-    function toggleMetaDrawer() {
-      const drawer = document.getElementById('metaDrawer');
-      const chev = document.getElementById('metaChevron');
-      const isOpen = drawer.classList.toggle('open');
-      chev.classList.toggle('open', isOpen);
-      localStorage.setItem('metaDrawerOpen', isOpen ? '1' : '0');
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-hdr"><span>Invloedssferen (6u sentiment &amp; 14d studie)</span></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Sfeer</th>
+                <th>Actief (6u)</th>
+                <th>Sentiment</th>
+                <th>1u Hit-rate</th>
+                <th>Gem. 1u %</th>
+              </tr>
+            </thead>
+            <tbody id="spheres-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr"><span>Laatste Nieuwsberichten</span></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Bron / Sfeer</th>
+                <th>Munt</th>
+                <th>Sent.</th>
+                <th>Titel</th>
+              </tr>
+            </thead>
+            <tbody id="news-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 3: IDEA FACTORY & VERBETER-LOG -->
+  <div id="tab-factory" class="tab-pane">
+    <div class="card">
+      <div class="card-hdr">
+        <span>Idea Factory &amp; Validatiepoort</span>
+        <div class="bar-group">
+          <input id="factory-iters" type="number" value="120" min="20" max="400" style="width:85px;" />
+          <button class="btn-primary" onclick="runFactory()">Start Idea Factory</button>
+          <button onclick="switchBestCandidate()">Schakel naar beste poort-kandidaat</button>
+        </div>
+      </div>
+      <div id="factory-summary" class="muted" style="margin-bottom:10px;">-</div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Archetype</th>
+              <th>Score</th>
+              <th>Zoek-OOS %</th>
+              <th>Winrate</th>
+              <th>Max DD</th>
+              <th>Trades</th>
+              <th>Poort</th>
+            </tr>
+          </thead>
+          <tbody id="factory-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-hdr">
+          <span>Verbeter-log &amp; Diagnose</span>
+          <button class="btn-sm" onclick="copyReport()">Kopieer log</button>
+        </div>
+        <pre class="logbox" id="improvement-text">Laden...</pre>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr"><span>Systeemlog</span></div>
+        <pre class="logbox" id="system-log">Laden...</pre>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+  let lastData = null;
+
+  function showToast(msg, isErr = false) {
+    const el = document.getElementById("toast");
+    el.textContent = msg;
+    el.style.borderColor = isErr ? "#ef4444" : "#10b981";
+    el.style.display = "block";
+    clearTimeout(window._toastTimer);
+    window._toastTimer = setTimeout(() => { el.style.display = "none"; }, 4200);
+  }
+
+  function getStoredKey() {
+    return localStorage.getItem("bitvavo_api_key") || "";
+  }
+
+  function authHeaders(extra = {}) {
+    const h = { ...extra };
+    const key = getStoredKey();
+    if (key) h["X-API-Key"] = key;
+    return h;
+  }
+
+  async function apiFetch(url, options = {}) {
+    const opts = {
+      credentials: "same-origin",
+      ...options,
+      headers: authHeaders(options.headers || {}),
+    };
+    const res = await fetch(url, opts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || `Fout ${res.status}`);
     }
+    return data;
+  }
 
-    function toggleKpiDetail(key) {
-      activeKpiKey = (activeKpiKey === key) ? null : key;
-      if (latestData) renderKpiSection(latestData);
-    }
-
-    function switchTab(name) {
-      document.getElementById('tabBtnCockpit').classList.toggle('active', name === 'cockpit');
-      document.getElementById('tabBtnLab').classList.toggle('active', name === 'lab');
-      document.getElementById('tabBtnFactory').classList.toggle('active', name === 'factory');
-      document.getElementById('paneCockpit').classList.toggle('active', name === 'cockpit');
-      document.getElementById('paneLab').classList.toggle('active', name === 'lab');
-      document.getElementById('paneFactory').classList.toggle('active', name === 'factory');
-      localStorage.setItem('activeTab', name);
-    }
-
-    function setToast(msg) {
-      document.getElementById('toast').textContent = msg || '';
-      if (msg) setTimeout(() => { if (document.getElementById('toast').textContent === msg) document.getElementById('toast').textContent = ''; }, 4000);
-    }
-
-    function fmtPct(v) {
-      if (v === null || v === undefined) return '<span class="muted">-</span>';
-      const n = Number(v || 0);
-      const cls = n > 0 ? 'pos' : (n < 0 ? 'neg' : '');
-      return `<span class="${cls}">${n >= 0 ? '+' : ''}${n.toFixed(2)}%</span>`;
-    }
-
-    function fmtEur(v) {
-      const n = Number(v || 0);
-      const cls = n > 0 ? 'pos' : (n < 0 ? 'neg' : '');
-      return `<span class="${cls}">${n >= 0 ? '+' : ''}€${n.toFixed(2)}</span>`;
-    }
-
-    function triggerBrowserNotify(title, body) {
-      if (!('Notification' in window)) return;
-      if (Notification.permission === 'granted') {
-        new Notification(title, { body });
-      } else if (Notification.permission === 'default') {
-        Notification.requestPermission().then(perm => {
-          if (perm === 'granted') new Notification(title, { body });
-        }).catch(() => {});
+  async function checkAuthStatus() {
+    try {
+      const st = await apiFetch("/api/auth/status");
+      const badge = document.getElementById("auth-badge");
+      const logoutBtn = document.getElementById("btn-logout");
+      if (st.authenticated) {
+        badge.className = "pill ok";
+        badge.textContent = (st.password_required || st.api_token_required) ? "Ingelogd" : "Open (geen wachtwoord)";
+        logoutBtn.style.display = (st.password_required || st.api_token_required) ? "inline-block" : "none";
+      } else {
+        badge.className = "pill bad";
+        badge.textContent = "Niet ingelogd (acties vergrendeld)";
+        logoutBtn.style.display = "none";
       }
+    } catch (e) {
+      console.error(e);
     }
+  }
 
-    async function refreshStatus() {
-      const r = await fetch('/api/status?_=' + Date.now());
-      const d = await r.json();
-      latestData = d;
-      const openMarkets = new Set((d.open_trades || []).map(t => t.market));
-      const alerts = (d.alerts || []).filter(a => !(a.kind === 'sell_now' && a.market && !openMarkets.has(a.market)));
-      alerts.slice(0, 3).forEach(a => {
-        const k = `${a.ts}|${a.title}`;
-        if (!seenAlertKeys.has(k)) {
-          seenAlertKeys.add(k);
-          if (seenAlertKeys.size > 1 && (a.kind === 'sell_now' || a.kind === 'buy' || a.kind === 'news_risk')) {
-            triggerBrowserNotify(a.title, a.message);
-          }
-        }
+  async function doLogin() {
+    const input = document.getElementById("auth-input");
+    const val = (input.value || "").trim();
+    if (!val) {
+      showToast("Vul eerst je wachtwoord of API-key in", true);
+      return;
+    }
+    try {
+      await apiFetch("/api/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-API-Key": val },
+        body: JSON.stringify({ password: val, api_key: val }),
       });
-      renderAll({ ...d, alerts });
+      localStorage.setItem("bitvavo_api_key", val);
+      input.value = "";
+      showToast("Succesvol ingelogd");
+      await checkAuthStatus();
+      await refreshAll();
+    } catch (e) {
+      showToast(e.message, true);
     }
+  }
 
-    function renderMetaDrawer(d) {
-      const p = d.active_params || {};
-      const paramRows = Object.entries(p)
-        .filter(([k]) => k !== 'engine')
-        .map(([k, v]) => `<div class="meta-kv"><span class="muted">${k}</span><strong>${v}</strong></div>`)
-        .join('');
-      const excludedText = (d.excluded && d.excluded.length) ? d.excluded.join(', ') : 'geen';
+  async function doLogout() {
+    localStorage.removeItem("bitvavo_api_key");
+    try {
+      await apiFetch("/api/logout", { method: "POST" });
+    } catch (_) {}
+    showToast("Uitgelogd");
+    await checkAuthStatus();
+  }
 
-      document.getElementById('metaDrawerContent').innerHTML = `
-        <div>
-          <div class="meta-box-title">Actieve Strategie (v${d.active_version} · ${d.engine})</div>
-          ${paramRows || '<div class="muted">Geen parameters</div>'}
-        </div>
-        <div>
-          <div class="meta-box-title">Risico &amp; Limieten</div>
-          <div class="meta-kv"><span class="muted">Handelsmodus</span><strong>${d.mode || '-'}</strong></div>
-          <div class="meta-kv"><span class="muted">Startkapitaal</span><strong>€${Number(d.start_capital || 0).toFixed(2)}</strong></div>
-          <div class="meta-kv"><span class="muted">Max dagverlies</span><strong>${Number(d.max_daily_loss_pct || 0).toFixed(1)}%</strong></div>
-          <div class="meta-kv"><span class="muted">Daglimiet geraakt</span><strong>${d.halted ? 'Ja (gepauzeerd)' : 'Nee'}</strong></div>
-          <div class="meta-kv"><span class="muted">Uitgesloten markten</span><strong>${excludedText}</strong></div>
-        </div>
-        <div>
-          <div class="meta-box-title">Koppelingen &amp; Scanner</div>
-          <div class="meta-kv"><span class="muted">Markten in scan</span><strong>${(d.markets || []).length} EUR-markten</strong></div>
-          <div class="meta-kv"><span class="muted">Gemini AI</span><strong>${d.gemini_configured ? 'Actief' : 'Niet ingesteld'}</strong></div>
-          <div class="meta-kv"><span class="muted">Telefoonpush (ntfy)</span><strong>${d.push_enabled ? (d.ntfy_topic || 'Actief') : 'Uit'}</strong></div>
-          <div class="meta-kv"><span class="muted">Laatste scan</span><strong>${d.last_scan || 'Nog niet gescand'}</strong></div>
-        </div>
-      `;
+  function switchTab(name, btn) {
+    document.querySelectorAll(".tab-pane").forEach(p => p.classList.remove("active"));
+    document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+    document.getElementById("tab-" + name).classList.add("active");
+    if (btn) btn.classList.add("active");
+  }
+
+  function fmtEur(v) {
+    const n = Number(v || 0);
+    return "€" + n.toFixed(2);
+  }
+
+  function fmtPx(v) {
+    const n = Number(v || 0);
+    if (n >= 100) return "€" + n.toFixed(2);
+    if (n >= 1) return "€" + n.toFixed(4);
+    return "€" + n.toFixed(6);
+  }
+
+  async function doManualBuy(marketArg) {
+    const market = (marketArg || document.getElementById("buy-market").value || "").trim().toUpperCase();
+    if (!market) {
+      showToast("Vul een markt in, zoals BTC-EUR", true);
+      return;
     }
-
-    function renderKpiSection(d) {
-      const sent = d.sentiment || {};
-      const news = d.news || {};
-      const eq = Number(d.equity || 0);
-      const cash = Number(d.cash || 0);
-      const startCap = Number(d.start_capital || 0);
-      const posVal = Math.max(0, eq - cash);
-      const totalEur = eq - startCap;
-
-      const cards = [
-        { key: 'equity', label: 'EQUITY / CASH', val: `€${eq.toFixed(2)}`, sub: `Cash: €${cash.toFixed(2)} (start €${startCap.toFixed(0)})` },
-        { key: 'today', label: 'VANDAAG', val: fmtPct(d.pnl_today_pct), sub: `Totaal: ${fmtPct(d.pnl_total_pct)}` },
-        { key: 'fng', label: 'FEAR & GREED', val: `${sent.fng_score ?? '-'} <span class="muted">(${sent.fng_label ?? '-'})</span>`, sub: `24u delta: ${Number(sent.fng_delta || 0) >= 0 ? '+' : ''}${sent.fng_delta ?? 0}` },
-        { key: 'breadth', label: 'MARKTBREEDTE (4H)', val: `${Number(sent.breadth_pct || 0).toFixed(1)}%`, sub: `${sent.uptrend_count ?? 0}/${sent.scanned_count ?? 0} markten in uptrend` },
-        { key: 'news', label: 'NIEUWS & SCANNER', val: `${(news.items || []).length} berichten`, sub: d.is_scanning ? ('Scan bezig ' + (d.scan_progress || '')) : ((d.markets || []).length + ' EUR-markten') },
-      ];
-
-      document.getElementById('kpis').innerHTML = cards.map(c => {
-        const isSel = activeKpiKey === c.key;
-        return `
-          <div class="card kpi-card ${isSel ? 'active' : ''}" onclick="toggleKpiDetail('${c.key}')" title="Klik voor details">
-            <div class="kpi-top">
-              <div class="kpi-label">${c.label}</div>
-              <div class="kpi-hint">${isSel ? '▼ sluit' : '▶ details'}</div>
-            </div>
-            <div class="kpi-val">${c.val}</div>
-            <div class="kpi-sub">${c.sub}</div>
-          </div>
-        `;
-      }).join('');
-
-      const drawer = document.getElementById('kpiDrawer');
-      if (!activeKpiKey) {
-        drawer.classList.remove('open');
-        drawer.innerHTML = '';
-        return;
-      }
-
-      let detailHtml = '';
-      if (activeKpiKey === 'equity') {
-        detailHtml = `
-          <div class="section-title"><span>Details: Equity &amp; Kapitaal</span><button class="secondary" style="padding:4px 10px;font-size:12px;" onclick="toggleKpiDetail('equity')">Sluit</button></div>
-          <div class="meta-grid">
-            <div>
-              <div class="meta-kv"><span class="muted">Totale Equity</span><strong>€${eq.toFixed(2)}</strong></div>
-              <div class="meta-kv"><span class="muted">Beschikbare Cash</span><strong>€${cash.toFixed(2)}</strong></div>
-              <div class="meta-kv"><span class="muted">Waarde in Open Posities</span><strong>€${posVal.toFixed(2)}</strong></div>
-            </div>
-            <div>
-              <div class="meta-kv"><span class="muted">Startkapitaal</span><strong>€${startCap.toFixed(2)}</strong></div>
-              <div class="meta-kv"><span class="muted">Netto resultaat (€)</span><strong>${fmtEur(totalEur)}</strong></div>
-              <div class="meta-kv"><span class="muted">Netto resultaat (%)</span><strong>${fmtPct(d.pnl_total_pct)}</strong></div>
-            </div>
-          </div>
-        `;
-      } else if (activeKpiKey === 'today') {
-        detailHtml = `
-          <div class="section-title"><span>Details: Dag- &amp; Totaalprestatie</span><button class="secondary" style="padding:4px 10px;font-size:12px;" onclick="toggleKpiDetail('today')">Sluit</button></div>
-          <div class="meta-grid">
-            <div>
-              <div class="meta-kv"><span class="muted">Resultaat vandaag</span><strong>${fmtPct(d.pnl_today_pct)}</strong></div>
-              <div class="meta-kv"><span class="muted">Totaalresultaat</span><strong>${fmtPct(d.pnl_total_pct)}</strong></div>
-              <div class="meta-kv"><span class="muted">Gerealiseerd gesloten trades</span><strong>${fmtEur(d.closed_pnl_eur || 0)}</strong></div>
-            </div>
-            <div>
-              <div class="meta-kv"><span class="muted">Max dagverlieslimiet</span><strong>-${Number(d.max_daily_loss_pct || 0).toFixed(1)}%</strong></div>
-              <div class="meta-kv"><span class="muted">Handelsstatus</span><strong>${d.halted ? 'Gepauzeerd (daglimiet)' : 'Actief'}</strong></div>
-              <div class="meta-kv"><span class="muted">Open posities</span><strong>${(d.open_trades || []).length}</strong></div>
-            </div>
-          </div>
-        `;
-      } else if (activeKpiKey === 'fng') {
-        detailHtml = `
-          <div class="section-title"><span>Details: Fear &amp; Greed Index</span><button class="secondary" style="padding:4px 10px;font-size:12px;" onclick="toggleKpiDetail('fng')">Sluit</button></div>
-          <div class="meta-grid">
-            <div>
-              <div class="meta-kv"><span class="muted">Score &amp; Label</span><strong>${sent.fng_score ?? '-'} (${sent.fng_label ?? '-'})</strong></div>
-              <div class="meta-kv"><span class="muted">24u verandering</span><strong>${Number(sent.fng_delta || 0) >= 0 ? '+' : ''}${sent.fng_delta ?? 0}</strong></div>
-              <div class="meta-kv"><span class="muted">Trailing-stop factor</span><strong>${Number(sent.trail_mult || 1).toFixed(2)}x</strong></div>
-            </div>
-            <div>
-              <div class="meta-kv"><span class="muted">RSI-exit aanpassing</span><strong>${Number(sent.rsi_exit_shift || 0) >= 0 ? '+' : ''}${Number(sent.rsi_exit_shift || 0).toFixed(1)}</strong></div>
-              <div class="meta-kv"><span class="muted">Actieve houding</span><strong>${sent.stance || '-'}</strong></div>
-            </div>
-          </div>
-        `;
-      } else if (activeKpiKey === 'breadth') {
-        detailHtml = `
-          <div class="section-title"><span>Details: Marktbreedte &amp; Regimes (4H / 15m)</span><button class="secondary" style="padding:4px 10px;font-size:12px;" onclick="toggleKpiDetail('breadth')">Sluit</button></div>
-          <div class="meta-grid">
-            <div>
-              <div class="meta-kv"><span class="muted">Marktbreedte (4H &gt; EMA50)</span><strong>${Number(sent.breadth_pct || 0).toFixed(1)}%</strong></div>
-              <div class="meta-kv"><span class="muted">Markten in 4H-uptrend</span><strong>${sent.uptrend_count ?? 0} / ${sent.scanned_count ?? 0}</strong></div>
-            </div>
-            <div>
-              <div class="meta-kv"><span class="muted">TREND-regimes</span><strong>${sent.trend_count ?? 0}</strong></div>
-              <div class="meta-kv"><span class="muted">RANGE-regimes</span><strong>${sent.range_count ?? 0}</strong></div>
-            </div>
-          </div>
-        `;
-      } else if (activeKpiKey === 'news') {
-        const risks = news.coin_risk || [];
-        detailHtml = `
-          <div class="section-title"><span>Details: Nieuwsradar &amp; Scanner</span><button class="secondary" style="padding:4px 10px;font-size:12px;" onclick="toggleKpiDetail('news')">Sluit</button></div>
-          <div class="meta-grid">
-            <div>
-              <div class="meta-kv"><span class="muted">Opgeslagen nieuwsberichten</span><strong>${(news.items || []).length}</strong></div>
-              <div class="meta-kv"><span class="muted">Nieuws-risico munten</span><strong>${risks.length ? risks.join(', ') : 'Geen'}</strong></div>
-              <div class="meta-kv"><span class="muted">Macro risk-off</span><strong>${news.macro_risk_off ? 'Ja' : 'Nee'}</strong></div>
-            </div>
-            <div>
-              <div class="meta-kv"><span class="muted">Gescande EUR-markten</span><strong>${(d.markets || []).length}</strong></div>
-              <div class="meta-kv"><span class="muted">Scanner status</span><strong>${d.is_scanning ? ('Bezig (' + (d.scan_progress || '') + ')') : 'In rust / gereed'}</strong></div>
-              <div class="meta-kv"><span class="muted">Laatste scan</span><strong>${d.last_scan || 'Nog niet gescand'}</strong></div>
-            </div>
-          </div>
-        `;
-      }
-
-      drawer.innerHTML = detailHtml;
-      drawer.classList.add('open');
-    }
-
-    function renderAll(d) {
-      const sent = d.sentiment || {};
-      const news = d.news || {};
-      document.getElementById('metaSub').textContent =
-        `Mode: ${d.mode} · Engine: ${d.engine} · Actieve strategie: v${d.active_version}` +
-        (d.halted ? ' · DAGLIMIET ACTIEF (GEPAUZEERD)' : '');
-      renderMetaDrawer(d);
-      renderKpiSection(d);
-
-      renderAlerts(d.alerts || [], Boolean(d.push_enabled), d.ntfy_topic || '');
-      renderTournament(d.tournament || []);
-      renderSpheres(news);
-      renderSentiment(sent);
-      renderNewsFeed(news);
-      renderOpenTrades(d.open_trades || []);
-      renderClosedTrades(d.closed_trades || [], d.closed_pnl_eur || 0);
-      renderStrategies(d.strategies || [], d.active_version);
-      renderSignals();
-      renderIdeaFactory(d.idea_factory || {});
-      renderImprovementReport(d.improvement_report || {});
-
-      document.getElementById('lastScanLabel').textContent = d.last_scan ? ('Laatste scan: ' + d.last_scan) : '';
-      document.getElementById('logsBox').textContent = (d.log || []).slice(-35).join('\n') || 'Geen logs';
-    }
-
-    function renderIdeaFactory(f) {
-      const top = f.top_5 || [];
-      const archs = (f.archetypes || []).join(' · ') || '-';
-      document.getElementById('factorySummaryBox').innerHTML = `
-        <div class="meta-kv"><span class="muted">Totaal combinaties getest</span><strong>${f.total_tested ?? 0}</strong></div>
-        <div class="meta-kv"><span class="muted">Laatste run</span><strong>${f.last_run || 'Nog niet gedraaid'}</strong></div>
-        <div class="meta-kv"><span class="muted">Archetypen</span><strong>${archs}</strong></div>
-      `;
-      if (!top.length) {
-        document.getElementById('factoryTopBox').innerHTML = '<div class="muted">Klik op "Test 120 combinaties" om de Idea Factory te starten.</div>';
-        return;
-      }
-      const rows = top.map((r, idx) => `
-        <tr>
-          <td><strong>#${idx + 1} ${r.archetype}</strong><br><span class="muted">${r.id} · ${r.robust ? 'Robuust OOS' : 'Let op sample/DD'}</span></td>
-          <td>${fmtPct(r.oos_pnl_pct)}<br><span class="muted">IS ${Number(r.ins_pnl_pct || 0).toFixed(1)}%</span></td>
-          <td>${Number(r.oos_win_rate || 0).toFixed(1)}%<br><span class="muted">${r.oos_trades ?? 0} trades</span></td>
-          <td>${fmtPct(r.oos_dd_pct)}</td>
-          <td><strong>${Number(r.score || 0).toFixed(2)}</strong></td>
-        </tr>
-      `).join('');
-      document.getElementById('factoryTopBox').innerHTML = `
-        <table>
-          <thead><tr><th>Idee / Setup</th><th>OOS Rendement</th><th>Win / Trades</th><th>OOS Max DD</th><th>Score</th></tr></thead>
-          <tbody>${rows}</tbody>
-        </table>
-      `;
-    }
-
-    function renderImprovementReport(repObj) {
-      const rep = repObj.report || {};
-      const items = rep.actionable_improvements || [];
-      document.getElementById('improvementInsightsBox').innerHTML = items.length
-        ? items.map(x => `<div class="alert-item" style="margin-bottom:6px;"><div>${x}</div></div>`).join('')
-        : '<div class="muted">Nog geen diagnosepunten.</div>';
-      document.getElementById('improvementReportBox').textContent = repObj.text || 'Geen rapport beschikbaar.';
-    }
-
-    async function copyImprovementReport() {
-      const txt = (latestData && latestData.improvement_report && latestData.improvement_report.text) || '';
-      if (!txt) return;
-      try {
-        await navigator.clipboard.writeText(txt);
-        setToast('Verbeter-log gekopieerd naar klembord');
-      } catch (_) {
-        setToast('Selecteer de tekst hieronder om te kopiëren');
-      }
-    }
-
-    async function runIdeaFactory(iterations) {
-      setToast(`Idea Factory test ${iterations} combinaties...`);
-      const r = await fetch('/api/factory/run', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ iterations, promote_best: true }),
-      });
-      const j = await r.json().catch(() => ({}));
-      setToast(r.ok ? `Klaar: ${iterations} combinaties getest` : `Fout: ${j.detail || 'mislukt'}`);
-      refreshStatus();
-    }
-
-    function renderAlerts(alerts, pushEnabled, topic) {
-      const badge = document.getElementById('pushStatusBadge');
-      badge.textContent = pushEnabled ? `Telefoonpush actief (${topic})` : 'App-meldingen actief (ntfy optioneel)';
-      if (!alerts.length) {
-        document.getElementById('alertsBox').innerHTML = '<div class="muted">Geen openstaande verkoop- of koopmeldingen op dit moment.</div>';
-        return;
-      }
-      document.getElementById('alertsBox').innerHTML = alerts.slice(0, 6).map(a => {
-        const cls = (a.kind === 'sell_now' || a.kind === 'news_risk') ? 'alert-item alert-sell-now' : (a.kind === 'buy' ? 'alert-item alert-buy' : 'alert-item');
-        const act = a.kind === 'sell_now' && a.market
-          ? `<button class="danger" onclick="manualSell('${a.market}')">Verkoop nu</button>`
-          : '';
-        return `
-          <div class="${cls}">
-            <div>
-              <strong>${a.title}</strong> <span class="muted">(${(a.ts || '').replace('T', ' ').slice(11, 19)})</span>
-              <div style="margin-top:2px;">${a.message}</div>
-            </div>
-            ${act}
-          </div>
-        `;
-      }).join('');
-    }
-
-    function renderTournament(rows) {
-      if (!rows.length) {
-        document.getElementById('tournamentBox').innerHTML = '<div class="muted">Nog geen toernooi-standen beschikbaar.</div>';
-        return;
-      }
-      const body = rows.map((b, i) => {
-        let coins = 'geen open munten';
-        if (b.open_details && b.open_details.length) {
-          coins = b.open_details.map(d => {
-            const cls = d.pnl_eur > 0 ? 'pos' : (d.pnl_eur < 0 ? 'neg' : '');
-            const sign = d.pnl_eur >= 0 ? '+' : '';
-            return `${d.market} (<span class="${cls}">${sign}€${Number(d.pnl_eur).toFixed(2)}</span>)`;
-          }).join(' · ');
-        } else if (b.open_markets && b.open_markets.length) {
-          coins = b.open_markets.join(', ');
-        }
-        const tag = b.kind === 'news_guard' ? '<span class="badge badge-cand">Nieuws-filter</span>'
-                  : (b.kind === 'news_surfer' ? '<span class="badge badge-active">Nieuws-impuls</span>' : '');
-        return `
-          <tr>
-            <td>
-              <strong>#${i + 1} ${b.has_cake ? '🎂' : ''} ${b.name}</strong> ${tag}
-              <div class="coin-list">${coins}</div>
-            </td>
-            <td>€${Number(b.equity || 0).toFixed(2)}</td>
-            <td>${fmtPct(b.day_pnl_pct)}</td>
-            <td>${b.open_count ?? 0}</td>
-            <td>${b.wins ?? 0}/${b.closed_trades ?? 0}</td>
-            <td>${b.cake_days ?? 0} 🎂</td>
-          </tr>
-        `;
-      }).join('');
-      document.getElementById('tournamentBox').innerHTML = `
-        <table>
-          <thead><tr><th>Bot &amp; Munten</th><th>Equity</th><th>Vandaag</th><th>Open</th><th>W/T</th><th>Taarten</th></tr></thead>
-          <tbody>${body}</tbody>
-        </table>
-      `;
-    }
-
-    function renderSpheres(news) {
-      const spheres = news.spheres || [];
-      if (!spheres.length) {
-        document.getElementById('spheresBox').innerHTML = '<div class="muted">Nog geen sfeerdata.</div>';
-        return;
-      }
-      const body = spheres.map(s => {
-        const sc = Number(s.sentiment_6h || 0);
-        const scCls = sc > 0 ? 'pos' : (sc < 0 ? 'neg' : '');
-        const hit = s.hit_rate_1h !== null && s.hit_rate_1h !== undefined ? `${s.hit_rate_1h}% (${s.measured_1h})` : 'meten...';
-        return `
-          <tr>
-            <td><strong>${s.sphere}</strong><br><span class="muted">${s.active_count} berichten (6u)</span></td>
-            <td><span class="${scCls}">${sc >= 0 ? '+' : ''}${sc.toFixed(2)}</span></td>
-            <td>${hit}</td>
-            <td>${fmtPct(s.avg_move_1h_pct)}</td>
-            <td>${fmtPct(s.worst_move_1h_pct)}</td>
-          </tr>
-        `;
-      }).join('');
-      document.getElementById('spheresBox').innerHTML = `
-        <table>
-          <thead><tr><th>Invloedssfeer</th><th>Sent. 6u</th><th>Hit-rate 1u</th><th>Gem. 1u</th><th>Max Risico 1u</th></tr></thead>
-          <tbody>${body}</tbody>
-        </table>
-      `;
-    }
-
-    function renderSentiment(sent) {
-      document.getElementById('sentBadge').textContent = `${sent.fng_label || 'Neutral'} (${sent.fng_score ?? '-'})`;
-      document.getElementById('sentimentBox').innerHTML = `
-        <div style="margin-bottom:6px;"><strong>Houding:</strong> ${sent.stance || '-'}</div>
-        <div class="muted">
-          Regimes in laatste scan: <strong>${sent.trend_count ?? 0}</strong> TREND ·
-          <strong>${sent.range_count ?? 0}</strong> RANGE ·
-          Trail-factor: <strong>${Number(sent.trail_mult || 1).toFixed(2)}x</strong> ·
-          RSI-exit shift: <strong>${Number(sent.rsi_exit_shift || 0) >= 0 ? '+' : ''}${Number(sent.rsi_exit_shift || 0).toFixed(1)}</strong>
-        </div>
-      `;
-    }
-
-    function renderNewsFeed(news) {
-      const items = news.items || [];
-      const risks = news.coin_risk || [];
-      const badge = document.getElementById('newsRiskBadge');
-      badge.textContent = risks.length ? `Risico-alert: ${risks.join(', ')}` : 'Geen actieve nieuws-blokkade';
-      badge.className = risks.length ? 'badge badge-neg' : 'badge badge-active';
-
-      if (!items.length) {
-        document.getElementById('newsFeedBox').innerHTML = '<div class="muted">Nog geen nieuwsberichten opgehaald. Klik op "Nieuws verversen".</div>';
-        return;
-      }
-      const body = items.slice(0, 20).map(it => {
-        const s = Number(it.sentiment || 0);
-        const sBadge = s > 0
-          ? `<span class="badge badge-active">+${s} Positief</span>`
-          : (s < 0 ? `<span class="badge badge-neg">${s} Negatief</span>` : '<span class="badge">0 Neutraal</span>');
-        const titleHtml = it.link
-          ? `<a class="news-link" href="${it.link}" target="_blank" rel="noopener">${it.title}</a>`
-          : it.title;
-        return `
-          <tr>
-            <td><span class="badge">${it.sphere}</span><br><span class="muted">${it.source}</span></td>
-            <td>${titleHtml}</td>
-            <td><strong>${it.market}</strong></td>
-            <td>${sBadge}</td>
-            <td>${fmtPct(it.ret_1h)}</td>
-          </tr>
-        `;
-      }).join('');
-      document.getElementById('newsFeedBox').innerHTML = `
-        <table>
-          <thead><tr><th>Sfeer &amp; Bron</th><th>Kop</th><th>Munt</th><th>Score</th><th>Reactie 1u</th></tr></thead>
-          <tbody>${body}</tbody>
-        </table>
-      `;
-    }
-
-    function renderOpenTrades(trades) {
-      document.getElementById('openCount').textContent = String(trades.length);
-      if (!trades.length) {
-        document.getElementById('openTradesBox').innerHTML = '<div class="muted">Geen open posities.</div>';
-        return;
-      }
-      const sigs = (latestData && latestData.signals) || {};
-      const body = trades.map(t => {
-        const cur = (sigs[t.market] && sigs[t.market].price) || t.entry_price;
-        const pnl = (cur - t.entry_price) * t.qty;
-        const sellBadge = t.sell_now
-          ? `<div class="badge-sell-now">VERKOOP NU · ${t.sell_reason || 'signaal'}</div>`
-          : '';
-        return `
-          <tr>
-            <td><strong>${t.market}</strong><br><span class="muted">${t.regime || ''}</span>${sellBadge}</td>
-            <td>€${Number(t.entry_price).toFixed(4)}<br><span class="muted">nu €${Number(cur).toFixed(4)}</span></td>
-            <td>€${Number(t.stop_price || t.stop || 0).toFixed(4)}</td>
-            <td>${fmtEur(pnl)}</td>
-            <td><button class="danger" onclick="manualSell('${t.market}')">${t.sell_now ? 'Verkoop nu' : 'Sluit'}</button></td>
-          </tr>
-        `;
-      }).join('');
-      document.getElementById('openTradesBox').innerHTML = `
-        <table>
-          <thead><tr><th>Markt</th><th>Entry / Nu</th><th>Stop</th><th>Ongerealiseerd</th><th>Actie</th></tr></thead>
-          <tbody>${body}</tbody>
-        </table>
-      `;
-    }
-
-    function renderClosedTrades(trades, totalPnl) {
-      document.getElementById('closedPnlBadge').innerHTML = fmtEur(totalPnl);
-      if (!trades.length) {
-        document.getElementById('closedTradesBox').innerHTML = '<div class="muted">Nog geen gesloten trades.</div>';
-        return;
-      }
-      const body = trades.slice(0, 12).map(t => `
-        <tr>
-          <td><strong>${t.market}</strong></td>
-          <td>${fmtEur(t.pnl_eur)}</td>
-          <td><span class="badge">${t.reason || '-'}</span></td>
-          <td class="muted">${(t.closed_at || '').replace('T', ' ').slice(0, 16)}</td>
-        </tr>
-      `).join('');
-      document.getElementById('closedTradesBox').innerHTML = `
-        <table>
-          <thead><tr><th>Markt</th><th>Resultaat</th><th>Reden</th><th>Gesloten</th></tr></thead>
-          <tbody>${body}</tbody>
-        </table>
-      `;
-    }
-
-    function renderStrategies(strats, activeVer) {
-      document.getElementById('activeVerBadge').textContent = `Actief: v${activeVer}`;
-      if (!strats.length) {
-        document.getElementById('strategiesBox').innerHTML = '<div class="muted">Geen strategieën.</div>';
-        return;
-      }
-      const body = strats.map(s => {
-        const isAct = s.status === 'active';
-        const oos = (s.backtest && s.backtest.candidate && s.backtest.candidate.out_of_sample) || null;
-        const oosTxt = oos ? `OOS ${oos.net_pnl_pct}% (${oos.trades}t)` : '-';
-        const badgeCls = isAct ? 'badge-active' : (s.status === 'candidate' ? 'badge-cand' : '');
-        const actBtn = !isAct
-          ? `<button class="success" style="padding:5px 10px;font-size:12px;" onclick="approveVer(${s.version})">Activeer</button>`
-          : '<span class="muted">Actief</span>';
-        return `
-          <tr>
-            <td><strong>v${s.version}</strong> ${s.label ? ('<span class="muted">(' + s.label + ')</span>') : ''}</td>
-            <td><span class="badge ${badgeCls}">${s.status}</span></td>
-            <td class="muted">${s.source || '-'}</td>
-            <td>${oosTxt}</td>
-            <td>${actBtn}</td>
-          </tr>
-        `;
-      }).join('');
-      document.getElementById('strategiesBox').innerHTML = `
-        <table>
-          <thead><tr><th>Versie</th><th>Status</th><th>Bron</th><th>Backtest</th><th>Actie</th></tr></thead>
-          <tbody>${body}</tbody>
-        </table>
-      `;
-    }
-
-    function renderSignals() {
-      const sigs = (latestData && latestData.signals) || {};
-      const q = (document.getElementById('marketFilter').value || '').trim().toUpperCase();
-      const entries = Object.entries(sigs)
-        .filter(([m, s]) => s && 'price' in s && (!q || m.includes(q) || (s.signal || '').toUpperCase().includes(q) || (s.regime || '').toUpperCase().includes(q) || (s.reason || '').toUpperCase().includes(q)))
-        .sort((a, b) => {
-          const aBuy = a[1].signal === 'KOOP' ? 0 : 1;
-          const bBuy = b[1].signal === 'KOOP' ? 0 : 1;
-          return aBuy - bBuy || a[0].localeCompare(b[0]);
-        });
-      if (!entries.length) {
-        document.getElementById('signalsBox').innerHTML = '<div class="muted">Geen signalen gevonden.</div>';
-        return;
-      }
-      const body = entries.slice(0, 60).map(([m, s]) => {
-        const sigHtml = s.signal === 'KOOP'
-          ? `<button class="buy-btn" onclick="manualBuy('${m}')">KOOP</button>`
-          : `<span class="badge">${s.signal || '-'}</span>`;
-        const extraInfo = [s.reason, (s.news_flag && s.news_flag !== '-') ? s.news_flag : ''].filter(Boolean).join(' · ');
-        return `
-          <tr>
-            <td><strong>${m}</strong><div class="coin-list">${extraInfo || '-'}</div></td>
-            <td>€${Number(s.price).toFixed(4)}</td>
-            <td>${s.regime || '-'}</td>
-            <td>${s.rsi ?? '-'}</td>
-            <td>${s.adx ?? '-'}</td>
-            <td>${sigHtml}</td>
-          </tr>
-        `;
-      }).join('');
-      document.getElementById('signalsBox').innerHTML = `
-        <table>
-          <thead><tr><th>Markt &amp; Reden</th><th>Prijs</th><th>Regime</th><th>RSI</th><th>ADX</th><th>Signaal</th></tr></thead>
-          <tbody>${body}</tbody>
-        </table>
-      `;
-    }
-
-    async function runScan() {
-      setToast('Scan gestart...');
-      await fetch('/api/scan', { method: 'POST' });
-      setTimeout(refreshStatus, 600);
-    }
-
-    async function refreshNews() {
-      setToast('Nieuws ophalen...');
-      await fetch('/api/news/refresh', { method: 'POST' });
-      setToast('Nieuws bijgewerkt');
-      refreshStatus();
-    }
-
-    async function manualBuy(market) {
-      setToast(`${market} kopen...`);
-      const r = await fetch('/api/buy', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+    const btn = document.getElementById("btn-buy");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/buy", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ market }),
       });
-      const j = await r.json().catch(() => ({}));
-      setToast(r.ok ? `${market} gekocht @ €${Number(j.price || 0).toFixed(4)}` : `Fout: ${j.detail || 'kopen mislukt'}`);
-      refreshStatus();
+      showToast(`Gekocht: ${res.market} @ ${fmtPx(res.price)}`);
+      await refreshAll();
+    } catch (e) {
+      showToast(e.message, true);
+    } finally {
+      if (btn) btn.disabled = false;
     }
+  }
 
-    async function proposeAi() {
-      setToast('AI-voorstel wordt gemaakt...');
-      const r = await fetch('/api/ai/propose', { method: 'POST' });
-      const j = await r.json();
-      setToast(r.ok ? `Kandidaat v${j.version} aangemaakt` : `Fout: ${j.detail || 'onbekend'}`);
-      refreshStatus();
+  async function doManualSell(market) {
+    try {
+      const res = await apiFetch("/api/sell", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ market }),
+      });
+      showToast(`Verkocht: ${res.market} @ ${fmtPx(res.price)}`);
+      await refreshAll();
+    } catch (e) {
+      showToast(e.message, true);
     }
+  }
 
-    async function approveVer(version) {
-      const r = await fetch('/api/strategy/approve', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+  async function triggerScan() {
+    try {
+      const res = await apiFetch("/api/scan", { method: "POST" });
+      showToast(res.started ? "Scan gestart op de achtergrond..." : "Scan loopt al");
+      setTimeout(refreshAll, 2500);
+    } catch (e) {
+      showToast(e.message, true);
+    }
+  }
+
+  async function triggerNews() {
+    try {
+      await apiFetch("/api/news/refresh", { method: "POST" });
+      showToast("Nieuwsradar bijgewerkt");
+      await refreshAll();
+    } catch (e) {
+      showToast(e.message, true);
+    }
+  }
+
+  async function triggerAi() {
+    try {
+      showToast("AI-voorstel wordt gegenereerd...");
+      const res = await apiFetch("/api/ai/propose", { method: "POST" });
+      showToast(`AI-kandidaat v${res.version} aangemaakt (${res.status})`);
+      await refreshAll();
+    } catch (e) {
+      showToast(e.message, true);
+    }
+  }
+
+  async function approveStrategy(version) {
+    try {
+      await apiFetch("/api/strategy/approve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ version }),
       });
-      if (r.ok) {
-        setToast(`Strategie v${version} geactiveerd`);
-        refreshStatus();
-      }
+      showToast(`Strategie v${version} geactiveerd`);
+      await refreshAll();
+    } catch (e) {
+      showToast(e.message, true);
     }
+  }
 
-    async function manualSell(market) {
-      const r = await fetch('/api/sell', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ market }),
+  async function validateStrategy(version) {
+    try {
+      showToast(`Valideren van v${version}...`);
+      const res = await apiFetch("/api/strategy/validate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ version }),
       });
-      if (r.ok) {
-        setToast(`${market} verkocht`);
-        refreshStatus();
-      }
+      showToast(res.passed ? `v${version} GESLAAGD voor validatiepoort` : `v${version} afgewezen: ${(res.reasons || [])[0] || ""}`, !res.passed);
+      await refreshAll();
+    } catch (e) {
+      showToast(e.message, true);
+    }
+  }
+
+  async function runFactory() {
+    const iters = Number(document.getElementById("factory-iters").value || 120);
+    try {
+      showToast(`Idea Factory gestart (${iters} iteraties)...`);
+      const res = await apiFetch("/api/factory/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ iterations: iters, promote_best: true }),
+      });
+      showToast(`Idea Factory klaar (${res.run_count || 0} getest)`);
+      await refreshAll();
+    } catch (e) {
+      showToast(e.message, true);
+    }
+  }
+
+  async function switchBestCandidate() {
+    try {
+      const res = await apiFetch("/api/strategy/switch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ best_candidate: true, force: false }),
+      });
+      showToast(`Geschakeld naar v${res.active_version}`);
+      await refreshAll();
+    } catch (e) {
+      showToast(e.message, true);
+    }
+  }
+
+  async function resumeEntries() {
+    try {
+      await apiFetch("/api/entries/resume", { method: "POST" });
+      showToast("Nieuwe instappen hervat");
+      await refreshAll();
+    } catch (e) {
+      showToast(e.message, true);
+    }
+  }
+
+  function copyReport() {
+    const txt = document.getElementById("improvement-text").textContent || "";
+    navigator.clipboard?.writeText(txt);
+    showToast("Verbeter-log gekopieerd");
+  }
+
+  function renderSignals() {
+    if (!lastData) return;
+    const q = (document.getElementById("signal-filter").value || "").trim().toUpperCase();
+    const sigs = lastData.signals || {};
+    const entries = Object.entries(sigs)
+      .filter(([m, s]) => s && typeof s === "object" && "price" in s && (!q || m.includes(q)))
+      .sort((a, b) => {
+        const rank = x => x[1].signal === "KOOP" ? 0 : (x[1].regime === "TREND" || x[1].regime === "RANGE" ? 1 : 2);
+        return rank(a) - rank(b) || a[0].localeCompare(b[0]);
+      });
+
+    const tbody = document.getElementById("signals-tbody");
+    tbody.innerHTML = entries.slice(0, 120).map(([m, s]) => {
+      const sigCls = s.signal === "KOOP" ? "ok" : (s.signal === "PAUSE" ? "warn" : "");
+      return `<tr>
+        <td><strong>${m}</strong><div class="muted" style="font-size:11px;">${s.reason || "-"}</div></td>
+        <td>${fmtPx(s.price)}</td>
+        <td>${s.regime || "-"}</td>
+        <td>${s.rsi ?? "-"}</td>
+        <td>${s.adx ?? "-"}</td>
+        <td><span class="pill ${sigCls}">${s.signal || "-"}</span></td>
+        <td><button class="btn-green btn-sm" onclick="doManualBuy('${m}')">Koop</button></td>
+      </tr>`;
+    }).join("") || `<tr><td colspan="7" class="muted">Nog geen marktsignalen geladen.</td></tr>`;
+  }
+
+  function renderAll(d) {
+    lastData = d;
+    document.getElementById("sub-status").textContent =
+      `Mode: ${d.mode} · Engine: ${d.engine} · Actieve strategie: v${d.active_version}` +
+      (d.entries_paused ? " · INSTAPPEN GEPAUZEERD" : "") +
+      (d.halted ? " · DAGLIMIET BEREIKT" : "");
+
+    document.getElementById("btn-resume").style.display = d.entries_paused ? "inline-block" : "none";
+
+    // Datalist voor koopveld vullen
+    const dl = document.getElementById("market-options");
+    if (dl && Array.isArray(d.markets)) {
+      dl.innerHTML = d.markets.map(m => `<option value="${m}">`).join("");
     }
 
-    const savedTab = localStorage.getItem('activeTab');
-    if (savedTab === 'lab' || savedTab === 'factory') switchTab(savedTab);
-    if (localStorage.getItem('metaDrawerOpen') === '1') {
-      document.getElementById('metaDrawer').classList.add('open');
-      document.getElementById('metaChevron').classList.add('open');
+    // KPI's
+    document.getElementById("kpi-equity").textContent = fmtEur(d.equity);
+    document.getElementById("kpi-cash").textContent = `Cash: ${fmtEur(d.cash)} (start ${fmtEur(d.start_capital)})`;
+
+    const todayEl = document.getElementById("kpi-today");
+    todayEl.textContent = `${Number(d.pnl_today_pct || 0) >= 0 ? "+" : ""}${Number(d.pnl_today_pct || 0).toFixed(2)}%`;
+    todayEl.className = "kpi-val " + (Number(d.pnl_today_pct || 0) >= 0 ? "pos" : "neg");
+    document.getElementById("kpi-total").textContent = `Totaal: ${Number(d.pnl_total_pct || 0) >= 0 ? "+" : ""}${Number(d.pnl_total_pct || 0).toFixed(2)}%`;
+
+    const sent = d.sentiment || {};
+    document.getElementById("kpi-fng").textContent = `${sent.fng_score ?? "-"} (${sent.fng_label || "-"})`;
+    document.getElementById("kpi-fng-sub").textContent = `24u delta: ${sent.fng_delta >= 0 ? "+" : ""}${sent.fng_delta ?? 0}`;
+
+    document.getElementById("kpi-breadth").textContent = `${Number(sent.breadth_pct || 0).toFixed(1)}%`;
+    document.getElementById("kpi-breadth-sub").textContent = `${sent.uptrend_count || 0}/${sent.scanned_count || 0} markten in uptrend`;
+
+    const news = d.news || {};
+    document.getElementById("kpi-news").textContent = `${(news.items || []).length} berichten`;
+    document.getElementById("kpi-scanner").textContent = d.is_scanning
+      ? `Bezig (${d.scan_progress || "..."})`
+      : `In rust (${(d.markets || []).length} EUR-markten)`;
+
+    document.getElementById("last-scan-ts").textContent = `Laatste scan: ${d.last_scan || "-"}`;
+    document.getElementById("detail-risk").textContent = (news.coin_risk || []).join(", ") || "geen";
+    document.getElementById("detail-macro").textContent = news.macro_risk_off ? "Ja" : "Nee";
+    document.getElementById("detail-regimes").textContent = `${sent.trend_count || 0} TREND / ${sent.range_count || 0} RANGE`;
+    document.getElementById("detail-stance").textContent = sent.stance || "-";
+
+    // Alerts
+    const alerts = d.alerts || [];
+    document.getElementById("alerts-count").textContent = `${alerts.length} meldingen`;
+    document.getElementById("alerts-list").innerHTML = alerts.length
+      ? alerts.map(a => `<div class="alert-item ${a.kind || ""}"><strong>${a.title}</strong> <span class="muted">(${a.ts})</span><div>${a.message}</div></div>`).join("")
+      : `<span class="muted">Geen actieve meldingen.</span>`;
+
+    // Open posities
+    const opens = d.open_trades || [];
+    document.getElementById("open-count").textContent = opens.length;
+    document.getElementById("open-tbody").innerHTML = opens.length
+      ? opens.map(t => {
+          const curPx = (d.signals?.[t.market]?.price) || t.entry_price;
+          const stopPx = t.stop_price || t.stop || 0;
+          const pnl = (curPx * 0.9975 - t.entry_price * 1.0025) * t.qty;
+          return `<tr>
+            <td><strong>${t.market}</strong><div class="muted" style="font-size:11px;">${t.regime || ""}</div></td>
+            <td>${fmtPx(t.entry_price)}<div class="muted" style="font-size:11px;">nu ${fmtPx(curPx)}</div></td>
+            <td>${fmtPx(stopPx)}</td>
+            <td class="${pnl >= 0 ? "pos" : "neg"}">${pnl >= 0 ? "+" : ""}${fmtEur(pnl)}</td>
+            <td><button class="btn-red" onclick="doManualSell('${t.market}')">Sluit</button></td>
+          </tr>`;
+        }).join("")
+      : `<tr><td colspan="5" class="muted">Geen open posities.</td></tr>`;
+
+    // Gesloten trades
+    const closed = d.closed_trades || [];
+    const cpnl = Number(d.closed_pnl_eur || 0);
+    const cbadge = document.getElementById("closed-pnl-badge");
+    cbadge.textContent = `${cpnl >= 0 ? "+" : ""}${fmtEur(cpnl)}`;
+    cbadge.className = "pill " + (cpnl >= 0 ? "ok" : "bad");
+    document.getElementById("closed-tbody").innerHTML = closed.length
+      ? closed.map(t => {
+          const pnl = Number(t.pnl_eur || 0);
+          return `<tr>
+            <td><strong>${t.market}</strong></td>
+            <td class="${pnl >= 0 ? "pos" : "neg"}">${pnl >= 0 ? "+" : ""}${fmtEur(pnl)}</td>
+            <td><span class="pill">${t.reason || "-"}</span></td>
+            <td class="muted">${(t.closed_at || "").replace("T", " ").slice(0, 16)}</td>
+          </tr>`;
+        }).join("")
+      : `<tr><td colspan="4" class="muted">Nog geen gesloten trades.</td></tr>`;
+
+    // Strategieën
+    document.getElementById("active-strat-badge").textContent = `Actief: v${d.active_version}`;
+    const strats = d.strategies || [];
+    document.getElementById("strat-tbody").innerHTML = strats.map(s => {
+      const bt = s.backtest || {};
+      const cand = bt.candidate || bt;
+      const oos = cand.out_of_sample || {};
+      const gate = bt.gate || {};
+      const gateTxt = gate.passed === true ? " · Poort OK" : (gate.passed === false ? " · Poort X" : "");
+      return `<tr>
+        <td><strong>v${s.version}</strong><div class="muted" style="font-size:11px;">${s.label || ""}</div></td>
+        <td><span class="pill ${s.status === "active" ? "ok" : (s.status === "candidate" ? "info" : "")}">${s.status}</span></td>
+        <td class="muted">${s.source || "-"}</td>
+        <td>OOS ${oos.net_pnl_pct ?? "-"}% (${oos.trades ?? 0}t)${gateTxt}</td>
+        <td style="white-space:nowrap;">
+          <button class="btn-sm" onclick="validateStrategy(${s.version})">Test poort</button>
+          <button class="btn-green btn-sm" onclick="approveStrategy(${s.version})">Activeer</button>
+        </td>
+      </tr>`;
+    }).join("");
+
+    renderSignals();
+
+    // Toernooi
+    const tour = d.tournament || [];
+    document.getElementById("tournament-tbody").innerHTML = tour.map(b => `<tr>
+      <td><strong>${b.has_cake ? "🎂 " : ""}${b.name}</strong></td>
+      <td class="muted">${b.kind}</td>
+      <td>${fmtEur(b.equity)}</td>
+      <td class="${b.day_pnl_pct >= 0 ? "pos" : "neg"}">${b.day_pnl_pct >= 0 ? "+" : ""}${Number(b.day_pnl_pct || 0).toFixed(2)}%</td>
+      <td>${b.closed_trades} (${b.wins})</td>
+      <td>${(b.open_markets || []).join(", ") || "-"}</td>
+      <td>${b.cake_days || 0}</td>
+    </tr>`).join("");
+
+    // Sferen
+    const spheres = news.spheres || [];
+    document.getElementById("spheres-tbody").innerHTML = spheres.map(sp => `<tr>
+      <td><strong>${sp.sphere}</strong></td>
+      <td>${sp.active_count}</td>
+      <td class="${sp.sentiment_6h >= 0 ? "pos" : "neg"}">${sp.sentiment_6h}</td>
+      <td>${sp.hit_rate_1h != null ? sp.hit_rate_1h + "%" : "-"}</td>
+      <td>${sp.avg_move_1h_pct != null ? sp.avg_move_1h_pct + "%" : "-"}</td>
+    </tr>`).join("");
+
+    // Nieuws items
+    document.getElementById("news-tbody").innerHTML = (news.items || []).map(it => `<tr>
+      <td><strong>${it.source}</strong><div class="muted" style="font-size:11px;">${it.sphere}</div></td>
+      <td>${it.market}</td>
+      <td class="${it.sentiment >= 0 ? "pos" : "neg"}">${it.sentiment}</td>
+      <td>${it.link ? `<a href="${it.link}" target="_blank" style="color:#93c5fd;text-decoration:none;">${it.title}</a>` : it.title}</td>
+    </tr>`).join("");
+
+    // Idea Factory
+    const fac = d.idea_factory || {};
+    document.getElementById("factory-summary").textContent =
+      `Laatste run: ${fac.last_run || "nog niet gedraaid"} · Getest in run: ${fac.run_count || 0} · Totaal getest: ${fac.total_tested || 0}`;
+    document.getElementById("factory-tbody").innerHTML = (fac.top_5 || []).map(r => {
+      const g = r.gate || {};
+      const gTxt = g.passed === true ? "GESLAAGD" : (g.passed === false ? "AFGEWEZEN" : "Niet getest");
+      return `<tr>
+        <td><strong>${r.id}</strong></td>
+        <td>${r.archetype}</td>
+        <td>${r.score}</td>
+        <td class="${r.oos_pnl_pct >= 0 ? "pos" : "neg"}">${r.oos_pnl_pct}%</td>
+        <td>${r.oos_win_rate}%</td>
+        <td>${r.oos_dd_pct}%</td>
+        <td>${r.oos_trades}</td>
+        <td>${gTxt}</td>
+      </tr>`;
+    }).join("");
+
+    // Logs
+    document.getElementById("improvement-text").textContent = d.improvement_report?.text || "Geen rapport beschikbaar.";
+    document.getElementById("system-log").textContent = (d.log || []).slice().reverse().join("\n") || "Geen logs.";
+  }
+
+  async function refreshAll() {
+    try {
+      const data = await apiFetch("/api/status");
+      renderAll(data);
+    } catch (e) {
+      showToast(e.message, true);
     }
-    refreshStatus();
-    setInterval(refreshStatus, 8000);
-  </script>
+  }
+
+  (async function init() {
+    await checkAuthStatus();
+    await refreshAll();
+    setInterval(refreshAll, 15000);
+  })();
+</script>
 </body>
 </html>
+
+app
+from contextlib import asynccontextmanager
+import hashlib
+import hmac
+import math
+import os
+from pathlib import Path
+import time
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel
+
+from engine import TradingEngine
+
+engine = TradingEngine()
+TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "index.html"
+
+API_TOKEN = os.getenv("API_TOKEN", "").strip()
+DASHBOARD_PASSWORD = os.getenv("DASHBOARD_PASSWORD", "").strip()
+SESSION_SECRET = os.getenv("SESSION_SECRET", "").strip()
+PROTECT_READS = os.getenv("PROTECT_READS", "false").strip().lower() in ("1", "true", "yes", "on")
+EXPOSE_NTFY_TOPIC = os.getenv("EXPOSE_NTFY_TOPIC", "false").strip().lower() in ("1", "true", "yes", "on")
+COOKIE_NAME = "bitvavo_session"
+SESSION_TTL_SEC = 7 * 86400
+
+
+def _signing_key() -> bytes:
+    seed = SESSION_SECRET or API_TOKEN or DASHBOARD_PASSWORD or "bitvavo-dev-secret"
+    return hashlib.sha256(f"bitvavo-session:{seed}".encode("utf-8")).digest()
+
+
+def _create_session_cookie_value() -> str:
+    exp = int(time.time()) + SESSION_TTL_SEC
+    payload = f"ok:{exp}"
+    sig = hmac.new(_signing_key(), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{payload}.{sig}"
+
+
+def _valid_session_cookie(token: str | None) -> bool:
+    if not token or "." not in token:
+        return False
+    payload, sig = token.rsplit(".", 1)
+    expected = hmac.new(_signing_key(), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        return False
+    parts = payload.split(":")
+    if len(parts) != 2 or parts[0] != "ok":
+        return False
+    try:
+        exp = int(parts[1])
+    except ValueError:
+        return False
+    return exp > int(time.time())
+
+
+def _is_authenticated(request: Request, x_api_key: str = "") -> bool:
+    if not DASHBOARD_PASSWORD and not API_TOKEN:
+        return engine.mode != "live"
+
+    cookie_val = request.cookies.get(COOKIE_NAME)
+    if DASHBOARD_PASSWORD and _valid_session_cookie(cookie_val):
+        return True
+
+    if API_TOKEN and x_api_key and hmac.compare_digest(x_api_key, API_TOKEN):
+        return True
+
+    if API_TOKEN and not DASHBOARD_PASSWORD and _valid_session_cookie(cookie_val):
+        return True
+
+    return False
+
+
+def _enforce_auth(request: Request, x_api_key: str = ""):
+    if not DASHBOARD_PASSWORD and not API_TOKEN and engine.mode == "live":
+        raise HTTPException(status_code=503, detail="Stel DASHBOARD_PASSWORD of API_TOKEN in voor live-mode")
+    if not _is_authenticated(request, x_api_key=x_api_key):
+        raise HTTPException(status_code=401, detail="Niet ingelogd of ongeldige API-sleutel")
+
+
+def require_token(request: Request, x_api_key: str = Header(default="")):
+    _enforce_auth(request, x_api_key=x_api_key)
+
+
+def require_token_reads(request: Request, x_api_key: str = Header(default="")):
+    if PROTECT_READS:
+        _enforce_auth(request, x_api_key=x_api_key)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    engine.start_scheduler()
+    try:
+        yield
+    finally:
+        engine.stop_scheduler()
+
+
+def _json_safe(o):
+    if isinstance(o, float):
+        return o if math.isfinite(o) else None
+    if isinstance(o, dict):
+        return {k: _json_safe(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple, set)):
+        return [_json_safe(v) for v in o]
+    if hasattr(o, "item") and not isinstance(o, (str, bytes)):
+        try:
+            return _json_safe(o.item())
+        except Exception:
+            return str(o)
+    return o
+
+
+class SafeJSONResponse(JSONResponse):
+    def render(self, content) -> bytes:
+        return super().render(_json_safe(content))
+
+
+app = FastAPI(title="Bitvavo Trading Engine", lifespan=lifespan, default_response_class=SafeJSONResponse)
+
+
+class LoginPayload(BaseModel):
+    password: str = ""
+    api_key: str = ""
+
+
+class MarketPayload(BaseModel):
+    market: str
+
+
+class VersionPayload(BaseModel):
+    version: int
+
+
+class SwitchStrategyPayload(BaseModel):
+    version: int | None = None
+    best_candidate: bool = False
+    force: bool = False
+
+
+class IdeaFactoryPayload(BaseModel):
+    iterations: int = 120
+    promote_best: bool = True
+
+
+@app.get("/healthz")
+def healthz():
+    return {"status": "ok", "mode": engine.mode}
+
+
+@app.get("/api/auth/status")
+def api_auth_status(request: Request, x_api_key: str = Header(default="")):
+    return {
+        "authenticated": _is_authenticated(request, x_api_key=x_api_key),
+        "password_required": bool(DASHBOARD_PASSWORD),
+        "api_token_required": bool(API_TOKEN),
+        "protect_reads": PROTECT_READS,
+        "mode": engine.mode,
+    }
+
+
+@app.post("/api/login")
+def api_login(payload: LoginPayload, response: Response):
+    pwd = (payload.password or "").strip()
+    key = (payload.api_key or "").strip()
+
+    pwd_ok = bool(DASHBOARD_PASSWORD and pwd and hmac.compare_digest(pwd, DASHBOARD_PASSWORD))
+    key_ok = bool(API_TOKEN and key and hmac.compare_digest(key, API_TOKEN))
+
+    if not pwd_ok and not key_ok:
+        raise HTTPException(status_code=401, detail="Onjuist wachtwoord of API-sleutel")
+
+    cookie_val = _create_session_cookie_value()
+    is_https = os.getenv("RAILWAY_ENVIRONMENT") is not None or bool(os.getenv("HTTPS_ONLY", ""))
+    response.set_cookie(
+        key=COOKIE_NAME,
+        value=cookie_val,
+        max_age=SESSION_TTL_SEC,
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+        path="/",
+    )
+    return {"authenticated": True, "message": "Ingelogd"}
+
+
+@app.post("/api/logout")
+def api_logout(response: Response):
+    response.delete_cookie(key=COOKIE_NAME, path="/")
+    return {"authenticated": False}
+
+
+@app.get("/api/status", dependencies=[Depends(require_token_reads)])
+def api_status():
+    data = engine.status()
+    if not EXPOSE_NTFY_TOPIC:
+        data.pop("ntfy_topic", None)
+    return SafeJSONResponse(data)
+
+
+@app.get("/api/improvement-brief", dependencies=[Depends(require_token_reads)])
+def api_improvement_brief():
+    return SafeJSONResponse(engine.build_improvement_report())
+
+
+@app.post("/api/strategy/switch", dependencies=[Depends(require_token)])
+def api_strategy_switch(payload: SwitchStrategyPayload):
+    try:
+        return engine.switch_strategy(
+            version=payload.version,
+            use_best_candidate=payload.best_candidate,
+            force=payload.force,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/strategy/validate", dependencies=[Depends(require_token)])
+def api_strategy_validate(payload: VersionPayload):
+    try:
+        return engine.validate_version(payload.version)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/entries/resume", dependencies=[Depends(require_token)])
+def api_entries_resume():
+    return engine.resume_entries()
+
+
+@app.post("/api/scan", dependencies=[Depends(require_token)])
+def api_scan():
+    started = engine.start_background_scan(source="manual")
+    return {"started": started, "is_scanning": engine.is_scanning}
+
+
+@app.post("/api/news/refresh", dependencies=[Depends(require_token)])
+def api_news_refresh():
+    engine.refresh_news(force=True)
+    return {"ok": True}
+
+
+@app.post("/api/buy", dependencies=[Depends(require_token)])
+def api_buy(payload: MarketPayload):
+    try:
+        return engine.manual_buy(payload.market)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/sell", dependencies=[Depends(require_token)])
+def api_sell(payload: MarketPayload):
+    try:
+        return engine.manual_sell(payload.market)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/ai/propose", dependencies=[Depends(require_token)])
+def api_ai_propose():
+    try:
+        return engine.propose_ai_improvement()
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/strategy/approve", dependencies=[Depends(require_token)])
+def api_strategy_approve(payload: VersionPayload):
+    ok = engine.approve(payload.version)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Strategieversie niet gevonden")
+    return {"approved": True, "version": payload.version}
+
+
+@app.post("/api/factory/run", dependencies=[Depends(require_token)])
+def api_factory_run(payload: IdeaFactoryPayload):
+    try:
+        return engine.run_idea_factory(iterations=payload.iterations, promote_best=payload.promote_best)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    if TEMPLATE_PATH.exists():
+        return TEMPLATE_PATH.read_text(encoding="utf-8")
+    return "<h1>Bitvavo Trading Engine</h1><p>Plaats templates/index.html om het volledige dashboard te laden.</p>"
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    port = int(os.getenv("PORT", "8000"))
+    uvicorn.run("app:app", host="0.0.0.0", port=port)
