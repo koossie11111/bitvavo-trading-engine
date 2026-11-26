@@ -934,7 +934,7 @@ class TradingEngine:
                 matched_market = f"{sym}-EUR"
                 break
         if matched_market == "BTC-EUR":
-            upper_tokens = set(re.findall(r"[A-Z0-9]{3,6}", title))
+            upper_tokens = set(re.findall(r" [A-Z0-9]{3,6} ", title))
             for m in valid_markets:
                 sym = m.split("-")[0]
                 if len(sym) >= 3 and sym in upper_tokens:
@@ -2649,7 +2649,7 @@ class TradingEngine:
             "Verbeterpunten voor volgende iteratie:",
         ] + [f"- {s}" for s in suggestions]
 
-return {
+        return {
             "report": report_dict,
             "text": "\n".join(lines),
         }
