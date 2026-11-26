@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 import hmac
+import math
 import os
 from pathlib import Path
 
@@ -47,7 +48,28 @@ async def lifespan(app: FastAPI):
         engine.stop_scheduler()
 
 
-app = FastAPI(title="Bitvavo Trading Engine", lifespan=lifespan)
+def _json_safe(o):
+    """NaN/inf zijn geen geldige JSON (Starlette geeft dan een 500). Zet ze om naar null."""
+    if isinstance(o, float):
+        return o if math.isfinite(o) else None
+    if isinstance(o, dict):
+        return {k: _json_safe(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple, set)):
+        return [_json_safe(v) for v in o]
+    if hasattr(o, "item") and not isinstance(o, (str, bytes)):  # numpy-scalars
+        try:
+            return _json_safe(o.item())
+        except Exception:
+            return str(o)
+    return o
+
+
+class SafeJSONResponse(JSONResponse):
+    def render(self, content) -> bytes:
+        return super().render(_json_safe(content))
+
+
+app = FastAPI(title="Bitvavo Trading Engine", lifespan=lifespan, default_response_class=SafeJSONResponse)
 
 
 class MarketPayload(BaseModel):
@@ -79,12 +101,12 @@ def api_status():
     data = engine.status()
     if not EXPOSE_NTFY_TOPIC:
         data.pop("ntfy_topic", None)
-    return JSONResponse(data)
+    return SafeJSONResponse(data)
 
 
 @app.get("/api/improvement-brief", dependencies=[Depends(require_token_reads)])
 def api_improvement_brief():
-    return JSONResponse(engine.build_improvement_report())
+    return SafeJSONResponse(engine.build_improvement_report())
 
 
 @app.post("/api/strategy/switch", dependencies=[Depends(require_token)])
