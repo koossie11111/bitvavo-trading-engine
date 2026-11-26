@@ -1,177 +1,180 @@
-"""ASGI webapplicatie voor de Bitvavo Trading Engine (geschikt voor uvicorn)."""
-import json
+from contextlib import asynccontextmanager
+import hmac
 import os
-from urllib.parse import parse_qs, unquote
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel
+
 from engine import TradingEngine
 
 engine = TradingEngine()
-engine.start_scheduler()
+TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "index.html"
+
+# Beveiliging: stel API_TOKEN in (Railway variable). Alle POST-endpoints vereisen dan header X-API-Key.
+# Zet PROTECT_READS=true om ook de GET-endpoints (status, brief) af te schermen.
+API_TOKEN = os.getenv("API_TOKEN", "").strip()
+PROTECT_READS = os.getenv("PROTECT_READS", "false").strip().lower() in ("1", "true", "yes", "on")
+EXPOSE_NTFY_TOPIC = os.getenv("EXPOSE_NTFY_TOPIC", "false").strip().lower() in ("1", "true", "yes", "on")
 
 
-def _render_index():
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    tpl_path = os.path.join(base_dir, "templates", "index.html")
-    if os.path.exists(tpl_path):
-        with open(tpl_path, "r", encoding="utf-8") as f:
-            return f.read().encode("utf-8"), "text/html; charset=utf-8", 200
-    return b"<h1>Bitvavo Trading Engine</h1><p>index.html niet gevonden.</p>", "text/html; charset=utf-8", 200
-
-
-async def _read_body(receive):
-    chunks = []
-    while True:
-        event = await receive()
-        if event.get("type") == "http.request":
-            body = event.get("body", b"")
-            if body:
-                chunks.append(body)
-            if not event.get("more_body", False):
-                break
-        elif event.get("type") == "http.disconnect":
-            break
-    return b"".join(chunks)
-
-
-async def _send_json(send, payload, status=200):
-    raw = json.dumps(payload, default=str).encode("utf-8")
-    await send({
-        "type": "http.response.start",
-        "status": status,
-        "headers": [
-            (b"content-type", b"application/json; charset=utf-8"),
-            (b"content-length", str(len(raw)).encode("ascii")),
-        ],
-    })
-    await send({
-        "type": "http.response.body",
-        "body": raw,
-        "more_body": False,
-    })
-
-
-async def _send_raw(send, raw_bytes, content_type, status=200):
-    await send({
-        "type": "http.response.start",
-        "status": status,
-        "headers": [
-            (b"content-type", content_type.encode("utf-8")),
-            (b"content-length", str(len(raw_bytes)).encode("ascii")),
-        ],
-    })
-    await send({
-        "type": "http.response.body",
-        "body": raw_bytes,
-        "more_body": False,
-    })
-
-
-async def app(scope, receive, send):
-    if scope.get("type") != "http":
+def _check_token(x_api_key: str):
+    if not API_TOKEN:
+        if engine.mode == "live":
+            # Zonder token nooit handelsacties toestaan met echt geld.
+            raise HTTPException(status_code=503, detail="Stel API_TOKEN in voordat je live-mode gebruikt")
         return
+    if not hmac.compare_digest(x_api_key or "", API_TOKEN):
+        raise HTTPException(status_code=401, detail="Niet toegestaan")
 
-    method = (scope.get("method") or "GET").upper()
-    path = unquote(scope.get("path") or "/")
-    query_params = {
-        k: v[0]
-        for k, v in parse_qs((scope.get("query_string") or b"").decode("latin-1")).items()
-        if v
-    }
-    headers = {
-        (k.decode("latin-1").lower()): v.decode("latin-1")
-        for k, v in (scope.get("headers") or [])
-    }
 
-    body_bytes = await _read_body(receive) if method in ("POST", "PUT", "PATCH") else b""
-    body_json = {}
-    if body_bytes:
-        try:
-            body_json = json.loads(body_bytes.decode("utf-8"))
-        except Exception:
-            body_json = {}
+def require_token(x_api_key: str = Header(default="")):
+    _check_token(x_api_key)
 
-    if method == "GET" and path == "/":
-        html_bytes, ctype, code = _render_index()
-        await _send_raw(send, html_bytes, ctype, code)
-        return
 
-    if method == "GET" and path in ("/api/health", "/healthz"):
-        await _send_json(send, {"ok": True, "mode": engine.mode, "active_version": engine.active_strategy()[0]})
-        return
+def require_token_reads(x_api_key: str = Header(default="")):
+    if PROTECT_READS:
+        _check_token(x_api_key)
 
-    if method == "GET" and path == "/api/status":
-        await _send_json(send, engine.status())
-        return
 
-    if method == "GET" and path == "/api/coach-snapshot":
-        required_token = os.getenv("COACH_API_TOKEN", "").strip()
-        if required_token:
-            provided = headers.get("x-coach-token") or query_params.get("token", "")
-            if provided != required_token:
-                await _send_json(send, {"error": "unauthorized"}, status=401)
-                return
-        force_now = str(query_params.get("now", "")).lower() in ("1", "true", "yes")
-        snap = engine.build_morning_snapshot() if force_now else engine.get_coach_snapshot(refresh_if_missing=True)
-        await _send_json(send, snap)
-        return
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    engine.start_scheduler()
+    try:
+        yield
+    finally:
+        engine.stop_scheduler()
 
-    if method == "POST" and path == "/api/scan":
-        started = engine.start_background_scan(source="manual")
-        await _send_json(send, {"ok": True, "started": started, "is_scanning": engine.is_scanning})
-        return
 
-    if method == "POST" and path == "/api/news/refresh":
-        engine.refresh_news(force=True)
-        await _send_json(send, {"ok": True, "news": engine.get_news_overview()})
-        return
+app = FastAPI(title="Bitvavo Trading Engine", lifespan=lifespan)
 
-    if method == "POST" and path == "/api/ai/propose":
-        try:
-            res = engine.propose_ai_improvement()
-            await _send_json(send, {"ok": True, **res})
-        except Exception as e:
-            await _send_json(send, {"ok": False, "error": str(e)}, status=400)
-        return
 
-    if method == "POST" and path == "/api/factory/run":
-        iters = int(body_json.get("iterations", 250))
-        res = engine.run_idea_factory(iterations=iters, promote_best=True)
-        await _send_json(send, {"ok": True, **res})
-        return
+class MarketPayload(BaseModel):
+    market: str
 
-    if method == "POST" and path == "/api/strategy/approve":
-        version = int(body_json.get("version", 0))
-        if not version or not engine.approve(version):
-            await _send_json(send, {"ok": False, "error": "Ongeldige strategieversie"}, status=400)
-            return
-        await _send_json(send, {"ok": True, "active_version": version})
-        return
 
-    if method == "POST" and path == "/api/strategy/switch":
-        version = body_json.get("version")
-        use_best = bool(body_json.get("use_best_candidate", False))
-        try:
-            res = engine.switch_strategy(version=int(version) if version else None, use_best_candidate=use_best)
-            await _send_json(send, {"ok": True, **res})
-        except Exception as e:
-            await _send_json(send, {"ok": False, "error": str(e)}, status=400)
-        return
+class VersionPayload(BaseModel):
+    version: int
 
-    if method == "POST" and path == "/api/trade/buy":
-        market = body_json.get("market", "")
-        try:
-            res = engine.manual_buy(market)
-            await _send_json(send, {"ok": True, **res})
-        except Exception as e:
-            await _send_json(send, {"ok": False, "error": str(e)}, status=400)
-        return
 
-    if method == "POST" and path == "/api/trade/sell":
-        market = body_json.get("market", "")
-        try:
-            res = engine.manual_sell(market)
-            await _send_json(send, {"ok": True, **res})
-        except Exception as e:
-            await _send_json(send, {"ok": False, "error": str(e)}, status=400)
-        return
+class SwitchStrategyPayload(BaseModel):
+    version: int | None = None
+    best_candidate: bool = False
+    force: bool = False
 
-    await _send_json(send, {"error": "not found", "path": path}, status=404)
+
+class IdeaFactoryPayload(BaseModel):
+    iterations: int = 120
+    promote_best: bool = True
+
+
+@app.get("/healthz")
+def healthz():
+    return {"status": "ok", "mode": engine.mode}
+
+
+@app.get("/api/status", dependencies=[Depends(require_token_reads)])
+def api_status():
+    data = engine.status()
+    if not EXPOSE_NTFY_TOPIC:
+        data.pop("ntfy_topic", None)
+    return JSONResponse(data)
+
+
+@app.get("/api/improvement-brief", dependencies=[Depends(require_token_reads)])
+def api_improvement_brief():
+    return JSONResponse(engine.build_improvement_report())
+
+
+@app.post("/api/strategy/switch", dependencies=[Depends(require_token)])
+def api_strategy_switch(payload: SwitchStrategyPayload):
+    try:
+        return engine.switch_strategy(
+            version=payload.version,
+            use_best_candidate=payload.best_candidate,
+            force=payload.force,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/strategy/validate", dependencies=[Depends(require_token)])
+def api_strategy_validate(payload: VersionPayload):
+    try:
+        return engine.validate_version(payload.version)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/entries/resume", dependencies=[Depends(require_token)])
+def api_entries_resume():
+    return engine.resume_entries()
+
+
+@app.post("/api/scan", dependencies=[Depends(require_token)])
+def api_scan():
+    started = engine.start_background_scan(source="manual")
+    return {"started": started, "is_scanning": engine.is_scanning}
+
+
+@app.post("/api/news/refresh", dependencies=[Depends(require_token)])
+def api_news_refresh():
+    engine.refresh_news(force=True)
+    return {"ok": True}
+
+
+@app.post("/api/buy", dependencies=[Depends(require_token)])
+def api_buy(payload: MarketPayload):
+    try:
+        return engine.manual_buy(payload.market)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/sell", dependencies=[Depends(require_token)])
+def api_sell(payload: MarketPayload):
+    try:
+        return engine.manual_sell(payload.market)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/ai/propose", dependencies=[Depends(require_token)])
+def api_ai_propose():
+    try:
+        return engine.propose_ai_improvement()
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/strategy/approve", dependencies=[Depends(require_token)])
+def api_strategy_approve(payload: VersionPayload):
+    ok = engine.approve(payload.version)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Strategieversie niet gevonden")
+    return {"approved": True, "version": payload.version}
+
+
+@app.post("/api/factory/run", dependencies=[Depends(require_token)])
+def api_factory_run(payload: IdeaFactoryPayload):
+    try:
+        return engine.run_idea_factory(iterations=payload.iterations, promote_best=payload.promote_best)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    if TEMPLATE_PATH.exists():
+        return TEMPLATE_PATH.read_text(encoding="utf-8")
+    return "<h1>Bitvavo Trading Engine</h1><p>Plaats templates/index.html om het volledige dashboard te laden.</p>"
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    port = int(os.getenv("PORT", "8000"))
+    uvicorn.run("app:app", host="0.0.0.0", port=port)
