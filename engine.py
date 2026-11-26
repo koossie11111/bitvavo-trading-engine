@@ -648,7 +648,7 @@ class TradingEngine:
         self.start_capital = float(os.getenv("START_CAPITAL_EUR", "200.0"))
         self.position_pct = float(os.getenv("POSITION_SIZE_PCT", "5.0"))
         self.min_order = float(os.getenv("MIN_ORDER_EUR", "6.0"))
-        self.max_positions = int(os.getenv("MAX_OPEN_POSITIONS", "3"))
+        self.max_positions = int(os.getenv("MAX_OPEN_POSITIONS", "10"))
         self.max_daily_loss = float(os.getenv("MAX_DAILY_LOSS_PCT", "5.0"))
         self.ntfy_topic = os.getenv("NTFY_TOPIC", "").strip()
         self.ntfy_server = os.getenv("NTFY_SERVER", "https://ntfy.sh").strip().rstrip("/")
