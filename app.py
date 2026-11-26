@@ -94,7 +94,7 @@ async def app(scope, receive, send):
         await _send_raw(send, html_bytes, ctype, code)
         return
 
-    if method == "GET" and path == "/api/health":
+    if method == "GET" and path in ("/api/health", "/healthz"):
         await _send_json(send, {"ok": True, "mode": engine.mode, "active_version": engine.active_strategy()[0]})
         return
 
