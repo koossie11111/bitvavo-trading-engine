@@ -302,7 +302,12 @@ def rsi(close, n):
     d = close.diff()
     up = d.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
     dn = (-d.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
-    return 100 - 100 / (1 + up / dn.replace(0, np.nan))
+    out = 100 - 100 / (1 + up / dn.replace(0, np.nan))
+    # Geen verlies in de periode -> RSI is 100 (v2 gaf hier NaN, wat het dashboard liet crashen);
+    # geen beweging helemaal -> neutraal 50. Alleen de eerste rij (nog geen diff) blijft NaN.
+    out = out.where(~((dn == 0) & (up > 0)), 100.0)
+    out = out.where(~((dn == 0) & (up == 0) & d.notna()), 50.0)
+    return out
 
 
 def atr(df, n):
