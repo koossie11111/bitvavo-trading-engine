@@ -3111,11 +3111,3 @@ if __name__ == "__main__":
 
     port = int(os.getenv("PORT", "8000"))
     uvicorn.run("app:app", host="0.0.0.0", port=port)
-```[cite: 21]
-
----
-
-### Let op als je `API_TOKEN` invult op Railway
-Zodra je in Railway een `API_TOKEN` instelt, weigert `app.py` alle `POST`-verzoeken zonder de header `X-API-Key`[cite: 21]. Als je dashboard (`templates/index.html`) of `learner.py` die header nog niet meestuurt, werken de knoppen in het dashboard (`Scan`, `Koop`, `Verkoop`, `Idea Factory`, `AI voorstel`) niet totdat die header wordt meegestuurd[cite: 20, 21].
-
-Laat gerust even weten of het dashboard na deze deploy weer netjes laadt — en of je `API_TOKEN` al hebt aangezet of nog wilt laten verwerken in `index.html` / `learner.py`!
