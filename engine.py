@@ -124,40 +124,40 @@ STEM_PREFIXES = ("accumulat",)
 
 DEFAULT_PARAMS_V2 = {
     "engine": V2_ENGINE,
-    "adx_trend": 25.0,
-    "adx_range": 20.0,
-    "rsi_trend_min": 40.0,
-    "rsi_trend_max": 62.0,
-    "vol_mult_trend": 1.3,
-    "rsi_range_max": 32.0,
-    "vol_mult_range": 1.2,
-    "atr_stop": 1.8,
-    "atr_trail": 1.6,
-    "be_trigger_pct": 1.2,
-    "be_lock_pct": 0.6,
-    "rsi_exit": 75.0,
+    "adx_trend": 23.0,
+    "adx_range": 22.0,
+    "rsi_trend_min": 38.0,
+    "rsi_trend_max": 66.0,
+    "vol_mult_trend": 1.05,
+    "rsi_range_max": 36.0,
+    "vol_mult_range": 0.95,
+    "atr_stop": 2.4,
+    "atr_trail": 2.1,
+    "be_trigger_pct": 1.5,
+    "be_lock_pct": 0.65,
+    "rsi_exit": 77.0,
 }
 
 IDEA_ARCHETYPES = {
     "trend_momentum": {
         "label": "Trend Momentum",
-        "overrides": {"adx_trend": 24.0, "rsi_trend_min": 38.0, "rsi_trend_max": 65.0, "vol_mult_trend": 1.25, "atr_trail": 1.75, "be_trigger_pct": 0.85, "rsi_exit": 76.0},
+        "overrides": {"adx_trend": 22.0, "rsi_trend_min": 37.0, "rsi_trend_max": 67.0, "vol_mult_trend": 1.05, "atr_stop": 2.3, "atr_trail": 2.1, "be_trigger_pct": 1.35, "rsi_exit": 78.0},
     },
     "dip_mean_reversion": {
         "label": "Dip Mean-Reversion",
-        "overrides": {"adx_range": 25.0, "rsi_range_max": 37.0, "vol_mult_range": 1.0, "atr_stop": 1.5, "be_trigger_pct": 0.8, "be_lock_pct": 0.6, "rsi_exit": 72.0},
+        "overrides": {"adx_range": 24.0, "rsi_range_max": 39.0, "vol_mult_range": 0.9, "atr_stop": 2.2, "atr_trail": 1.9, "be_trigger_pct": 1.2, "be_lock_pct": 0.65, "rsi_exit": 75.0},
     },
     "tight_risk_lock": {
         "label": "Strakke Risico-Lock",
-        "overrides": {"adx_trend": 28.0, "vol_mult_trend": 1.45, "atr_stop": 1.4, "atr_trail": 1.35, "be_trigger_pct": 0.8, "be_lock_pct": 0.6, "rsi_exit": 71.0},
+        "overrides": {"adx_trend": 25.0, "vol_mult_trend": 1.2, "atr_stop": 2.0, "atr_trail": 1.75, "be_trigger_pct": 1.15, "be_lock_pct": 0.65, "rsi_exit": 74.0},
     },
     "wide_swing_runner": {
         "label": "Ruime Swing-Runner",
-        "overrides": {"adx_trend": 25.0, "rsi_trend_min": 37.0, "rsi_trend_max": 66.0, "vol_mult_trend": 1.25, "atr_stop": 2.0, "atr_trail": 2.1, "be_trigger_pct": 0.9, "rsi_exit": 79.0},
+        "overrides": {"adx_trend": 22.0, "rsi_trend_min": 36.0, "rsi_trend_max": 68.0, "vol_mult_trend": 1.05, "atr_stop": 2.8, "atr_trail": 2.5, "be_trigger_pct": 1.6, "rsi_exit": 80.0},
     },
     "breakout_guard": {
         "label": "Breakout-Wachter",
-        "overrides": {"adx_trend": 29.0, "adx_range": 24.0, "rsi_range_max": 36.0, "vol_mult_trend": 1.5, "atr_stop": 1.85, "atr_trail": 1.65, "be_trigger_pct": 0.85, "rsi_exit": 74.0},
+        "overrides": {"adx_trend": 26.0, "adx_range": 23.0, "rsi_range_max": 37.0, "vol_mult_trend": 1.25, "atr_stop": 2.4, "atr_trail": 2.0, "be_trigger_pct": 1.35, "rsi_exit": 76.0},
     },
 }
 
@@ -167,13 +167,14 @@ TOURNAMENT_BOTS = {
         "kind": "tech",
         "params": {
             **DEFAULT_PARAMS_V2,
-            "adx_trend": 24.0,
-            "rsi_trend_min": 38.0,
-            "rsi_trend_max": 65.0,
-            "vol_mult_trend": 1.2,
-            "atr_trail": 1.8,
-            "be_trigger_pct": 0.85,
-            "rsi_exit": 77.0,
+            "adx_trend": 22.0,
+            "rsi_trend_min": 37.0,
+            "rsi_trend_max": 67.0,
+            "vol_mult_trend": 1.05,
+            "atr_stop": 2.4,
+            "atr_trail": 2.15,
+            "be_trigger_pct": 1.4,
+            "rsi_exit": 78.0,
         },
     },
     "range_sniper": {
@@ -182,11 +183,12 @@ TOURNAMENT_BOTS = {
         "params": {
             **DEFAULT_PARAMS_V2,
             "adx_range": 23.0,
-            "rsi_range_max": 35.0,
-            "vol_mult_range": 1.05,
-            "atr_stop": 1.5,
-            "be_trigger_pct": 0.8,
-            "be_lock_pct": 0.6,
+            "rsi_range_max": 38.0,
+            "vol_mult_range": 0.95,
+            "atr_stop": 2.2,
+            "atr_trail": 1.9,
+            "be_trigger_pct": 1.25,
+            "be_lock_pct": 0.65,
         },
     },
     "safe_shield": {
@@ -194,13 +196,13 @@ TOURNAMENT_BOTS = {
         "kind": "tech",
         "params": {
             **DEFAULT_PARAMS_V2,
-            "adx_trend": 28.0,
-            "vol_mult_trend": 1.45,
-            "atr_stop": 1.35,
-            "atr_trail": 1.3,
-            "be_trigger_pct": 0.8,
-            "be_lock_pct": 0.6,
-            "rsi_exit": 72.0,
+            "adx_trend": 25.0,
+            "vol_mult_trend": 1.2,
+            "atr_stop": 1.95,
+            "atr_trail": 1.75,
+            "be_trigger_pct": 1.15,
+            "be_lock_pct": 0.65,
+            "rsi_exit": 74.0,
         },
     },
     "news_guard": {
@@ -208,9 +210,9 @@ TOURNAMENT_BOTS = {
         "kind": "news_guard",
         "params": {
             **DEFAULT_PARAMS_V2,
-            "atr_stop": 1.5,
-            "atr_trail": 1.4,
-            "be_trigger_pct": 0.85,
+            "atr_stop": 2.1,
+            "atr_trail": 1.85,
+            "be_trigger_pct": 1.25,
         },
     },
     "news_surfer": {
@@ -218,29 +220,30 @@ TOURNAMENT_BOTS = {
         "kind": "news_surfer",
         "params": {
             **DEFAULT_PARAMS_V2,
-            "adx_trend": 22.0,
+            "adx_trend": 21.0,
             "rsi_trend_min": 36.0,
-            "rsi_trend_max": 67.0,
-            "atr_trail": 1.75,
-            "be_trigger_pct": 0.85,
-            "rsi_exit": 76.0,
+            "rsi_trend_max": 68.0,
+            "atr_stop": 2.4,
+            "atr_trail": 2.1,
+            "be_trigger_pct": 1.35,
+            "rsi_exit": 78.0,
         },
     },
 }
 
 PARAM_BOUNDS_V2 = {
-    "adx_trend": (20.0, 40.0, float),
-    "adx_range": (10.0, 26.0, float),
+    "adx_trend": (18.0, 38.0, float),
+    "adx_range": (12.0, 28.0, float),
     "rsi_trend_min": (30.0, 55.0, float),
-    "rsi_trend_max": (55.0, 75.0, float),
-    "vol_mult_trend": (0.9, 3.0, float),
-    "rsi_range_max": (15.0, 40.0, float),
-    "vol_mult_range": (0.8, 3.0, float),
-    "atr_stop": (1.0, 4.0, float),
-    "atr_trail": (1.0, 4.0, float),
-    "be_trigger_pct": (0.8, 3.0, float),
-    "be_lock_pct": (0.6, 1.0, float),
-    "rsi_exit": (65.0, 90.0, float),
+    "rsi_trend_max": (55.0, 76.0, float),
+    "vol_mult_trend": (0.8, 2.8, float),
+    "rsi_range_max": (18.0, 44.0, float),
+    "vol_mult_range": (0.7, 2.6, float),
+    "atr_stop": (1.4, 4.5, float),
+    "atr_trail": (1.3, 4.2, float),
+    "be_trigger_pct": (0.9, 3.2, float),
+    "be_lock_pct": (0.6, 1.2, float),
+    "rsi_exit": (66.0, 90.0, float),
 }
 
 DEFAULT_PARAMS = {
@@ -250,8 +253,8 @@ DEFAULT_PARAMS = {
     "rsi_min": 45.0,
     "rsi_max": 70.0,
     "atr_period": 14,
-    "atr_stop": 2.0,
-    "atr_take": 3.0,
+    "atr_stop": 2.5,
+    "atr_take": 3.8,
 }
 
 PARAM_BOUNDS = {
@@ -261,8 +264,8 @@ PARAM_BOUNDS = {
     "rsi_min": (20.0, 60.0, float),
     "rsi_max": (55.0, 90.0, float),
     "atr_period": (5, 30, int),
-    "atr_stop": (0.5, 5.0, float),
-    "atr_take": (0.5, 10.0, float),
+    "atr_stop": (0.8, 5.5, float),
+    "atr_take": (0.8, 10.0, float),
 }
 
 
@@ -366,7 +369,7 @@ def sanitize_params(raw):
                 except (TypeError, ValueError):
                     pass
         if out["rsi_trend_min"] >= out["rsi_trend_max"]:
-            out["rsi_trend_max"] = min(75.0, out["rsi_trend_min"] + 15.0)
+            out["rsi_trend_max"] = min(76.0, out["rsi_trend_min"] + 15.0)
         return out
     out = dict(DEFAULT_PARAMS)
     for k, (lo, hi, typ) in PARAM_BOUNDS.items():
@@ -425,23 +428,23 @@ def _thresholds(p, breadth_pct=None):
 
     if breadth_pct is not None and breadth_pct > 0:
         if breadth_pct < 20.0:
-            trend_adx_req += 5.0
-            trend_vol_mult = round(trend_vol_mult * 1.35, 2)
-            range_adx_req = min(28.0, range_adx_req + 4.0)
-            range_rsi_max = min(40.0, range_rsi_max + 3.5)
-        elif breadth_pct < 30.0:
             trend_adx_req += 3.5
             trend_vol_mult = round(trend_vol_mult * 1.25, 2)
-            range_adx_req = min(27.0, range_adx_req + 3.0)
-            range_rsi_max = min(40.0, range_rsi_max + 2.5)
-        elif breadth_pct < 38.0:
-            trend_adx_req += 2.0
+            range_adx_req = min(28.0, range_adx_req + 3.0)
+            range_rsi_max = min(44.0, range_rsi_max + 3.5)
+        elif breadth_pct < 30.0:
+            trend_adx_req += 2.5
             trend_vol_mult = round(trend_vol_mult * 1.15, 2)
-            range_adx_req = min(26.0, range_adx_req + 2.0)
-            range_rsi_max = min(40.0, range_rsi_max + 2.0)
+            range_adx_req = min(27.0, range_adx_req + 2.5)
+            range_rsi_max = min(44.0, range_rsi_max + 2.5)
+        elif breadth_pct < 38.0:
+            trend_adx_req += 1.5
+            trend_vol_mult = round(trend_vol_mult * 1.1, 2)
+            range_adx_req = min(26.0, range_adx_req + 1.5)
+            range_rsi_max = min(44.0, range_rsi_max + 2.0)
         elif breadth_pct >= 60.0:
             trend_adx_req = max(18.0, trend_adx_req - 1.5)
-            trend_vol_mult = round(max(0.8, trend_vol_mult * 0.92), 2)
+            trend_vol_mult = round(max(0.75, trend_vol_mult * 0.92), 2)
     return trend_adx_req, trend_vol_mult, range_adx_req, range_rsi_max
 
 
@@ -578,7 +581,7 @@ def simulate_portfolio_v2(pm, p, capital, size_pct, max_positions, min_order=6.0
                     be_trig = float(p["be_trigger_pct"])
                     bdt = row[18]
                     if 0 < bdt < 25.0:
-                        be_trig = min(be_trig, 0.85)
+                        be_trig = min(be_trig, 1.0)
                     if h >= e * (1 + be_trig / 100.0):
                         pos["stop"] = max(pos["stop"], e * (1 + be_lock))
                     trail = pos["hi"] - p["atr_trail"] * row[7]
@@ -648,7 +651,7 @@ class TradingEngine:
         self.start_capital = float(os.getenv("START_CAPITAL_EUR", "200.0"))
         self.position_pct = float(os.getenv("POSITION_SIZE_PCT", "5.0"))
         self.min_order = float(os.getenv("MIN_ORDER_EUR", "6.0"))
-        self.max_positions = int(os.getenv("MAX_OPEN_POSITIONS", "10"))
+        self.max_positions = max(10, int(os.getenv("MAX_OPEN_POSITIONS", "10")))
         self.max_daily_loss = float(os.getenv("MAX_DAILY_LOSS_PCT", "5.0"))
         self.ntfy_topic = os.getenv("NTFY_TOPIC", "").strip()
         self.ntfy_server = os.getenv("NTFY_SERVER", "https://ntfy.sh").strip().rstrip("/")
@@ -931,7 +934,7 @@ class TradingEngine:
                 matched_market = f"{sym}-EUR"
                 break
         if matched_market == "BTC-EUR":
-            upper_tokens = set(re.findall(r"\b[A-Z0-9]{3,6}\b", title))
+            upper_tokens = set(re.findall(r"[A-Z0-9]{3,6}", title))
             for m in valid_markets:
                 sym = m.split("-")[0]
                 if len(sym) >= 3 and sym in upper_tokens:
@@ -1150,10 +1153,10 @@ class TradingEngine:
         score = fng["score"]
         if score <= 24:
             stance = "Extreme Fear: defensief op breakouts, alert op range-dips"
-            trail_mult, rsi_exit_shift = 0.88, -2.5
+            trail_mult, rsi_exit_shift = 0.96, -1.5
         elif score <= 44:
             stance = "Fear: selectief instappen bij 4H-uptrend bevestiging"
-            trail_mult, rsi_exit_shift = 0.95, 0.0
+            trail_mult, rsi_exit_shift = 0.98, 0.0
         elif score <= 55:
             stance = "Neutraal: standaard regime-regels actief"
             trail_mult, rsi_exit_shift = 1.00, 0.0
@@ -1162,7 +1165,7 @@ class TradingEngine:
             trail_mult, rsi_exit_shift = 1.12, 2.0
         else:
             stance = "Extreme Greed (oververhitting): winsten sneller beschermen"
-            trail_mult, rsi_exit_shift = 0.85, -3.0
+            trail_mult, rsi_exit_shift = 0.90, -2.5
 
         return {
             "fng_score": score,
@@ -1705,10 +1708,11 @@ class TradingEngine:
         if not m.endswith("-EUR") or m in self.excluded or "SHIB" in m:
             raise ValueError(f"Markt {m} is uitgesloten of ongeldig")
         with self.lock:
-            open_m = {t["market"] for t in self.open_trades()}
+            open_list = self.open_trades()
+            open_m = {t["market"] for t in open_list}
             if m in open_m:
                 raise ValueError(f"Er is al een open positie voor {m}")
-            if len(open_m) >= self.max_positions:
+            if len(open_list) >= self.max_positions:
                 raise ValueError(f"Maximum van {self.max_positions} open posities bereikt")
             if self._get("halted") == "1":
                 raise ValueError("Daglimiet bereikt; handel is gepauzeerd")
@@ -1844,12 +1848,12 @@ class TradingEngine:
 
         hi = max(_fin(t.get("highest_price"), e), price)
         stop = _fin(t.get("stop_price") or t.get("stop"), 0.0)
-        be_trig = min(_fin(p.get("be_trigger_pct"), 1.2), 0.85) if _fin(sent.get("breadth_pct"), 50.0) < 25.0 else _fin(p.get("be_trigger_pct"), 1.2)
-        be_lock = _fin(p.get("be_lock_pct"), 0.6)
+        be_trig = min(_fin(p.get("be_trigger_pct"), 1.5), 1.0) if _fin(sent.get("breadth_pct"), 50.0) < 25.0 else _fin(p.get("be_trigger_pct"), 1.5)
+        be_lock = _fin(p.get("be_lock_pct"), 0.65)
         if price >= e * (1 + be_trig / 100):
             stop = max(stop, e * (1 + be_lock / 100))
-        eff_trail = _fin(p.get("atr_trail"), 1.6) * _fin(sent.get("trail_mult"), 1.0)
-        eff_rsi_exit = min(90.0, max(65.0, _fin(p.get("rsi_exit"), 75.0) + _fin(sent.get("rsi_exit_shift"), 0.0)))
+        eff_trail = _fin(p.get("atr_trail"), 2.1) * _fin(sent.get("trail_mult"), 1.0)
+        eff_rsi_exit = min(90.0, max(66.0, _fin(p.get("rsi_exit"), 77.0) + _fin(sent.get("rsi_exit_shift"), 0.0)))
         trail_stop = hi - eff_trail * atr_v
         if math.isfinite(trail_stop):
             stop = max(stop, trail_stop)
@@ -2079,9 +2083,11 @@ class TradingEngine:
                     self._close(t, s["price"], "ema_cross")
             paused = self._check_degradation_locked()
             if not halted and not paused:
-                open_m = {t["market"] for t in self.open_trades()}
+                open_list = self.open_trades()
+                open_m = {t["market"] for t in open_list}
+                open_count = len(open_list)
                 for m, s in signals.items():
-                    if len(open_m) >= self.max_positions:
+                    if open_count >= self.max_positions:
                         break
                     if m in open_m or m in self.excluded or not s.get("_entry"):
                         continue
@@ -2094,6 +2100,7 @@ class TradingEngine:
                     news_note = f"nieuws +{coin_boost[m]:.1f}" if coin_boost.get(m, 0.0) > 0 else ""
                     if self._open(m, s["price"], s["_atr"], version, p, eq, s.get("regime"), sent=sent, news_note=news_note):
                         open_m.add(m)
+                        open_count += 1
             current_open = [t["market"] for t in self.open_trades()]
             self._prune_stale_alerts_locked(current_open)
             clean_signals = {m: {k: v for k, v in s.items() if not k.startswith("_")} for m, s in signals.items()}
@@ -2644,7 +2651,8 @@ class TradingEngine:
 
         return {
             "report": report_dict,
-            "text": "\n".join(lines),
+            "text": "
+".join(lines),
         }
 
     # ------------------------------------------------------------------ strategiewissel (champion/challenger)
@@ -2885,7 +2893,7 @@ class TradingEngine:
         day_eq = self._sync_day_equity(eq)
         _, params = self.active_strategy()
         sent = self.get_sentiment_context()
-        eff_rsi_exit = min(90.0, max(65.0, float(params.get("rsi_exit", 75.0)) + sent.get("rsi_exit_shift", 0.0)))
+        eff_rsi_exit = min(90.0, max(66.0, float(params.get("rsi_exit", 77.0)) + sent.get("rsi_exit_shift", 0.0)))
         open_trades_raw = self.open_trades()
         open_markets_now = [t["market"] for t in open_trades_raw]
         with self.lock:
@@ -2902,7 +2910,7 @@ class TradingEngine:
                 sell_reasons.append(f"dicht bij/onder stop (€{stop_px:.4f})")
             if (sig.get("rsi") or 0) >= eff_rsi_exit:
                 sell_reasons.append(f"RSI {sig.get('rsi')} >= {eff_rsi_exit:.1f}")
-            if t.get("regime") == "RANGE" and sig.get("bbm") and cur_px >= float(sig["bbm"]) and cur_px >= float(t["entry_price"]) * (1 + float(params.get("be_lock_pct", 0.6)) / 100):
+            if t.get("regime") == "RANGE" and sig.get("bbm") and cur_px >= float(sig["bbm"]) and cur_px >= float(t["entry_price"]) * (1 + float(params.get("be_lock_pct", 0.65)) / 100):
                 sell_reasons.append("Bollinger-midden met winstlock")
             t["sell_now"] = bool(sell_reasons)
             t["sell_reason"] = " · ".join(sell_reasons)
