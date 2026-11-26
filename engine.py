@@ -102,7 +102,7 @@ NEGATIVE_WORDS = {
     "fraud", "insolvency", "bankrupt", "fine", "crackdown", "tariff", "recession", "liquidation",
 }
 
-# Gewone Engelse woorden zoals "OPTIMISM" en "NEAR" bewust weggelaten om valse munt-koppelingen te voorkomen.
+# Verwijderd t.o.v. v2: "OPTIMISM" en "NEAR" (gewone Engelse woorden -> valse munt-koppeling).
 COIN_ALIASES = {
     "BITCOIN": "BTC",
     "ETHEREUM": "ETH",
@@ -288,10 +288,10 @@ def _bool(name, default):
 def _fin(x, default=0.0):
     """Maak een getal JSON-veilig (geen NaN/inf)."""
     try:
-        val = float(x)
+        x = float(x)
     except (TypeError, ValueError):
         return default
-    return val if math.isfinite(val) else default
+    return x if math.isfinite(x) else default
 
 
 def ema(s, n):
@@ -303,7 +303,8 @@ def rsi(close, n):
     up = d.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
     dn = (-d.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
     out = 100 - 100 / (1 + up / dn.replace(0, np.nan))
-    # Geen verlies in de periode -> RSI is 100; geen beweging helemaal -> neutraal 50.
+    # Geen verlies in de periode -> RSI is 100 (v2 gaf hier NaN, wat het dashboard liet crashen);
+    # geen beweging helemaal -> neutraal 50. Alleen de eerste rij (nog geen diff) blijft NaN.
     out = out.where(~((dn == 0) & (up > 0)), 100.0)
     out = out.where(~((dn == 0) & (up == 0) & d.notna()), 50.0)
     return out
@@ -404,7 +405,7 @@ def _token_variants(tok):
 
 
 def keyword_hits(keywords, low, tokens):
-    """Tel hits op hele woorden (niet op deelstrings)."""
+    """Tel hits op hele woorden (niet op deelstrings: 'issue' bevat 'sue', 'bank' bevat 'ban')."""
     expanded = set()
     for t in tokens:
         expanded |= _token_variants(t)
@@ -502,7 +503,7 @@ PM_COLS = [
     "ts", "open", "high", "low", "close", "volume", "adx", "atr", "atr_pct", "atr_avg",
     "rsi", "ema20", "bbm", "bbl", "vsma", "h4c", "h4e50", "btc_drop", "breadth",
 ]
-_MK = len(PM_COLS)
+_MK = len(PM_COLS)  # kolom-index van de markt-id
 
 
 def _empty_metrics():
@@ -510,7 +511,7 @@ def _empty_metrics():
 
 
 def build_portfolio_matrix(data):
-    """Zet alle markten om naar een gesorteerde numpy-matrix (ts, markt)."""
+    """Zet alle markten om naar een gesorteerde numpy-matrix (ts, markt). Veel zuiniger dan namedtuples."""
     markets = sorted(data)
     mats = []
     for i, m in enumerate(markets):
@@ -535,7 +536,9 @@ def simulate_portfolio_v2(pm, p, capital, size_pct, max_positions, min_order=6.0
     """Portefeuille-simulatie zoals de live bot werkt:
     gedeelde cash, max_positions, instap op open van de volgende candle, stop eerst (pessimistisch),
     kosten + slippage per kant, cooldown na verlies-stop, breadth-afhankelijke drempels,
-    TREND-blokkade bij breedte < 15% en mark-to-market drawdown."""
+    TREND-blokkade bij breedte < 15% en mark-to-market drawdown.
+    Posities die aan het einde nog openstaan worden tegen de laatste koers (incl. kosten) afgesloten,
+    zodat open verliezers niet onzichtbaar blijven."""
     if not pm:
         return _empty_metrics()
     mat, markets, ts_arr = pm["mat"], pm["markets"], pm["ts"]
@@ -553,32 +556,32 @@ def simulate_portfolio_v2(pm, p, capital, size_pct, max_positions, min_order=6.0
     be_lock = float(p["be_lock_pct"]) / 100.0
     chunk = 20000
 
-    for chunk_start in range(lo, hi, chunk):
-        chunk_end = min(hi, chunk_start + chunk)
-        for row in mat[chunk_start:chunk_end].tolist():
+    for a in range(lo, hi, chunk):
+        b = min(hi, a + chunk)
+        for row in mat[a:b].tolist():
             ts = int(row[0])
             m = markets[int(row[_MK])]
-            opx, high, low, close = row[1], row[2], row[3], row[4]
-            last_close[m] = close
+            o, h, l, c = row[1], row[2], row[3], row[4]
+            last_close[m] = c
 
             # 1) uitvoeren van een signaal van de vorige candle (instap op open)
             pend = pending.pop(m, None)
             if (pend is not None and m not in positions and len(positions) < max_positions
-                    and ts >= cooldown_until.get(m, 0) and ts - pend[2] <= 1_800_000 and opx > 0):
+                    and ts >= cooldown_until.get(m, 0) and ts - pend[2] <= 1_800_000 and o > 0):
                 cost = order_amt * buy_mult
                 if cash >= cost:
                     cash -= cost
                     positions[m] = {
-                        "entry": opx, "qty": order_amt / opx, "cost": cost,
-                        "stop": opx - p["atr_stop"] * pend[0], "hi": opx, "regime": pend[1],
+                        "entry": o, "qty": order_amt / o, "cost": cost,
+                        "stop": o - p["atr_stop"] * pend[0], "hi": o, "regime": pend[1],
                     }
 
             # 2) positiebeheer
             pos = positions.get(m)
             if pos is not None:
-                entry_px = pos["entry"]
-                if low <= pos["stop"]:
-                    px = min(pos["stop"], opx)
+                e = pos["entry"]
+                if l <= pos["stop"]:
+                    px = min(pos["stop"], o)
                     proceeds = pos["qty"] * px * sell_mult
                     pnl = proceeds - pos["cost"]
                     cash += proceeds
@@ -587,20 +590,20 @@ def simulate_portfolio_v2(pm, p, capital, size_pct, max_positions, min_order=6.0
                         cooldown_until[m] = ts + cooldown_ms
                     del positions[m]
                 else:
-                    if high > pos["hi"]:
-                        pos["hi"] = high
+                    if h > pos["hi"]:
+                        pos["hi"] = h
                     be_trig = float(p["be_trigger_pct"])
                     bdt = row[18]
                     if 0 < bdt < 25.0:
                         be_trig = min(be_trig, 0.85)
-                    if high >= entry_px * (1 + be_trig / 100.0):
-                        pos["stop"] = max(pos["stop"], entry_px * (1 + be_lock))
+                    if h >= e * (1 + be_trig / 100.0):
+                        pos["stop"] = max(pos["stop"], e * (1 + be_lock))
                     trail = pos["hi"] - p["atr_trail"] * row[7]
                     if trail > pos["stop"]:
                         pos["stop"] = trail
-                    locked = close >= entry_px * (1 + be_lock)
-                    if row[10] >= p["rsi_exit"] or (pos["regime"] == "RANGE" and close >= row[12] and locked):
-                        proceeds = pos["qty"] * close * sell_mult
+                    locked = c >= e * (1 + be_lock)
+                    if row[10] >= p["rsi_exit"] or (pos["regime"] == "RANGE" and c >= row[12] and locked):
+                        proceeds = pos["qty"] * c * sell_mult
                         pnl = proceeds - pos["cost"]
                         cash += proceeds
                         pnls.append(pnl)
@@ -610,7 +613,7 @@ def simulate_portfolio_v2(pm, p, capital, size_pct, max_positions, min_order=6.0
             if m not in positions and ts >= cooldown_until.get(m, 0):
                 bdt = row[18]
                 breaker = row[8] > 2.5 * row[9] or row[17] < -1.5
-                reg, ok = classify_fast(row[6], row[15] > row[16], breaker, close, row[11], row[10],
+                reg, ok = classify_fast(row[6], row[15] > row[16], breaker, c, row[11], row[10],
                                         row[5], row[14], row[13], p, bdt)
                 if ok and use_filters and reg == "TREND" and bdt == bdt and bdt < 15.0:
                     ok = False
@@ -682,6 +685,7 @@ class TradingEngine:
         self.scan_interval = max(60, int(os.getenv("SCAN_INTERVAL_SEC", "240")))
         self.news_interval_sec = max(300, int(os.getenv("NEWS_INTERVAL_SEC", "900")))
         self.auto_trade = _bool("AUTO_TRADE_ENABLED", "true")
+        # Minder vaak zoeken = minder multiple-testing. Elke extra run op dezelfde data vergroot de kans op een toevalstreffer.
         self.auto_ai_every_n_trades = max(1, int(os.getenv("AUTO_AI_EVERY_N_TRADES", "6")))
         self.auto_ai_interval_sec = max(900, int(os.getenv("AUTO_AI_INTERVAL_SEC", "21600")))
         self.auto_ai_batch_count = max(1, min(3, int(os.getenv("AUTO_AI_BATCH_COUNT", "2"))))
@@ -694,6 +698,7 @@ class TradingEngine:
         self.loss_pressure_pct = float(os.getenv("LOSS_PRESSURE_PCT", "0.2"))
         self.max_candidates = max(3, int(os.getenv("MAX_CANDIDATES", "8")))
 
+        # Validatiepoort: alles hier is bewust streng; versoepel via env als je wilt.
         self.gate = {
             "min_trades": int(os.getenv("GATE_MIN_TRADES", "30")),
             "min_holdout_trades": int(os.getenv("GATE_MIN_HOLDOUT_TRADES", "8")),
@@ -888,17 +893,15 @@ class TradingEngine:
             threading.Thread(target=self._push_phone_notification, args=(title, message), daemon=True).start()
 
     def _say(self, msg):
-        ts = now_iso()
-        line = f"{ts} {msg}"
-        with self.lock:
-            self.log.append(line)
-            self.log = self.log[-60:]
-            try:
-                with self._conn() as c:
-                    c.execute("INSERT INTO logs(ts,msg) VALUES(?,?)", (ts, msg))
-                    c.execute("DELETE FROM logs WHERE id <= (SELECT MAX(id) FROM logs) - 500")
-            except sqlite3.Error:
-                pass
+        line = f"{now_iso()} {msg}"
+        self.log.append(line)
+        self.log = self.log[-60:]
+        try:
+            with self.lock, self._conn() as c:
+                c.execute("INSERT INTO logs(ts,msg) VALUES(?,?)", (now_iso(), msg))
+                c.execute("DELETE FROM logs WHERE id <= (SELECT MAX(id) FROM logs) - 500")
+        except sqlite3.Error:
+            pass
 
     def active_strategy(self):
         with self._conn() as c:
@@ -930,6 +933,7 @@ class TradingEngine:
                 matched_market = f"{sym}-EUR"
                 break
         if matched_market == "BTC-EUR":
+            # Tickers alleen herkennen als HOOFDLETTERS in de originele titel ("LINK", niet het woord "link").
             upper_tokens = set(re.findall(r"\b[A-Z0-9]{3,6}\b", title))
             for m in valid_markets:
                 sym = m.split("-")[0]
@@ -1212,8 +1216,8 @@ class TradingEngine:
         h4 = d4.iloc[-2]
         row = {
             "trend_4h": bool(h4.close > h4.ema50),
-            "ema50_4h": round(_fin(h4.ema50), 4),
-            "ema200_4h": round(_fin(h4.ema200), 4),
+            "ema50_4h": round(float(h4.ema50), 4),
+            "ema200_4h": round(float(h4.ema200), 4),
         }
         with self.lock:
             self._h4_cache[market] = (now, row)
@@ -1317,7 +1321,7 @@ class TradingEngine:
 
     def equity(self, prices=None):
         prices = prices or {}
-        return self.cash() + sum(float(t["qty"]) * float(prices.get(t["market"], t["entry_price"])) for t in self.open_trades())
+        return self.cash() + sum(t["qty"] * prices.get(t["market"], t["entry_price"]) for t in self.open_trades())
 
     def _sync_day_equity(self, eq):
         today = today_str()
@@ -1327,7 +1331,7 @@ class TradingEngine:
             cur_day = cur_day_row["value"] if cur_day_row else None
             if cur_day != today or not cur_eq_row:
                 c.execute("INSERT OR REPLACE INTO state VALUES('day',?)", (today,))
-                c.execute("INSERT OR REPLACE INTO state VALUES('day_equity',?)", (str(round(_fin(eq), 6)),))
+                c.execute("INSERT OR REPLACE INTO state VALUES('day_equity',?)", (str(round(eq, 6)),))
                 c.execute("INSERT OR REPLACE INTO state VALUES('halted','0')")
                 return float(eq)
             return float(cur_eq_row["value"])
@@ -1374,29 +1378,28 @@ class TradingEngine:
                 price = sig.get("price")
                 if not price:
                     continue
-                price = float(price)
-                pos["hi"] = max(float(pos.get("hi", pos["entry"])), price)
-                if price >= float(pos["entry"]) * (1 + p["be_trigger_pct"] / 100):
-                    pos["stop"] = max(float(pos["stop"]), float(pos["entry"]) * (1 + p["be_lock_pct"] / 100))
+                pos["hi"] = max(pos.get("hi", pos["entry"]), price)
+                if price >= pos["entry"] * (1 + p["be_trigger_pct"] / 100):
+                    pos["stop"] = max(pos["stop"], pos["entry"] * (1 + p["be_lock_pct"] / 100))
                 trail_mult = 0.85 if (kind == "news_guard" and (m in coin_risk or macro_risk_off)) else 1.0
-                pos["stop"] = max(float(pos["stop"]), float(pos["hi"]) - (p["atr_trail"] * trail_mult) * (float(sig.get("atr") or (price * 0.01))))
-                rsi_v = float(sig.get("rsi") or 50.0)
+                pos["stop"] = max(pos["stop"], pos["hi"] - (p["atr_trail"] * trail_mult) * (sig.get("atr") or (price * 0.01)))
+                rsi_v = sig.get("rsi") or 50.0
                 force_news_exit = kind == "news_guard" and m in coin_risk
-                if price <= float(pos["stop"]) or rsi_v >= p["rsi_exit"] or force_news_exit:
+                if price <= pos["stop"] or rsi_v >= p["rsi_exit"] or force_news_exit:
                     reason = "news_shield_exit" if force_news_exit else ("rsi_take_profit" if rsi_v >= p["rsi_exit"] else "stop")
-                    gross_proceeds = float(pos["qty"]) * price
+                    gross_proceeds = pos["qty"] * price
                     net_proceeds = gross_proceeds * (1.0 - FEE)
-                    cost_basis = float(pos["qty"]) * float(pos["entry"]) * (1.0 + FEE)
+                    cost_basis = pos["qty"] * pos["entry"] * (1.0 + FEE)
                     pnl = net_proceeds - cost_basis
-                    b["cash"] = float(b["cash"]) + net_proceeds
-                    b["closed_trades"] = int(b.get("closed_trades", 0)) + 1
-                    b["realized_pnl"] = round(float(b.get("realized_pnl", 0.0)) + pnl, 4)
+                    b["cash"] += net_proceeds
+                    b["closed_trades"] += 1
+                    b["realized_pnl"] = round(b.get("realized_pnl", 0.0) + pnl, 4)
                     if pnl > 0:
-                        b["wins"] = int(b.get("wins", 0)) + 1
+                        b["wins"] += 1
                     events.append(f"[{cfg['name']}] VERKOOP {m} @ {price:.4f} P&L €{pnl:+.2f} ({reason})")
                     del b_pos[m]
 
-            if len(b_pos) < 2 and float(b["cash"]) >= order_size * (1.0 + FEE):
+            if len(b_pos) < 2 and b["cash"] >= order_size * (1.0 + FEE):
                 if kind == "news_guard" and macro_risk_off:
                     continue
                 for m, sig in signals.items():
@@ -1410,8 +1413,6 @@ class TradingEngine:
                     rsi_v, adx_v = sig.get("rsi"), sig.get("adx")
                     if rsi_v is None or adx_v is None:
                         continue
-                    rsi_v = float(rsi_v)
-                    adx_v = float(adx_v)
                     ok_trend = reg == "TREND" and adx_v >= p["adx_trend"] and p["rsi_trend_min"] <= rsi_v <= p["rsi_trend_max"]
                     ok_range = reg == "RANGE" and adx_v < p["adx_range"] and rsi_v <= p["rsi_range_max"]
                     if kind == "news_surfer":
@@ -1423,7 +1424,7 @@ class TradingEngine:
                         price = float(sig["price"])
                         atr_v = float(sig.get("atr") or (price * 0.01))
                         total_cost = order_size * (1.0 + FEE)
-                        b["cash"] = float(b["cash"]) - total_cost
+                        b["cash"] -= total_cost
                         b_pos[m] = {
                             "market": m,
                             "entry": price,
@@ -1442,11 +1443,11 @@ class TradingEngine:
             pos_val = 0.0
             open_details = []
             for m, pos in sorted(b_pos.items()):
-                cur_px = float((signals.get(m) or {}).get("price") or pos["entry"])
-                pos_val += float(pos["qty"]) * cur_px
-                pnl_eur = round((cur_px * (1.0 - FEE) - float(pos["entry"]) * (1.0 + FEE)) * float(pos["qty"]), 2)
-                open_details.append({"market": m, "pnl_eur": _fin(pnl_eur)})
-            eq = float(b["cash"]) + pos_val
+                cur_px = (signals.get(m) or {}).get("price") or pos["entry"]
+                pos_val += pos["qty"] * cur_px
+                pnl_eur = round((cur_px * (1.0 - FEE) - pos["entry"] * (1.0 + FEE)) * pos["qty"], 2)
+                open_details.append({"market": m, "pnl_eur": pnl_eur})
+            eq = b["cash"] + pos_val
             if b.get("day") != today:
                 b["day"] = today
                 b["day_equity"] = eq
@@ -1456,20 +1457,20 @@ class TradingEngine:
                 "id": bot_id,
                 "name": cfg["name"],
                 "kind": cfg.get("kind", "tech"),
-                "equity": round(_fin(eq), 2),
-                "day_pnl_pct": round(_fin(day_pnl_pct), 2),
+                "equity": round(eq, 2),
+                "day_pnl_pct": round(day_pnl_pct, 2),
                 "open_count": len(b_pos),
                 "open_markets": sorted(b_pos.keys()),
                 "open_details": open_details,
-                "closed_trades": int(b.get("closed_trades", 0)),
-                "wins": int(b.get("wins", 0)),
-                "cake_days": int(b.get("cake_days", 0)),
+                "closed_trades": b.get("closed_trades", 0),
+                "wins": b.get("wins", 0),
+                "cake_days": b.get("cake_days", 0),
             })
 
         standings.sort(key=lambda x: (x["day_pnl_pct"], x["equity"]), reverse=True)
         leader = standings[0] if standings else None
         if leader and bots[leader["id"]].get("last_cake_day") != today:
-            bots[leader["id"]]["cake_days"] = int(bots[leader["id"]].get("cake_days", 0)) + 1
+            bots[leader["id"]]["cake_days"] = bots[leader["id"]].get("cake_days", 0) + 1
             bots[leader["id"]]["last_cake_day"] = today
             leader["cake_days"] = bots[leader["id"]]["cake_days"]
             self._say(f"🎂 Dagkoploper/taartwinnaar: {leader['name']} ({leader['day_pnl_pct']:+.2f}%)")
@@ -1522,11 +1523,11 @@ class TradingEngine:
 
     def _open(self, market, price, atr_v, version, p, equity, regime=None, sent=None, news_note=""):
         sent = sent or self.get_sentiment_context()
-        notional = max(float(equity) * self.position_pct / 100, self.min_order)
+        notional = max(equity * self.position_pct / 100, self.min_order)
         est_cost = notional * (1.0 + FEE)
         if est_cost > self.cash() or notional < self.min_order:
             return None
-        qty, entry, cost = notional / float(price), float(price), est_cost
+        qty, entry, cost = notional / price, price, est_cost
         if self.mode == "live":
             try:
                 res = self._client().placeOrder(market, "buy", "market", {"amountQuote": f"{notional:.2f}"})
@@ -1542,8 +1543,8 @@ class TradingEngine:
             else:
                 self._say(f"Waarschuwing {market}: geen fill-info in orderantwoord, kosten geschat")
         with self.lock, self._conn() as c:
-            stop = entry - float(p["atr_stop"]) * float(atr_v)
-            take = None if is_v2(p) else entry + float(p["atr_take"]) * float(atr_v)
+            stop = entry - p["atr_stop"] * atr_v
+            take = None if is_v2(p) else entry + p["atr_take"] * atr_v
             c.execute(
                 "INSERT INTO trades(market,side,mode,qty,entry_price,stop,stop_price,highest_price,take,status,"
                 "strategy_version,opened_at,regime,fng_score,fng_label,breadth_pct,cost_eur) "
@@ -1566,7 +1567,6 @@ class TradingEngine:
 
     def _close(self, t, price, reason):
         qty = float(t["qty"])
-        price = float(price)
         exit_px = price
         proceeds = qty * price * (1.0 - FEE)
         if t["mode"] == "live":
@@ -1590,7 +1590,7 @@ class TradingEngine:
                 return
             if not isinstance(res, dict) or "error" in res:
                 self._say(f"Live verkoop fout {t['market']}: {res.get('error') if isinstance(res, dict) else res}")
-                return
+                return  # positie blijft open in de administratie
             fi = self._fill_info(res, t["market"])
             if fi:
                 exit_px, proceeds = fi["price"], fi["received"]
@@ -1736,8 +1736,8 @@ class TradingEngine:
         bull = bool(last.ema_f > last.ema_s and p["rsi_min"] <= last.rsi <= p["rsi_max"])
         return {
             "price": float(last.close),
-            "rsi": round(_fin(last.rsi), 1),
-            "atr": round(_fin(last.atr), 4),
+            "rsi": round(float(last.rsi), 1),
+            "atr": round(float(last.atr), 4),
             "reason": "EMA bull + RSI OK" if bull else "Geen EMA/RSI setup",
             "signal": "KOOP" if bull else "WACHT",
             "_atr": float(last.atr),
@@ -1762,18 +1762,18 @@ class TradingEngine:
         )
         return {
             "price": price,
-            "rsi": round(_fin(c.rsi), 1),
-            "adx": round(_fin(c.adx), 1),
-            "atr": round(_fin(c.atr), 4),
-            "atr_pct": round(_fin(c.atr_pct), 2),
-            "vol_ratio": round(_fin(c.volume / c.vsma), 2) if c.vsma else None,
+            "rsi": round(float(c.rsi), 1),
+            "adx": round(float(c.adx), 1),
+            "atr": round(float(c.atr), 4),
+            "atr_pct": round(float(c.atr_pct), 2),
+            "vol_ratio": round(float(c.volume / c.vsma), 2) if c.vsma else None,
             "trend_4h": up,
             "ema50_4h": h4["ema50_4h"],
             "ema200_4h": h4["ema200_4h"],
             "regime": regime,
             "reason": reason,
             "signal": "KOOP" if ok else ("PAUSE" if regime == "PAUSE" else "WACHT"),
-            "bbm": round(_fin(c.bbm), 6),
+            "bbm": round(float(c.bbm), 6),  # publiek, zodat status() de Bollinger-exit kan tonen
             "_atr": float(c.atr),
             "_entry": ok,
             "_bbm": float(c.bbm),
@@ -1781,22 +1781,22 @@ class TradingEngine:
 
     def _manage_v2(self, t, s, p, sent=None):
         sent = sent or self.get_sentiment_context()
-        e, price = float(t["entry_price"]), float(s["price"])
-        hi = max(float(t.get("highest_price") or e), price)
-        stop = float(t.get("stop_price") or t["stop"])
+        e, price = t["entry_price"], s["price"]
+        hi = max(t.get("highest_price") or e, price)
+        stop = t.get("stop_price") or t["stop"]
         be_trig = min(float(p["be_trigger_pct"]), 0.85) if (sent.get("breadth_pct") or 50) < 25.0 else float(p["be_trigger_pct"])
         if price >= e * (1 + be_trig / 100):
             stop = max(stop, e * (1 + float(p["be_lock_pct"]) / 100))
-        eff_trail = float(p["atr_trail"]) * float(sent.get("trail_mult", 1.0))
-        eff_rsi_exit = min(90.0, max(65.0, float(p["rsi_exit"]) + float(sent.get("rsi_exit_shift", 0.0))))
-        stop = max(stop, hi - eff_trail * float(s["atr"]))
+        eff_trail = p["atr_trail"] * sent.get("trail_mult", 1.0)
+        eff_rsi_exit = min(90.0, max(65.0, p["rsi_exit"] + sent.get("rsi_exit_shift", 0.0)))
+        stop = max(stop, hi - eff_trail * s["atr"])
         with self.lock, self._conn() as c:
             c.execute("UPDATE trades SET highest_price=?, stop_price=? WHERE id=?", (hi, stop, t["id"]))
         if price <= stop:
             self._close(t, price, "trailing_stop" if stop > e else "stop")
-        elif float(s["rsi"]) >= eff_rsi_exit:
+        elif s["rsi"] >= eff_rsi_exit:
             self._close(t, price, "rsi_take_profit")
-        elif t.get("regime") == "RANGE" and price >= float(s["_bbm"]) and price >= e * (1 + float(p["be_lock_pct"]) / 100):
+        elif t.get("regime") == "RANGE" and price >= s["_bbm"] and price >= e * (1 + p["be_lock_pct"] / 100):
             self._close(t, price, "bollinger_middle")
         else:
             self._check_sell_now_advice(t, s, stop, eff_rsi_exit, p)
@@ -1805,6 +1805,8 @@ class TradingEngine:
         return self._analyze_v2(m, p, breaker, breadth_pct=breadth_pct) if v2 else self._analyze_legacy(m, p)
 
     def _heavy_loss_coins_locked(self):
+        """Munten met recent netto verlies. Alleen laatste N dagen en schaalbaar met kapitaal
+        (v2 blokkeerde een munt voor altijd na een verlies van EUR 0,15)."""
         cutoff = (datetime.now(timezone.utc) - timedelta(days=self.loss_pressure_days)).isoformat(timespec="seconds")
         threshold = -max(0.15, self.start_capital * self.loss_pressure_pct / 100.0)
         with self._conn() as c:
@@ -1821,6 +1823,7 @@ class TradingEngine:
 
     # ------------------------------------------------------------------ afwijkingsmonitor
     def _check_degradation_locked(self):
+        """Pauzeer nieuwe instappen als de laatste N trades samen te veel verlies geven."""
         if self._get("entries_paused") == "1":
             return True
         base_id = int(self._get("degrade_after_id", "0") or 0)
@@ -1880,6 +1883,7 @@ class TradingEngine:
 
         def _loop():
             self._say(f"Autobot 24/7 actief (scan elke {self.scan_interval}s, auto_trade={self.auto_trade}, auto_factory={self.auto_factory_enabled}, mode={self.mode})")
+            # Zware startup-taak in eigen thread zodat de eerste scan niet minutenlang wacht.
             threading.Thread(target=self._safe_ensure_v2, daemon=True).start()
             while not self._stop_event.is_set():
                 if self.auto_trade:
@@ -2048,6 +2052,9 @@ class TradingEngine:
 
     # ------------------------------------------------------------------ backtest-data
     def _backtest_bundle(self, bars=None):
+        """Haalt candles op (30 min gecached) en bouwt de numpy-matrix voor de portefeuillesimulatie.
+        Inclusief marktbreedte (% markten met 4H-uptrend) per tijdstip, zodat de backtest dezelfde
+        breadth-drempels gebruikt als de live bot."""
         bars = int(bars or self.backtest_bars)
         with self._bt_lock:
             c = self._bt_cache
@@ -2093,6 +2100,8 @@ class TradingEngine:
             return bundle
 
     def _holdout_start(self, t0, t1):
+        """Vast hold-out-begin: de data erna wordt nooit door de zoekfase gezien. Pas als het hold-out te groot
+        wordt (zoekdata < 35%) of te klein (< 10%) wordt opnieuw verankerd op 70% van de periode."""
         span = max(1.0, t1 - t0)
         raw = self._get("holdout_start_ts")
         hs = float(raw) if raw else None
@@ -2136,6 +2145,9 @@ class TradingEngine:
         )
 
     def backtest_params(self, params, bundle=None):
+        """Zoekfase-evaluatie. Gebruikt NOOIT het hold-out. Alle cijfers zijn portefeuille-simulaties.
+        in_sample = eerste 60% van de zoekperiode, out_of_sample (= portfolio_oos) = laatste 40%,
+        recent_window = tweede helft van de zoekperiode."""
         p = sanitize_params({**params, "engine": V2_ENGINE})
         bundle = bundle or self._backtest_bundle()
         pm = bundle["pm"]
@@ -2184,6 +2196,13 @@ class TradingEngine:
         return sanitize_params({**q, "engine": V2_ENGINE})
 
     def validate_candidate(self, params, bundle=None, fail_fast=False):
+        """Strenge poort vóór een strategie live mag. Onderdelen (in volgorde, goedkoop eerst):
+        1. hold-out (data die de zoekfase nooit zag): winst, profit factor, drawdown, aantal trades
+        2. volledige periode: minimaal aantal trades, drawdown, positief
+        3. kostenstress: dubbele fees + slippage moet nog steeds winst geven
+        4. walk-forward folds: 4 opeenvolgende periodes, minimaal N positief
+        5. parameter-buren: +-10% variatie, meerderheid moet winstgevend blijven (anti-overfit)
+        6. bootstrap: onderkant van het betrouwbaarheidsinterval van de gemiddelde trade moet > 0 zijn"""
         bundle = bundle or self._backtest_bundle()
         pm = bundle["pm"]
         z = self._zones(pm)
@@ -2202,6 +2221,7 @@ class TradingEngine:
             out["reasons"] = reasons
             return out
 
+        # 1) hold-out
         ho = self._sim(pm, p, z["hs"], z["end"])
         out["holdout"] = ho
         if ho["trades"] < g["min_holdout_trades"]:
@@ -2215,6 +2235,7 @@ class TradingEngine:
         if reasons and fail_fast:
             return finish()
 
+        # 2) volledige periode
         full = self._sim(pm, p, z["t0"], z["end"], trades=True)
         pnls = full.pop("trade_pnls", [])
         out["full"] = full
@@ -2227,6 +2248,7 @@ class TradingEngine:
         if reasons and fail_fast:
             return finish()
 
+        # 3) kostenstress
         stress = self._sim(pm, p, z["t0"], z["end"], mult=2.0)
         out["stress_2x"] = stress
         if stress["net_pnl_pct"] <= 0:
@@ -2234,6 +2256,7 @@ class TradingEngine:
         if reasons and fail_fast:
             return finish()
 
+        # 4) walk-forward folds
         folds = [self._sim(pm, p, a, b) for a, b in z["folds"]]
         pos_folds = sum(1 for f in folds if f["net_pnl_pct"] > 0)
         out["folds"] = [{"trades": f["trades"], "net_pnl_pct": f["net_pnl_pct"], "max_dd_pct": f["max_dd_pct"]} for f in folds]
@@ -2243,18 +2266,20 @@ class TradingEngine:
         if reasons and fail_fast:
             return finish()
 
+        # 5) parameter-buren
         if g["neighbors"] > 0:
             seed = int(hashlib.sha1(json.dumps(p, sort_keys=True).encode()).hexdigest()[:8], 16)
             rng = random.Random(seed)
             res = [self._sim(pm, self._perturb_params(p, rng), z["t0"], z["end"])["net_pnl_pct"] for _ in range(g["neighbors"])]
             frac = sum(1 for x in res if x > 0) / len(res)
             med = float(np.median(res))
-            out["neighbors"] = {"n": len(res), "positive_frac": round(frac, 2), "median_pnl_pct": round(_fin(med), 2)}
+            out["neighbors"] = {"n": len(res), "positive_frac": round(frac, 2), "median_pnl_pct": round(med, 2)}
             if frac < g["neighbor_min_frac"] or med < 0:
                 reasons.append(f"parameter-buren: {frac:.0%} winstgevend, mediaan {med:+.2f}% (fragiele parameters)")
             if reasons and fail_fast:
                 return finish()
 
+        # 6) bootstrap
         if len(pnls) >= 10:
             arr = np.asarray(pnls, dtype=float)
             rng_np = np.random.default_rng(12345)
@@ -2303,7 +2328,7 @@ class TradingEngine:
         with self.lock, self._conn() as c:
             cur = c.execute(
                 "INSERT INTO strategies(params,status,source,score,backtest,rationale,created_at,label) VALUES(?,?,?,?,?,?,?,?)",
-                (json.dumps(params), status, source, _fin(score), json.dumps(backtest), str(rationale)[:500], now_iso(), label),
+                (json.dumps(params), status, source, score, json.dumps(backtest), str(rationale)[:500], now_iso(), label),
             )
             version = cur.lastrowid
         self._prune_strategies()
@@ -2334,14 +2359,18 @@ class TradingEngine:
     # ------------------------------------------------------------------ Idea Factory
     @staticmethod
     def _mutate(base, overrides, rng, intensity=0.35):
+        """Lokale zoektocht rond een archetype (gauss, 8% van de range) in plaats van uniform over alle
+        grenzen: veel minder vrijheidsgraden en dus minder kans op toevalstreffers."""
         c = dict(base)
         c.update(overrides)
-        for k, (lo, hi, _) in PARAM_BOUNDS_V2.items():
+        for k, (lo, hi, typ) in PARAM_BOUNDS_V2.items():
             if rng.random() < intensity:
                 c[k] = round(min(hi, max(lo, rng.gauss(float(c[k]), (hi - lo) * 0.08))), 2)
         return sanitize_params({**c, "engine": V2_ENGINE})
 
     def run_idea_factory(self, iterations=None, promote_best=True):
+        """Zoekt kandidaten op de zoekperiode, valideert de beste robuuste kandidaten daarna op het hold-out
+        en de rest van de validatiepoort. Alleen geslaagde kandidaten worden opgeslagen."""
         with self.lock:
             if self._factory_running:
                 return self.get_idea_factory_state()
@@ -2460,6 +2489,7 @@ class TradingEngine:
 
     # ------------------------------------------------------------------ rapport
     def build_improvement_report(self):
+        """Genereert een gestructureerd verbeterlog & diagnose-rapport voor code- en strategie-optimalisatie."""
         ver, p = self.active_strategy()
         sent = self.get_sentiment_context()
         news = self.get_news_overview()
@@ -2648,6 +2678,8 @@ class TradingEngine:
             )
 
     def switch_strategy(self, version=None, use_best_candidate=False, force=False):
+        """Wisselt alleen na: gate geslaagd (max 12u oud, anders opnieuw gevalideerd), hold-out beter dan de
+        actieve strategie, en wisselcooldown verstreken. Met force=True worden deze controles overgeslagen."""
         target = self._pick_switch_target(version, use_best_candidate)
         if not force:
             last = float(self._get("last_switch_ts", "0") or 0)
@@ -2662,6 +2694,7 @@ class TradingEngine:
         return {"active_version": int(target)}
 
     def approve(self, version):
+        """Handmatige goedkeuring door een mens: omzeilt de poort bewust (de verantwoordelijkheid ligt bij jou)."""
         with self._conn() as c:
             r = c.execute("SELECT status, backtest FROM strategies WHERE version=?", (version,)).fetchone()
         if not r:
@@ -2744,7 +2777,7 @@ class TradingEngine:
         parsed = json.loads(raw[s_idx : e_idx + 1])
         params = sanitize_params({**parsed.get("params", {}), "engine": V2_ENGINE})
         if self._strategy_exists(params):
-            return None
+            return None  # duplicaat, niets opslaan
         bt = self.backtest_params(params, bundle=bundle)
         if bt["robust"]:
             gate = self.validate_candidate(params, bundle=bundle, fail_fast=True)
@@ -2786,7 +2819,7 @@ class TradingEngine:
                     )
                 ]
             bundle = self._backtest_bundle()
-            base_bt = self.backtest_params(cur, bundle=bundle)
+            base_bt = self.backtest_params(cur, bundle=bundle)  # baseline 1x per batch
             client = genai.Client(api_key=key)
             models = self._pick_models(client)
             hints = [
@@ -2817,12 +2850,12 @@ class TradingEngine:
                 self.refresh_news(force=True)
             except Exception:
                 pass
-        prices = {m: float(s["price"]) for m, s in self.last_signals.items() if isinstance(s, dict) and "price" in s}
+        prices = {m: s["price"] for m, s in self.last_signals.items() if "price" in s}
         eq = self.equity(prices)
         day_eq = self._sync_day_equity(eq)
         _, params = self.active_strategy()
         sent = self.get_sentiment_context()
-        eff_rsi_exit = min(90.0, max(65.0, float(params.get("rsi_exit", 75.0)) + float(sent.get("rsi_exit_shift", 0.0))))
+        eff_rsi_exit = min(90.0, max(65.0, float(params.get("rsi_exit", 75.0)) + sent.get("rsi_exit_shift", 0.0)))
         open_trades_raw = self.open_trades()
         open_markets_now = [t["market"] for t in open_trades_raw]
         with self.lock:
@@ -2837,7 +2870,7 @@ class TradingEngine:
             sell_reasons = []
             if stop_px > 0 and cur_px <= stop_px * 1.004:
                 sell_reasons.append(f"dicht bij/onder stop (€{stop_px:.4f})")
-            if float(sig.get("rsi") or 0) >= eff_rsi_exit:
+            if (sig.get("rsi") or 0) >= eff_rsi_exit:
                 sell_reasons.append(f"RSI {sig.get('rsi')} >= {eff_rsi_exit:.1f}")
             if t.get("regime") == "RANGE" and sig.get("bbm") and cur_px >= float(sig["bbm"]) and cur_px >= float(t["entry_price"]) * (1 + float(params.get("be_lock_pct", 0.6)) / 100):
                 sell_reasons.append("Bollinger-midden met winstlock")
@@ -2862,24 +2895,24 @@ class TradingEngine:
         with self._conn() as c:
             closed = [dict(r) for r in c.execute("SELECT * FROM trades WHERE status='closed' ORDER BY id DESC LIMIT 20")]
             strategies = [dict(r) for r in c.execute("SELECT * FROM strategies ORDER BY version DESC LIMIT 12")]
-        total_pnl = sum(float(t["pnl_eur"] or 0.0) for t in closed)
+        total_pnl = sum(t["pnl_eur"] or 0 for t in closed)
         version = self.active_strategy()[0]
         for s in strategies:
             s["params"] = json.loads(s["params"])
             s["backtest"] = json.loads(s["backtest"]) if s["backtest"] else None
         return {
             "mode": self.mode,
-            "equity": round(_fin(eq), 2),
-            "cash": round(_fin(self.cash()), 2),
+            "equity": round(eq, 2),
+            "cash": round(self.cash(), 2),
             "start_capital": self.start_capital,
-            "pnl_total_pct": round(_fin((eq / self.start_capital - 1) * 100), 2),
-            "pnl_today_pct": round(_fin((eq - day_eq) / day_eq * 100 if day_eq else 0.0), 2),
+            "pnl_total_pct": round((eq / self.start_capital - 1) * 100, 2),
+            "pnl_today_pct": round((eq - day_eq) / day_eq * 100, 2) if day_eq else 0.0,
             "halted": self._get("halted") == "1",
             "entries_paused": self._get("entries_paused") == "1",
             "max_daily_loss_pct": self.max_daily_loss,
             "open_trades": open_list,
             "closed_trades": closed,
-            "closed_pnl_eur": round(_fin(total_pnl), 2),
+            "closed_pnl_eur": round(total_pnl, 2),
             "signals": self.last_signals,
             "sentiment": sent,
             "news": self.get_news_overview(),
@@ -2903,211 +2936,3 @@ class TradingEngine:
             "scan_log": getattr(self, "scan_log", []),
             "engine": V2_ENGINE if is_v2(params) else "legacy",
         }
-```[cite: 20]
-
----
-
-### Volledige `app.py`
-
-```python
-from contextlib import asynccontextmanager
-import hmac
-import math
-import os
-from pathlib import Path
-
-from fastapi import Depends, FastAPI, Header, HTTPException
-from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import BaseModel
-
-from engine import TradingEngine
-
-engine = TradingEngine()
-TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "index.html"
-
-# Beveiliging: stel API_TOKEN in (Railway variable). Alle POST-endpoints vereisen dan header X-API-Key.
-# Zet PROTECT_READS=true om ook de GET-endpoints (status, brief) af te schermen.
-API_TOKEN = os.getenv("API_TOKEN", "").strip()
-PROTECT_READS = os.getenv("PROTECT_READS", "false").strip().lower() in ("1", "true", "yes", "on")
-EXPOSE_NTFY_TOPIC = os.getenv("EXPOSE_NTFY_TOPIC", "false").strip().lower() in ("1", "true", "yes", "on")
-
-
-def _check_token(x_api_key: str):
-    if not API_TOKEN:
-        if engine.mode == "live":
-            raise HTTPException(status_code=503, detail="Stel API_TOKEN in voordat je live-mode gebruikt")
-        return
-    if not hmac.compare_digest(x_api_key or "", API_TOKEN):
-        raise HTTPException(status_code=401, detail="Niet toegestaan")
-
-
-def require_token(x_api_key: str = Header(default="")):
-    _check_token(x_api_key)
-
-
-def require_token_reads(x_api_key: str = Header(default="")):
-    if PROTECT_READS:
-        _check_token(x_api_key)
-
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    engine.start_scheduler()
-    try:
-        yield
-    finally:
-        engine.stop_scheduler()
-
-
-def _json_safe(o):
-    """NaN/inf zijn geen geldige JSON (Starlette geeft dan een 500). Zet ze om naar null."""
-    if isinstance(o, float):
-        return o if math.isfinite(o) else None
-    if isinstance(o, dict):
-        return {k: _json_safe(v) for k, v in o.items()}
-    if isinstance(o, (list, tuple, set)):
-        return [_json_safe(v) for v in o]
-    if hasattr(o, "item") and not isinstance(o, (str, bytes)):
-        try:
-            return _json_safe(o.item())
-        except Exception:
-            return str(o)
-    return o
-
-
-class SafeJSONResponse(JSONResponse):
-    def render(self, content) -> bytes:
-        return super().render(_json_safe(content))
-
-
-app = FastAPI(title="Bitvavo Trading Engine", lifespan=lifespan, default_response_class=SafeJSONResponse)
-
-
-class MarketPayload(BaseModel):
-    market: str
-
-
-class VersionPayload(BaseModel):
-    version: int
-
-
-class SwitchStrategyPayload(BaseModel):
-    version: int | None = None
-    best_candidate: bool = False
-    force: bool = False
-
-
-class IdeaFactoryPayload(BaseModel):
-    iterations: int = 120
-    promote_best: bool = True
-
-
-@app.get("/healthz")
-def healthz():
-    return {"status": "ok", "mode": engine.mode}
-
-
-@app.get("/api/status", dependencies=[Depends(require_token_reads)])
-def api_status():
-    data = engine.status()
-    if not EXPOSE_NTFY_TOPIC:
-        data.pop("ntfy_topic", None)
-    return SafeJSONResponse(data)
-
-
-@app.get("/api/improvement-brief", dependencies=[Depends(require_token_reads)])
-def api_improvement_brief():
-    return SafeJSONResponse(engine.build_improvement_report())
-
-
-@app.post("/api/strategy/switch", dependencies=[Depends(require_token)])
-def api_strategy_switch(payload: SwitchStrategyPayload):
-    try:
-        return engine.switch_strategy(
-            version=payload.version,
-            use_best_candidate=payload.best_candidate,
-            force=payload.force,
-        )
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-
-@app.post("/api/strategy/validate", dependencies=[Depends(require_token)])
-def api_strategy_validate(payload: VersionPayload):
-    try:
-        return engine.validate_version(payload.version)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.post("/api/entries/resume", dependencies=[Depends(require_token)])
-def api_entries_resume():
-    return engine.resume_entries()
-
-
-@app.post("/api/scan", dependencies=[Depends(require_token)])
-def api_scan():
-    started = engine.start_background_scan(source="manual")
-    return {"started": started, "is_scanning": engine.is_scanning}
-
-
-@app.post("/api/news/refresh", dependencies=[Depends(require_token)])
-def api_news_refresh():
-    engine.refresh_news(force=True)
-    return {"ok": True}
-
-
-@app.post("/api/buy", dependencies=[Depends(require_token)])
-def api_buy(payload: MarketPayload):
-    try:
-        return engine.manual_buy(payload.market)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-
-@app.post("/api/sell", dependencies=[Depends(require_token)])
-def api_sell(payload: MarketPayload):
-    try:
-        return engine.manual_sell(payload.market)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-
-@app.post("/api/ai/propose", dependencies=[Depends(require_token)])
-def api_ai_propose():
-    try:
-        return engine.propose_ai_improvement()
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-
-@app.post("/api/strategy/approve", dependencies=[Depends(require_token)])
-def api_strategy_approve(payload: VersionPayload):
-    ok = engine.approve(payload.version)
-    if not ok:
-        raise HTTPException(status_code=404, detail="Strategieversie niet gevonden")
-    return {"approved": True, "version": payload.version}
-
-
-@app.post("/api/factory/run", dependencies=[Depends(require_token)])
-def api_factory_run(payload: IdeaFactoryPayload):
-    try:
-        return engine.run_idea_factory(iterations=payload.iterations, promote_best=payload.promote_best)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-
-@app.get("/", response_class=HTMLResponse)
-def index():
-    if TEMPLATE_PATH.exists():
-        return TEMPLATE_PATH.read_text(encoding="utf-8")
-    return "<h1>Bitvavo Trading Engine</h1><p>Plaats templates/index.html om het volledige dashboard te laden.</p>"
-
-
-if __name__ == "__main__":
-    import uvicorn
-
-    port = int(os.getenv("PORT", "8000"))
-    uvicorn.run("app:app", host="0.0.0.0", port=port)
