@@ -53,6 +53,76 @@ FNG_API = "https://api.alternative.me/fng/?limit=2"
 V2_ENGINE = "V2_PRO_REGIME"
 V2_LABEL = "V2.0_MULTI_REGIME"
 FEE = float(os.getenv("FEE_PCT", "0.25")) / 100.0
+STABLE_BASES = {
+    "USDC", "USDT", "EUROP", "EURC", "EURCV", "EURI", "EURE", "EURQ", "EURS", "EURT", "DAI", "PYUSD",
+    "FDUSD", "TUSD", "USDE", "USDS", "USD1", "RLUSD", "USDP", "USDQ", "BUSD", "GUSD", "FRAX", "LUSD", "USDD",
+}
+
+
+def is_stablecoin(market):
+    return str(market).upper().split("-")[0] in STABLE_BASES
+
+
+class BitvavoRateGuard:
+    """Houdt het Bitvavo-gewichtslimiet (1000/min per IP) bij en pauzeert alle calls tijdens een ban."""
+
+    def __init__(self, low_water=150):
+        self.lock = threading.Lock()
+        self.low_water = low_water
+        self.remaining = None
+        self.reset_at = 0.0
+        self.ban_until = 0.0
+        self.bans = 0
+
+    def pause_left(self, essential=False):
+        now = time.time()
+        with self.lock:
+            if now < self.ban_until:
+                return self.ban_until - now
+            if self.remaining is not None and now < self.reset_at:
+                floor = 15 if essential else self.low_water
+                if self.remaining < floor:
+                    return self.reset_at - now
+        return 0.0
+
+    def check(self, essential=False):
+        left = self.pause_left(essential)
+        if left > 0:
+            raise RuntimeError(f"Bitvavo rate-limit pauze ({left:.0f}s)")
+
+    def update(self, headers):
+        try:
+            rem = headers.get("bitvavo-ratelimit-remaining")
+            rst = headers.get("bitvavo-ratelimit-resetat")
+            with self.lock:
+                if rem is not None:
+                    self.remaining = int(rem)
+                if rst:
+                    self.reset_at = int(rst) / 1000.0
+        except (TypeError, ValueError):
+            pass
+
+    def on_limit_error(self, body=""):
+        m = re.search(r"(\d{13})", body or "")
+        now = time.time()
+        with self.lock:
+            self.bans += 1
+            until = int(m.group(1)) / 1000.0 if m else now + min(300, 60 * self.bans)
+            self.ban_until = max(self.ban_until, until, now + 5)
+            return self.ban_until - now
+
+    def state(self):
+        left = self.pause_left()
+        with self.lock:
+            return {
+                "paused": left > 0,
+                "pause_left_sec": round(left),
+                "weight_remaining": self.remaining,
+                "bans": self.bans,
+            }
+
+
+RATE_GUARD = BitvavoRateGuard(low_water=int(os.getenv("RATE_LIMIT_LOW_WATER", "150")))
 SLIP = float(os.getenv("SLIPPAGE_PCT", "0.05")) / 100.0
 
 NEWS_FEEDS = [
@@ -672,7 +742,7 @@ class TradingEngine:
         self.start_capital = float(os.getenv("START_CAPITAL_EUR", "200.0"))
         self.position_pct = float(os.getenv("POSITION_SIZE_PCT", "5.0"))
         self.min_order = float(os.getenv("MIN_ORDER_EUR", "6.0"))
-        self.max_positions = max(10, int(os.getenv("MAX_OPEN_POSITIONS", "10")))
+        self.max_positions = max(1, int(os.getenv("MAX_OPEN_POSITIONS", "10")))
         self.max_daily_loss = float(os.getenv("MAX_DAILY_LOSS_PCT", "5.0"))
         self.ntfy_topic = os.getenv("NTFY_TOPIC", "").strip()
         self.ntfy_server = os.getenv("NTFY_SERVER", "https://ntfy.sh").strip().rstrip("/")
@@ -688,7 +758,7 @@ class TradingEngine:
         self.markets_cache_ttl = max(120, int(os.getenv("MARKETS_CACHE_TTL_SEC", "600")))
         self.h4_cache_ttl = max(60, int(os.getenv("H4_CACHE_TTL_SEC", "300")))
         self.fast_tick_sec = max(1.0, float(os.getenv("FAST_TICK_SEC", "1.5")))
-        self.scan_interval = max(3, int(os.getenv("SCAN_INTERVAL_SEC", "6")))
+        self.scan_interval = max(20, int(os.getenv("SCAN_INTERVAL_SEC", "60")))
         self.news_interval_sec = max(300, int(os.getenv("NEWS_INTERVAL_SEC", "900")))
         self.auto_trade = _bool("AUTO_TRADE_ENABLED", "true")
         self.auto_ai_every_n_trades = max(1, int(os.getenv("AUTO_AI_EVERY_N_TRADES", "6")))
@@ -698,6 +768,8 @@ class TradingEngine:
         self.auto_factory_interval_sec = max(900, int(os.getenv("AUTO_FACTORY_INTERVAL_SEC", "21600")))
         self.auto_factory_iterations = max(40, min(400, int(os.getenv("AUTO_FACTORY_ITERATIONS", "120"))))
         self.coin_stop_cooldown_sec = max(1800, int(os.getenv("COIN_STOP_COOLDOWN_SEC", "14400")))
+        self.reentry_cooldown_sec = max(0, int(os.getenv("REENTRY_COOLDOWN_SEC", "1800")))
+        self.allow_stablecoins = _bool("ALLOW_STABLECOINS", "false")
         self.backtest_bars = max(1500, min(20000, int(os.getenv("BACKTEST_BARS", "8000"))))
         self.loss_pressure_days = max(1, int(os.getenv("LOSS_PRESSURE_DAYS", "7")))
         self.loss_pressure_pct = float(os.getenv("LOSS_PRESSURE_PCT", "0.2"))
@@ -722,6 +794,10 @@ class TradingEngine:
         self.degrade_pct = abs(float(os.getenv("DEGRADE_MAX_LOSS_PCT", "3.0")))
 
         self._eur_markets_cache = (0.0, [])
+        self._eur_markets_retry_at = 0.0
+        self._coin_exit_times = {}
+        self._last_tick_ts = 0.0
+        self._rate_warned_at = 0.0
         self._h4_cache = {}
         self._bt_cache = None
         self._fng_cache = (0.0, None)
@@ -917,6 +993,7 @@ class TradingEngine:
 
     def _say(self, msg):
         line = f"{now_iso()} {msg}"
+        print(f"[engine] {line}", flush=True)
         self.log.append(line)
         self.log = self.log[-60:]
         try:
@@ -970,7 +1047,7 @@ class TradingEngine:
         if not force and (now - self._news_last_fetch) < self.news_interval_sec:
             return
         self._news_last_fetch = now
-        valid_markets = set(self.scan_markets())
+        valid_markets = set(self.known_markets())
         new_count = 0
 
         for feed in NEWS_FEEDS:
@@ -1204,17 +1281,31 @@ class TradingEngine:
         }
 
     # ------------------------------------------------------------------ marktdata
-    @staticmethod
-    def _http(url, retries=2, timeout=8):
+    def _http(self, url, retries=2, timeout=8, essential=False):
+        bitvavo = url.startswith(API)
         req = urllib.request.Request(url, headers={"User-Agent": "trading-engine/3.0"})
         for attempt in range(retries + 1):
+            if bitvavo:
+                RATE_GUARD.check(essential=essential)
             try:
                 with urllib.request.urlopen(req, timeout=timeout) as r:
+                    if bitvavo:
+                        RATE_GUARD.update(r.headers)
                     return json.loads(r.read())
             except urllib.error.HTTPError as e:
-                if e.code == 429 and attempt < retries:
-                    time.sleep(0.5 * (attempt + 1))
-                    continue
+                if bitvavo:
+                    RATE_GUARD.update(e.headers or {})
+                    body = ""
+                    try:
+                        body = e.read().decode("utf-8", "ignore")
+                    except Exception:
+                        pass
+                    if e.code == 429 or '"errorCode":105' in body.replace(" ", ""):
+                        left = RATE_GUARD.on_limit_error(body)
+                        if time.time() - self._rate_warned_at > 60:
+                            self._rate_warned_at = time.time()
+                            self._say(f"Bitvavo rate-limit bereikt: alle API-calls {left:.0f}s gepauzeerd")
+                        raise RuntimeError(f"Bitvavo rate-limit (pauze {left:.0f}s)") from e
                 raise
             except Exception:
                 if attempt < retries:
@@ -1278,8 +1369,12 @@ class TradingEngine:
         ts, cached = self._eur_markets_cache
         if cached and now - ts < self.markets_cache_ttl:
             return [m for m in cached if m not in self.excluded and "SHIB" not in m]
+        if cached and now < self._eur_markets_retry_at:
+            return [m for m in cached if m not in self.excluded]
+        if not cached and now < self._eur_markets_retry_at:
+            return [m for m in self.default_markets if m not in self.excluded]
         try:
-            raw = self._http(f"{API}/markets", retries=2, timeout=10)
+            raw = self._http(f"{API}/markets", retries=0, timeout=10)
             found = sorted({
                 str(item.get("market", "")).upper()
                 for item in raw
@@ -1291,8 +1386,20 @@ class TradingEngine:
                 self._eur_markets_cache = (now, found)
                 return [m for m in found if m not in self.excluded]
         except Exception as e:
-            self._say(f"Kon alle EUR-markten niet ophalen: {e}")
+            self._eur_markets_retry_at = now + 120
+            self._say(f"Kon alle EUR-markten niet ophalen: {e}" + (" (vorige lijst gebruikt)" if cached else ""))
+        if cached:
+            return [m for m in cached if m not in self.excluded]
         return [m for m in self.default_markets if m not in self.excluded]
+
+    def known_markets(self):
+        """Marktlijst zonder netwerkcall (voor dashboard/status)."""
+        cached = self._eur_markets_cache[1] if self.scan_all_eur else []
+        ms = list(cached or self.default_markets)
+        for t in self.open_trades():
+            if t["market"] not in ms:
+                ms.append(t["market"])
+        return [m for m in ms if m not in self.excluded]
 
     def _top_liquid_eur_markets(self, limit=25):
         candidates = set(self._all_eur_markets())
@@ -1594,6 +1701,22 @@ class TradingEngine:
         self.notify("buy", market, f"KOOP {market}", f"{msg} — stop rond {stop:.4f}", cooldown_sec=60)
         return True
 
+    @staticmethod
+    def _eff_rsi_exit(p, sent):
+        return min(90.0, max(66.0, _fin(p.get("rsi_exit"), 77.0) + _fin((sent or {}).get("rsi_exit_shift"), 0.0)))
+
+    def _entry_block_reason(self, market, rsi_v, p, sent):
+        """Gedeelde instap-filters voor scan- en F1-instappen (voorkomt koop/verkoop-churn)."""
+        if not self.allow_stablecoins and is_stablecoin(market):
+            return "Stablecoin: geen handel"
+        last_exit = self._coin_exit_times.get(market, 0.0)
+        if self.reentry_cooldown_sec and (time.time() - last_exit) < self.reentry_cooldown_sec:
+            return "Herinstap-rust na recente verkoop"
+        cap = self._eff_rsi_exit(p, sent) - 5.0
+        if rsi_v is not None and _fin(rsi_v, 0.0) >= cap:
+            return f"RSI {_fin(rsi_v, 0.0):.1f} te dicht bij verkoopgrens ({cap + 5.0:.0f})"
+        return ""
+
     def _close(self, t, price, reason):
         qty = float(t["qty"])
         exit_px = price
@@ -1631,6 +1754,7 @@ class TradingEngine:
                 "UPDATE trades SET status='closed',exit_price=?,pnl_eur=?,closed_at=?,reason=? WHERE id=?",
                 (exit_px, pnl, now_iso(), reason, t["id"]),
             )
+        self._coin_exit_times[t["market"]] = time.time()
         if reason in ("stop", "trailing_stop") and pnl < 0:
             self._coin_stop_times[t["market"]] = time.time()
             self._set("coin_stop_times", json.dumps(self._coin_stop_times))
@@ -1729,6 +1853,8 @@ class TradingEngine:
         m = str(market).upper().strip()
         if not m.endswith("-EUR") or m in self.excluded or "SHIB" in m:
             raise ValueError(f"Markt {m} is uitgesloten of ongeldig")
+        if not self.allow_stablecoins and is_stablecoin(m):
+            raise ValueError(f"{m} is een stablecoin; zet ALLOW_STABLECOINS=true om hierin te handelen")
         with self.lock:
             open_list = self.open_trades()
             open_m = {t["market"] for t in open_list}
@@ -1761,13 +1887,17 @@ class TradingEngine:
             if not target:
                 raise ValueError(f"Geen open positie gevonden voor {m}")
             sig_price = (self.last_signals.get(m) or {}).get("price")
-            if sig_price:
+            tick_fresh = (time.time() - self._last_tick_ts) <= 15.0
+            if sig_price and tick_fresh:
                 price = float(sig_price)
             else:
-                df = self.candles(m, 5, "15m")
-                if df.empty:
+                try:
+                    raw = self._http(f"{API}/ticker/price?market={m}", retries=0, timeout=4, essential=True)
+                except Exception as e:
+                    raise ValueError(f"Geen actuele koers beschikbaar voor {m}: {e}")
+                price = _fin((raw or {}).get("price") if isinstance(raw, dict) else None, 0.0)
+                if price <= 0:
                     raise ValueError(f"Geen actuele koers beschikbaar voor {m}")
-                price = _fin(df.iloc[-1].close, float(target["entry_price"]))
             self._close(target, price, "manual_sell")
             return {"market": m, "price": price}
 
@@ -1893,7 +2023,7 @@ class TradingEngine:
 
         trail_scale = 0.88 if peak_gain_pct >= 2.5 else 1.0
         eff_trail = _fin(p.get("atr_trail"), 2.1) * _fin(sent.get("trail_mult"), 1.0) * trail_scale
-        eff_rsi_exit = min(90.0, max(66.0, _fin(p.get("rsi_exit"), 77.0) + _fin(sent.get("rsi_exit_shift"), 0.0)))
+        eff_rsi_exit = self._eff_rsi_exit(p, sent)
         trail_stop = hi - eff_trail * atr_v
         if math.isfinite(trail_stop):
             stop = max(stop, trail_stop)
@@ -1901,7 +2031,7 @@ class TradingEngine:
             c.execute("UPDATE trades SET highest_price=?, stop_price=? WHERE id=?", (hi, stop, t["id"]))
         if stop > 0 and price <= stop:
             self._close(t, price, "trailing_stop" if stop > e else "stop")
-        elif rsi_v >= eff_rsi_exit:
+        elif rsi_v >= eff_rsi_exit and gain_pct >= be_lock:
             self._close(t, price, "rsi_take_profit")
         elif gain_pct >= 1.85 and rsi_v >= (eff_rsi_exit - 4.0) and tick_pct <= -0.35:
             self._close(t, price, "momentum_take_profit")
@@ -1990,7 +2120,7 @@ class TradingEngine:
     def _fast_tick_once(self):
         """Formule 1 pit-crew tick: actuele koersen, stops, exits en snelle momentum-reactie op seconden."""
         try:
-            t_raw = self._http(f"{API}/ticker/price", retries=0, timeout=2.5)
+            t_raw = self._http(f"{API}/ticker/price", retries=0, timeout=2.5, essential=True)
         except Exception:
             return
         if not isinstance(t_raw, list):
@@ -2003,6 +2133,9 @@ class TradingEngine:
                 live_px[mk] = px
         if not live_px:
             return
+        now = time.time()
+        fresh = (now - self._last_tick_ts) <= max(5.0, 3 * self.fast_tick_sec)
+        self._last_tick_ts = now
 
         with self.lock:
             version, p = self.active_strategy()
@@ -2014,8 +2147,10 @@ class TradingEngine:
                 if isinstance(sig, dict):
                     prev_px = _fin(sig.get("price"), px)
                     sig["price"] = px
-                    if prev_px > 0:
+                    if prev_px > 0 and fresh:
                         sig["tick_pct"] = round((px / prev_px - 1.0) * 100.0, 3)
+                    else:
+                        sig["tick_pct"] = 0.0
 
             eq = self.equity(live_px)
             day_eq = self._sync_day_equity(eq)
@@ -2085,6 +2220,8 @@ class TradingEngine:
                         continue
                     if sig.get("news_flag") == "NIEUWS-RISICO":
                         continue
+                    if self._entry_block_reason(mk, sig.get("rsi"), p, sent):
+                        continue
                     tick_pct = _fin(sig.get("tick_pct"), 0.0)
                     rsi_v = _fin(sig.get("rsi"), 50.0)
                     adx_v = _fin(sig.get("adx"), 0.0)
@@ -2139,7 +2276,7 @@ class TradingEngine:
             threading.Thread(target=self._safe_ensure_v2, daemon=True).start()
             threading.Thread(target=_fast_loop, daemon=True).start()
             while not self._stop_event.is_set():
-                if self.auto_trade:
+                if self.auto_trade and RATE_GUARD.pause_left() <= 0:
                     self.start_background_scan(source="auto")
                 self._maybe_auto_factory()
                 self._maybe_auto_ai(trigger="periodic")
@@ -2151,6 +2288,10 @@ class TradingEngine:
         self._stop_event.set()
 
     def scan(self, source="manual"):
+        left = RATE_GUARD.pause_left()
+        if left > 0:
+            self._say(f"Scan ({source}) overgeslagen: Bitvavo rate-limit pauze nog {left:.0f}s")
+            return self.last_signals
         with self.lock:
             self.is_scanning = True
             self.scan_log = []
@@ -2239,7 +2380,12 @@ class TradingEngine:
                 boost_val = float(coin_boost.get(m, 0.0) or 0.0)
                 last_stop = self._coin_stop_times.get(m, 0.0)
                 in_cooldown = (now_ts - last_stop) < self.coin_stop_cooldown_sec
-                if m in coin_risk:
+                if not self.allow_stablecoins and is_stablecoin(m):
+                    s["news_flag"] = "STABLECOIN"
+                    s["_entry"] = False
+                    s["signal"] = "WACHT"
+                    s["reason"] = "Stablecoin: geen handel"
+                elif m in coin_risk:
                     s["news_flag"] = "NIEUWS-RISICO"
                     if s.get("_entry"):
                         s["_entry"] = False
@@ -2264,6 +2410,12 @@ class TradingEngine:
                 else:
                     s["news_flag"] = "-"
 
+            for t in self.open_trades():
+                mk = t["market"]
+                if mk not in prices:
+                    px = live_tickers.get(mk) or _fin((self.last_signals.get(mk) or {}).get("price"), 0.0)
+                    if px > 0:
+                        prices[mk] = px
             eq = self.equity(prices)
             day_eq = self._sync_day_equity(eq)
             sent = self.get_sentiment_context()
@@ -2307,6 +2459,15 @@ class TradingEngine:
                         reg_bonus,
                         _fin(sig.get("vol_ratio"), 0.0),
                     )
+
+                for m, s in signals.items():
+                    if m in open_m or not s.get("_entry"):
+                        continue
+                    block = self._entry_block_reason(m, s.get("rsi"), p, sent)
+                    if block:
+                        s["_entry"] = False
+                        s["signal"] = "WACHT"
+                        s["reason"] = block
 
                 for m, s in sorted(signals.items(), key=_entry_rank, reverse=True):
                     if open_count >= self.max_positions:
@@ -2382,6 +2543,8 @@ class TradingEngine:
                     d = pd.merge_asof(d, drop.sort_values("ts"), on="ts")
                     data[m] = d
                 except Exception:
+                    if RATE_GUARD.pause_left() > 0:
+                        raise RuntimeError("Backtest-data onvolledig door Bitvavo rate-limit pauze; later opnieuw")
                     continue
             if not data:
                 raise RuntimeError("Geen backtest-data beschikbaar")
@@ -3127,6 +3290,23 @@ class TradingEngine:
             raise
 
     # ------------------------------------------------------------------ status
+    def _closed_stats(self):
+        with self._conn() as c:
+            r = c.execute(
+                "SELECT COUNT(*) AS n, SUM(CASE WHEN pnl_eur > 0 THEN 1 ELSE 0 END) AS wins, "
+                "COALESCE(SUM(pnl_eur), 0) AS pnl, COALESCE(SUM(CASE WHEN closed_at >= ? THEN pnl_eur END), 0) AS pnl_today "
+                "FROM trades WHERE status='closed'",
+                (today_str(),),
+            ).fetchone()
+        n = int(r["n"] or 0)
+        return {
+            "trades": n,
+            "wins": int(r["wins"] or 0),
+            "win_rate": round(int(r["wins"] or 0) / n * 100.0, 1) if n else None,
+            "pnl_eur": round(float(r["pnl"] or 0.0), 2),
+            "pnl_today_eur": round(float(r["pnl_today"] or 0.0), 2),
+        }
+
     def status(self):
         if not self._news_last_fetch:
             try:
@@ -3138,7 +3318,7 @@ class TradingEngine:
         day_eq = self._sync_day_equity(eq)
         _, params = self.active_strategy()
         sent = self.get_sentiment_context()
-        eff_rsi_exit = min(90.0, max(66.0, float(params.get("rsi_exit", 77.0)) + sent.get("rsi_exit_shift", 0.0)))
+        eff_rsi_exit = self._eff_rsi_exit(params, sent)
         open_trades_raw = self.open_trades()
         open_markets_now = [t["market"] for t in open_trades_raw]
         with self.lock:
@@ -3150,6 +3330,12 @@ class TradingEngine:
             cur_px = float(sig.get("price") or t["entry_price"])
             stop_px = float(t.get("stop_price") or t.get("stop") or 0.0)
             pnl_eur = cur_px * (1.0 - FEE) * float(t["qty"]) - self._trade_cost(t)
+            cost = self._trade_cost(t)
+            t["cur_price"] = cur_px
+            t["cost_eur"] = round(cost, 2)
+            t["pnl_eur_now"] = round(pnl_eur, 4)
+            t["pnl_pct_now"] = round(pnl_eur / cost * 100.0, 2) if cost > 0 else 0.0
+            t["stop_dist_pct"] = round((cur_px / stop_px - 1.0) * 100.0, 2) if stop_px > 0 else None
             sell_reasons = []
             if stop_px > 0 and cur_px <= stop_px * 1.004:
                 sell_reasons.append(f"dicht bij/onder stop (€{stop_px:.4f})")
@@ -3212,9 +3398,13 @@ class TradingEngine:
             "active_params": params,
             "strategies": strategies,
             "tournament": self.get_tournament_standings(),
-            "markets": self.scan_markets(),
+            "markets": self.known_markets(),
             "excluded": sorted(self.excluded),
             "gemini_configured": bool(os.getenv("GEMINI_API_KEY")),
+            "api_health": RATE_GUARD.state(),
+            "max_positions": self.max_positions,
+            "scan_interval_sec": self.scan_interval,
+            "closed_stats": self._closed_stats(),
             "log": self._recent_logs(),
             "scan_log": getattr(self, "scan_log", []),
             "engine": V2_ENGINE if is_v2(params) else "legacy",
