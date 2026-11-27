@@ -3386,7 +3386,11 @@ class TradingEngine:
             gate = (json.loads(row["backtest"] or "{}") or {}).get("gate")
         except Exception:
             gate = None
-        stale = (not gate) or ((time.time() - float(gate.get("validated_ts") or 0)) / 3600.0 > self.gate["max_age_h"])
+        stale = (
+            (not gate)
+            or ((time.time() - float(gate.get("validated_ts") or 0)) / 3600.0 > self.gate["max_age_h"])
+            or (gate.get("passed") and "monte_carlo" not in gate)
+        )
         if stale:
             gate = self.validate_candidate(params, fail_fast=False)
             self._store_gate(version, gate)
