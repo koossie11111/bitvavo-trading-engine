@@ -2534,6 +2534,8 @@ class TradingEngine:
                     d = pd.merge_asof(d, drop.sort_values("ts"), on="ts")
                     data[m] = d
                 except Exception:
+                    if RATE_GUARD.pause_left() > 0:
+                        raise RuntimeError("Backtest-data onvolledig door Bitvavo rate-limit pauze; later opnieuw")
                     continue
             if not data:
                 raise RuntimeError("Geen backtest-data beschikbaar")
