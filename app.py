@@ -4,6 +4,7 @@ import hmac
 import math
 import os
 from pathlib import Path
+import threading
 import time
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
@@ -11,6 +12,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
 from engine import TradingEngine
+from learner import InProcessLearner
 
 engine = TradingEngine()
 TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "index.html"
@@ -20,6 +22,8 @@ DASHBOARD_PASSWORD = os.getenv("DASHBOARD_PASSWORD", "").strip()
 SESSION_SECRET = os.getenv("SESSION_SECRET", "").strip()
 PROTECT_READS = os.getenv("PROTECT_READS", "false").strip().lower() in ("1", "true", "yes", "on")
 EXPOSE_NTFY_TOPIC = os.getenv("EXPOSE_NTFY_TOPIC", "false").strip().lower() in ("1", "true", "yes", "on")
+LEARNER_ENABLED = os.getenv("LEARNER_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+LEARNER_START_DELAY_SEC = max(60, int(os.getenv("LEARNER_START_DELAY_SEC", "900")))
 COOKIE_NAME = "bitvavo_session"
 SESSION_TTL_SEC = 7 * 86400
 
@@ -92,6 +96,13 @@ def require_token_reads(request: Request, x_api_key: str = Header(default="")):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     engine.start_scheduler()
+    if LEARNER_ENABLED:
+        engine.learner_enabled = True
+        threading.Thread(
+            target=InProcessLearner(engine).loop,
+            kwargs={"stop_event": engine._stop_event, "initial_delay": LEARNER_START_DELAY_SEC},
+            daemon=True,
+        ).start()
     try:
         yield
     finally:
@@ -231,6 +242,16 @@ def api_strategy_validate(payload: VersionPayload):
 @app.post("/api/entries/resume", dependencies=[Depends(require_token)])
 def api_entries_resume():
     return engine.resume_entries()
+
+
+@app.post("/api/kill", dependencies=[Depends(require_token)])
+def api_kill():
+    return engine.kill_switch(reason="dashboard")
+
+
+@app.post("/api/kill/release", dependencies=[Depends(require_token)])
+def api_kill_release():
+    return engine.release_kill_switch()
 
 
 @app.post("/api/scan", dependencies=[Depends(require_token)])
