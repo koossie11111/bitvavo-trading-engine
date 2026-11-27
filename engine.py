@@ -796,6 +796,7 @@ class TradingEngine:
         self._eur_markets_cache = (0.0, [])
         self._eur_markets_retry_at = 0.0
         self._coin_exit_times = {}
+        self._last_tick_ts = 0.0
         self._rate_warned_at = 0.0
         self._h4_cache = {}
         self._bt_cache = None
@@ -2126,6 +2127,9 @@ class TradingEngine:
                 live_px[mk] = px
         if not live_px:
             return
+        now = time.time()
+        fresh = (now - self._last_tick_ts) <= max(5.0, 3 * self.fast_tick_sec)
+        self._last_tick_ts = now
 
         with self.lock:
             version, p = self.active_strategy()
@@ -2137,8 +2141,10 @@ class TradingEngine:
                 if isinstance(sig, dict):
                     prev_px = _fin(sig.get("price"), px)
                     sig["price"] = px
-                    if prev_px > 0:
+                    if prev_px > 0 and fresh:
                         sig["tick_pct"] = round((px / prev_px - 1.0) * 100.0, 3)
+                    else:
+                        sig["tick_pct"] = 0.0
 
             eq = self.equity(live_px)
             day_eq = self._sync_day_equity(eq)
