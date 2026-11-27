@@ -2460,16 +2460,19 @@ class TradingEngine:
                         _fin(sig.get("vol_ratio"), 0.0),
                     )
 
-                for m, s in sorted(signals.items(), key=_entry_rank, reverse=True):
-                    if open_count >= self.max_positions:
-                        break
-                    if m in open_m or m in self.excluded or not s.get("_entry"):
+                for m, s in signals.items():
+                    if m in open_m or not s.get("_entry"):
                         continue
                     block = self._entry_block_reason(m, s.get("rsi"), p, sent)
                     if block:
                         s["_entry"] = False
                         s["signal"] = "WACHT"
                         s["reason"] = block
+
+                for m, s in sorted(signals.items(), key=_entry_rank, reverse=True):
+                    if open_count >= self.max_positions:
+                        break
+                    if m in open_m or m in self.excluded or not s.get("_entry"):
                         continue
                     cs = coin_stats.get(m, {"pnl": 0.0, "stops": 0})
                     if cs["pnl"] <= -0.45 and float(coin_boost.get(m, 0.0) or 0.0) < 2.0:
