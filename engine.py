@@ -1885,13 +1885,17 @@ class TradingEngine:
             if not target:
                 raise ValueError(f"Geen open positie gevonden voor {m}")
             sig_price = (self.last_signals.get(m) or {}).get("price")
-            if sig_price:
+            tick_fresh = (time.time() - self._last_tick_ts) <= 15.0
+            if sig_price and tick_fresh:
                 price = float(sig_price)
             else:
-                df = self.candles(m, 5, "15m")
-                if df.empty:
+                try:
+                    raw = self._http(f"{API}/ticker/price?market={m}", retries=0, timeout=4, essential=True)
+                except Exception as e:
+                    raise ValueError(f"Geen actuele koers beschikbaar voor {m}: {e}")
+                price = _fin((raw or {}).get("price") if isinstance(raw, dict) else None, 0.0)
+                if price <= 0:
                     raise ValueError(f"Geen actuele koers beschikbaar voor {m}")
-                price = _fin(df.iloc[-1].close, float(target["entry_price"]))
             self._close(target, price, "manual_sell")
             return {"market": m, "price": price}
 
