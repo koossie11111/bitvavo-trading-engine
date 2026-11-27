@@ -340,6 +340,7 @@ def add_indicators(df, p):
 def add_v2_indicators(df):
     df = df.copy()
     df["ema20"] = ema(df["close"], 20)
+    df["ema50"] = ema(df["close"], 50)
     df["rsi"] = rsi(df["close"], 14)
     df["atr"] = atr(df, 14)
     df["atr_pct"] = df["atr"] / df["close"] * 100
@@ -448,13 +449,20 @@ def _thresholds(p, breadth_pct=None):
     return trend_adx_req, trend_vol_mult, range_adx_req, range_rsi_max
 
 
-def classify(adx_v, uptrend, breaker, close, ema20, rsi_v, vol, vsma, bbl, p, breadth_pct=None):
+def classify(adx_v, uptrend, breaker, close, ema20, rsi_v, vol, vsma, bbl, p, breadth_pct=None, mom_pct=None, price_above_ema20=None):
     if breaker:
         return "PAUSE", f"Breaker: {breaker}", False
-    if not uptrend:
-        return "PAUSE", "4H geen uptrend", False
 
     trend_adx_req, trend_vol_mult, range_adx_req, range_rsi_max = _thresholds(p, breadth_pct)
+    has_vol = bool(vsma and vol >= max(1.1, trend_vol_mult) * vsma)
+    live_up = bool(price_above_ema20) if price_above_ema20 is not None else (close > ema20)
+    strong_mom = mom_pct is not None and mom_pct >= 3.5 and live_up and has_vol and adx_v >= max(17.0, trend_adx_req - 5.0)
+
+    if strong_mom and rsi_v <= 84.0:
+        return "TREND", f"Sterk actueel momentum ({mom_pct:+.1f}%)", True
+
+    if not uptrend:
+        return "PAUSE", "15m/1H geen uptrend", False
 
     if adx_v >= trend_adx_req:
         reasons = []
@@ -662,11 +670,12 @@ class TradingEngine:
         self.auto_detect = _bool("AUTO_DETECT_HOLDINGS", "true")
         self.excluded = set(_csv("EXCLUDED_MARKETS", "SHIB-EUR"))
         self.scan_all_eur = _bool("SCAN_ALL_EUR_MARKETS", "true")
-        self.scan_workers = max(2, min(8, int(os.getenv("SCAN_WORKERS", "4"))))
-        self.scan_batch_size = max(10, min(40, int(os.getenv("SCAN_BATCH_SIZE", "15"))))
+        self.scan_workers = max(2, min(16, int(os.getenv("SCAN_WORKERS", "12"))))
+        self.scan_batch_size = max(10, min(80, int(os.getenv("SCAN_BATCH_SIZE", "60"))))
         self.markets_cache_ttl = max(120, int(os.getenv("MARKETS_CACHE_TTL_SEC", "600")))
-        self.h4_cache_ttl = max(120, int(os.getenv("H4_CACHE_TTL_SEC", "1800")))
-        self.scan_interval = max(60, int(os.getenv("SCAN_INTERVAL_SEC", "240")))
+        self.h4_cache_ttl = max(60, int(os.getenv("H4_CACHE_TTL_SEC", "300")))
+        self.fast_tick_sec = max(1.0, float(os.getenv("FAST_TICK_SEC", "1.5")))
+        self.scan_interval = max(3, int(os.getenv("SCAN_INTERVAL_SEC", "6")))
         self.news_interval_sec = max(300, int(os.getenv("NEWS_INTERVAL_SEC", "900")))
         self.auto_trade = _bool("AUTO_TRADE_ENABLED", "true")
         self.auto_ai_every_n_trades = max(1, int(os.getenv("AUTO_AI_EVERY_N_TRADES", "6")))
@@ -934,7 +943,7 @@ class TradingEngine:
                 matched_market = f"{sym}-EUR"
                 break
         if matched_market == "BTC-EUR":
-            upper_tokens = set(re.findall(r" [A-Z0-9]{3,6} ", title))
+            upper_tokens = set(re.findall(r"[A-Z0-9]{3,6}", title))
             for m in valid_markets:
                 sym = m.split("-")[0]
                 if len(sym) >= 3 and sym in upper_tokens:
@@ -1202,7 +1211,7 @@ class TradingEngine:
 
     def candles(self, market, limit=100, interval="15m", end=None):
         url = f"{API}/{market}/candles?interval={interval}&limit={limit}" + (f"&end={end}" if end else "")
-        raw = self._http(url, retries=1, timeout=8)
+        raw = self._http(url, retries=0, timeout=4)
         if not raw:
             return pd.DataFrame(columns=["ts", "open", "high", "low", "close", "volume"])
         df = pd.DataFrame(raw, columns=["ts", "open", "high", "low", "close", "volume"])
@@ -1773,7 +1782,7 @@ class TradingEngine:
         }
 
     def _btc_breaker(self):
-        df = self.candles("BTC-EUR", 20, "15m")
+        df = self.candles("BTC-EUR", 10, "15m")
         if len(df) < 6:
             return ""
         c_now = _fin(df["close"].iloc[-2], 0.0)
@@ -1811,9 +1820,14 @@ class TradingEngine:
             if (atr_avg_v > 0 and atr_pct_v > 2.5 * atr_avg_v)
             else ""
         )
-        up = h4["trend_4h"]
+        ema50_15m = _fin(c.ema50, ema20_v)
+        fast_up = bool(price > ema50_15m and price > ema20_v)
+        up = bool(fast_up or h4["trend_4h"])
+        prev_c = _fin(d15["close"].iloc[-6], close_v) if len(d15) >= 6 else close_v
+        mom_1h_pct = ((price / prev_c - 1.0) * 100.0) if prev_c > 0 else 0.0
         regime, reason, ok = classify(
-            adx_v, up, breaker, close_v, ema20_v, rsi_v, vol_v, vsma_v, bbl_v, p, breadth_pct=breadth_pct
+            adx_v, up, breaker, close_v, ema20_v, rsi_v, vol_v, vsma_v, bbl_v, p,
+            breadth_pct=breadth_pct, mom_pct=mom_1h_pct, price_above_ema20=(price > ema20_v)
         )
         return {
             "price": price,
@@ -1918,6 +1932,95 @@ class TradingEngine:
         self._say("Nieuwe instappen hervat (handmatig)")
         return {"entries_paused": False}
 
+    def _fast_tick_once(self):
+        """Formule 1 pit-crew tick: actuele koersen, stops, exits en snelle momentum-reactie op seconden."""
+        try:
+            t_raw = self._http(f"{API}/ticker/price", retries=0, timeout=2.5)
+        except Exception:
+            return
+        if not isinstance(t_raw, list):
+            return
+        live_px = {}
+        for item in t_raw:
+            mk = str(item.get("market", "")).upper()
+            px = _fin(item.get("price"), 0.0)
+            if mk.endswith("-EUR") and px > 0 and mk not in self.excluded and "SHIB" not in mk:
+                live_px[mk] = px
+        if not live_px:
+            return
+
+        with self.lock:
+            version, p = self.active_strategy()
+            v2 = is_v2(p)
+            sent = self.get_sentiment_context()
+            # Update live prices in last_signals and compute instant tick delta
+            for mk, px in live_px.items():
+                sig = self.last_signals.get(mk)
+                if isinstance(sig, dict):
+                    prev_px = _fin(sig.get("price"), px)
+                    sig["price"] = px
+                    if prev_px > 0:
+                        sig["tick_pct"] = round((px / prev_px - 1.0) * 100.0, 3)
+
+            eq = self.equity(live_px)
+            day_eq = self._sync_day_equity(eq)
+            dd = (eq - day_eq) / day_eq * 100 if day_eq else 0.0
+            if dd <= -self.max_daily_loss and self._get("halted") != "1":
+                self._set("halted", "1")
+                for t in self.open_trades():
+                    if t["market"] in live_px:
+                        self._close(t, live_px[t["market"]], "daily_hard_stop")
+                self._say(f"PIT-STOP HARD STOP: dagverlies {dd:.2f}%")
+                return
+
+            if self._get("halted") == "1":
+                return
+
+            # Direct exit & trailing stop management on every live tick
+            for t in self.open_trades():
+                mk = t["market"]
+                px = live_px.get(mk)
+                if not px or px <= 0:
+                    continue
+                sig = self.last_signals.get(mk) or {}
+                merged = {
+                    **sig,
+                    "price": px,
+                    "atr": _fin(sig.get("atr"), float(t["entry_price"]) * 0.01),
+                    "rsi": _fin(sig.get("rsi"), 50.0),
+                    "_bbm": _fin(sig.get("bbm"), 0.0),
+                }
+                if v2:
+                    self._manage_v2(t, merged, p, sent=sent)
+                elif px <= _fin(t.get("stop_price") or t.get("stop"), 0.0):
+                    self._close(t, px, "stop")
+
+            # Instant F1 momentum entry on hot movers already scanned by indicator sweep
+            if self.auto_trade and not self._check_degradation_locked():
+                open_list = self.open_trades()
+                open_m = {t["market"] for t in open_list}
+                open_cnt = len(open_list)
+                now_ts = time.time()
+                for mk, px in live_px.items():
+                    if open_cnt >= self.max_positions:
+                        break
+                    if mk in open_m or mk in self.excluded:
+                        continue
+                    if (now_ts - self._coin_stop_times.get(mk, 0.0)) < self.coin_stop_cooldown_sec:
+                        continue
+                    sig = self.last_signals.get(mk)
+                    if not isinstance(sig, dict):
+                        continue
+                    tick_pct = _fin(sig.get("tick_pct"), 0.0)
+                    rsi_v = _fin(sig.get("rsi"), 50.0)
+                    adx_v = _fin(sig.get("adx"), 0.0)
+                    atr_v = _fin(sig.get("atr"), px * 0.01)
+                    # F1 pit-crew breakout trigger: >= +1.45% jump in fast tick loop with healthy ADX & RSI
+                    if tick_pct >= 1.45 and adx_v >= 15.0 and rsi_v <= 84.0 and sig.get("regime") != "PAUSE":
+                        if self._open(mk, px, atr_v, version, p, eq, regime="F1_TICK", sent=sent, news_note=f"tick +{tick_pct:.2f}%"):
+                            open_m.add(mk)
+                            open_cnt += 1
+
     # ------------------------------------------------------------------ scheduler / scan
     def start_background_scan(self, source="manual"):
         with self.lock:
@@ -1945,9 +2048,16 @@ class TradingEngine:
                 return
             self._scheduler_started = True
 
+        def _fast_loop():
+            while not self._stop_event.is_set():
+                if self.auto_trade:
+                    self._fast_tick_once()
+                self._stop_event.wait(self.fast_tick_sec)
+
         def _loop():
-            self._say(f"Autobot 24/7 actief (scan elke {self.scan_interval}s, auto_trade={self.auto_trade}, auto_factory={self.auto_factory_enabled}, mode={self.mode})")
+            self._say(f"F1-pitcrew actief (fast_tick={self.fast_tick_sec}s, full_scan={self.scan_interval}s, auto_trade={self.auto_trade}, mode={self.mode})")
             threading.Thread(target=self._safe_ensure_v2, daemon=True).start()
+            threading.Thread(target=_fast_loop, daemon=True).start()
             while not self._stop_event.is_set():
                 if self.auto_trade:
                     self.start_background_scan(source="auto")
@@ -1975,7 +2085,17 @@ class TradingEngine:
                 self.scan_log.append(f"BTC-check mislukt: {e}")
             if breaker:
                 self.scan_log.append(f"Circuit breaker actief: {breaker}")
-        prices, signals = {}, {}
+        prices, live_tickers, signals = {}, {}, {}
+        try:
+            t_raw = self._http(f"{API}/ticker/price", retries=0, timeout=4)
+            if isinstance(t_raw, list):
+                for item in t_raw:
+                    mk = str(item.get("market", "")).upper()
+                    px = _fin(item.get("price"), 0.0)
+                    if mk.endswith("-EUR") and px > 0:
+                        live_tickers[mk] = px
+        except Exception:
+            pass
         target_markets = self.scan_markets()
         total = len(target_markets)
         batch_size = self.scan_batch_size
@@ -2003,6 +2123,10 @@ class TradingEngine:
                             batch_results[m] = {"error": "batch timeout"}
             for m in batch:
                 res = batch_results[m]
+                if "price" in res and m in live_tickers:
+                    res["price"] = live_tickers[m]
+                    if res.get("_entry") and res.get("regime") == "TREND":
+                        res["_entry"] = bool(res["price"] > 0 and res.get("rsi", 50) <= 84.0)
                 signals[m] = res
                 if "price" in res:
                     prices[m] = res["price"]
@@ -2010,8 +2134,8 @@ class TradingEngine:
                 self.last_signals = {m: {k: v for k, v in s.items() if not k.startswith("_")} for m, s in signals.items()}
             if done_cnt % 60 == 0 or done_cnt == total:
                 self._say(f"Scan voortgang ({source}): {done_cnt}/{total} markten")
-            if idx + batch_size < total:
-                time.sleep(0.15)
+            if idx + batch_size < total and batch_size < 30:
+                time.sleep(0.05)
 
         try:
             self.refresh_news(force=(source == "manual"))
@@ -2091,7 +2215,7 @@ class TradingEngine:
                         break
                     if m in open_m or m in self.excluded or not s.get("_entry"):
                         continue
-                    if sent["breadth_pct"] < 15.0 and s.get("regime") == "TREND" and float(coin_boost.get(m, 0.0) or 0.0) < 1.5:
+                    if sent["breadth_pct"] < 15.0 and s.get("regime") == "TREND" and float(coin_boost.get(m, 0.0) or 0.0) < 1.5 and "momentum" not in str(s.get("reason", "")).lower():
                         s["reason"] = "Zwakte-filter: TREND geblokkeerd bij breedte < 15%"
                         continue
                     if sent["fng_score"] >= 80 and (s.get("rsi") or 0) > (p["rsi_trend_max"] - 3):
