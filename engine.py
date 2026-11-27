@@ -1853,6 +1853,8 @@ class TradingEngine:
         m = str(market).upper().strip()
         if not m.endswith("-EUR") or m in self.excluded or "SHIB" in m:
             raise ValueError(f"Markt {m} is uitgesloten of ongeldig")
+        if not self.allow_stablecoins and is_stablecoin(m):
+            raise ValueError(f"{m} is een stablecoin; zet ALLOW_STABLECOINS=true om hierin te handelen")
         with self.lock:
             open_list = self.open_trades()
             open_m = {t["market"] for t in open_list}
