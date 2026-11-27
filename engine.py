@@ -2398,6 +2398,12 @@ class TradingEngine:
                 else:
                     s["news_flag"] = "-"
 
+            for t in self.open_trades():
+                mk = t["market"]
+                if mk not in prices:
+                    px = live_tickers.get(mk) or _fin((self.last_signals.get(mk) or {}).get("price"), 0.0)
+                    if px > 0:
+                        prices[mk] = px
             eq = self.equity(prices)
             day_eq = self._sync_day_equity(eq)
             sent = self.get_sentiment_context()
