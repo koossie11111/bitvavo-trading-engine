@@ -449,17 +449,30 @@ def _thresholds(p, breadth_pct=None):
     return trend_adx_req, trend_vol_mult, range_adx_req, range_rsi_max
 
 
-def classify(adx_v, uptrend, breaker, close, ema20, rsi_v, vol, vsma, bbl, p, breadth_pct=None, mom_pct=None, price_above_ema20=None):
+def classify(adx_v, uptrend, breaker, close, ema20, rsi_v, vol, vsma, bbl, p, breadth_pct=None, mom_pct=None, price_above_ema20=None, fng_score=None, live_price=None):
     if breaker:
         return "PAUSE", f"Breaker: {breaker}", False
 
     trend_adx_req, trend_vol_mult, range_adx_req, range_rsi_max = _thresholds(p, breadth_pct)
+    fearful = fng_score is not None and int(fng_score) <= 25
+    if fearful:
+        trend_adx_req += 3.0
+        trend_vol_mult = round(trend_vol_mult * 1.15, 2)
+        range_rsi_max = max(range_rsi_max, 36.0)
+
     has_vol = bool(vsma and vol >= max(1.1, trend_vol_mult) * vsma)
     live_up = bool(price_above_ema20) if price_above_ema20 is not None else (close > ema20)
-    strong_mom = mom_pct is not None and mom_pct >= 3.5 and live_up and has_vol and adx_v >= max(17.0, trend_adx_req - 5.0)
+    strong_mom = mom_pct is not None and mom_pct >= 3.5 and live_up and has_vol and adx_v >= max(17.0, trend_adx_req - 4.0)
 
     if strong_mom and rsi_v <= 84.0:
         return "TREND", f"Sterk actueel momentum ({mom_pct:+.1f}%)", True
+
+    # Smart Rebound setup: catches oversold bounces near lower Bollinger even before full 4H uptrend flips
+    px_now = float(live_price) if (live_price is not None and live_price > 0) else float(close)
+    bouncing = px_now > close and close <= (bbl * 1.008)
+    rebound_rsi_cap = min(43.0, max(range_rsi_max + 4.0, 38.0))
+    if bouncing and rsi_v <= rebound_rsi_cap and bool(vsma and vol >= max(0.9, p["vol_mult_range"]) * vsma):
+        return "REBOUND", f"Oversold veerkracht bij onder-Bollinger (RSI {rsi_v:.1f})", True
 
     if not uptrend:
         return "PAUSE", "15m/1H geen uptrend", False
@@ -476,7 +489,7 @@ def classify(adx_v, uptrend, breaker, close, ema20, rsi_v, vol, vsma, bbl, p, br
         return "TREND", ("Klaar voor trend-instap" if ok else ", ".join(reasons)), bool(ok)
     if adx_v < range_adx_req:
         reasons = []
-        if not (close <= bbl):
+        if not (close <= bbl * 1.004):
             reasons.append("koers boven onder-Bollinger")
         if not (rsi_v <= range_rsi_max):
             reasons.append(f"RSI {rsi_v:.1f} > {range_rsi_max:.0f}")
@@ -1792,7 +1805,7 @@ class TradingEngine:
         drop = (c_now / c_prev - 1) * 100
         return f"BTC {drop:.1f}% in 1 uur" if drop < -1.5 else ""
 
-    def _analyze_v2(self, m, p, btc_breaker, breadth_pct=None):
+    def _analyze_v2(self, m, p, btc_breaker, breadth_pct=None, fng_score=None):
         d15 = add_v2_indicators(self.candles(m, 100, "15m"))
         if len(d15) < 2:
             raise ValueError(f"Te weinig 15m-candles voor {m}")
@@ -1827,7 +1840,8 @@ class TradingEngine:
         mom_1h_pct = ((price / prev_c - 1.0) * 100.0) if prev_c > 0 else 0.0
         regime, reason, ok = classify(
             adx_v, up, breaker, close_v, ema20_v, rsi_v, vol_v, vsma_v, bbl_v, p,
-            breadth_pct=breadth_pct, mom_pct=mom_1h_pct, price_above_ema20=(price > ema20_v)
+            breadth_pct=breadth_pct, mom_pct=mom_1h_pct, price_above_ema20=(price > ema20_v),
+            fng_score=fng_score, live_price=price
         )
         return {
             "price": price,
@@ -1859,14 +1873,26 @@ class TradingEngine:
             atr_v = e * 0.01
         rsi_v = _fin(s.get("rsi"), 50.0)
         bbm_v = _fin(s.get("_bbm"), 0.0)
+        tick_pct = _fin(s.get("tick_pct"), 0.0)
 
         hi = max(_fin(t.get("highest_price"), e), price)
         stop = _fin(t.get("stop_price") or t.get("stop"), 0.0)
-        be_trig = min(_fin(p.get("be_trigger_pct"), 1.5), 1.0) if _fin(sent.get("breadth_pct"), 50.0) < 25.0 else _fin(p.get("be_trigger_pct"), 1.5)
-        be_lock = _fin(p.get("be_lock_pct"), 0.65)
-        if price >= e * (1 + be_trig / 100):
-            stop = max(stop, e * (1 + be_lock / 100))
-        eff_trail = _fin(p.get("atr_trail"), 2.1) * _fin(sent.get("trail_mult"), 1.0)
+        gain_pct = (price / e - 1.0) * 100.0
+        peak_gain_pct = (hi / e - 1.0) * 100.0
+
+        # Tiered profit lock ("plussen vastklikken")
+        fearful = int(sent.get("fng_score", 50) or 50) <= 25 or _fin(sent.get("breadth_pct"), 50.0) < 25.0
+        be_trig = min(_fin(p.get("be_trigger_pct"), 1.5), 1.10) if fearful else _fin(p.get("be_trigger_pct"), 1.5)
+        be_lock = max(_fin(p.get("be_lock_pct"), 0.65), 0.70)  # always cover ~0.60% round-trip costs
+        if peak_gain_pct >= be_trig:
+            stop = max(stop, e * (1.0 + be_lock / 100.0))
+        if peak_gain_pct >= 2.20:
+            stop = max(stop, e * 1.0125)  # Tier 2: lock at least +1.25%
+        if peak_gain_pct >= 3.80:
+            stop = max(stop, e * 1.0240)  # Tier 3: lock at least +2.40%
+
+        trail_scale = 0.88 if peak_gain_pct >= 2.5 else 1.0
+        eff_trail = _fin(p.get("atr_trail"), 2.1) * _fin(sent.get("trail_mult"), 1.0) * trail_scale
         eff_rsi_exit = min(90.0, max(66.0, _fin(p.get("rsi_exit"), 77.0) + _fin(sent.get("rsi_exit_shift"), 0.0)))
         trail_stop = hi - eff_trail * atr_v
         if math.isfinite(trail_stop):
@@ -1877,13 +1903,42 @@ class TradingEngine:
             self._close(t, price, "trailing_stop" if stop > e else "stop")
         elif rsi_v >= eff_rsi_exit:
             self._close(t, price, "rsi_take_profit")
-        elif t.get("regime") == "RANGE" and bbm_v > 0 and price >= bbm_v and price >= e * (1 + be_lock / 100):
+        elif gain_pct >= 1.85 and rsi_v >= (eff_rsi_exit - 4.0) and tick_pct <= -0.35:
+            self._close(t, price, "momentum_take_profit")
+        elif t.get("regime") in ("RANGE", "REBOUND") and bbm_v > 0 and price >= bbm_v and price >= e * (1 + be_lock / 100):
             self._close(t, price, "bollinger_middle")
         else:
             self._check_sell_now_advice(t, s, stop, eff_rsi_exit, p)
 
-    def _analyze_one(self, m, p, breaker, v2, breadth_pct=None):
-        return self._analyze_v2(m, p, breaker, breadth_pct=breadth_pct) if v2 else self._analyze_legacy(m, p)
+    def _analyze_one(self, m, p, breaker, v2, breadth_pct=None, fng_score=None):
+        return self._analyze_v2(m, p, breaker, breadth_pct=breadth_pct, fng_score=fng_score) if v2 else self._analyze_legacy(m, p)
+
+    def _closed_loop_learning_locked(self):
+        """Leert direct van recente gesloten trades per munt en per regime."""
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT market, regime, pnl_eur, reason FROM trades WHERE status='closed' ORDER BY id DESC LIMIT 100"
+            ).fetchall()
+        coin_stats = {}
+        regime_stats = {}
+        for r in rows:
+            mk = r["market"] or ""
+            rg = r["regime"] or "ONBEKEND"
+            pnl = float(r["pnl_eur"] or 0.0)
+            cs = coin_stats.setdefault(mk, {"pnl": 0.0, "trades": 0, "wins": 0, "stops": 0})
+            cs["pnl"] += pnl
+            cs["trades"] += 1
+            if pnl > 0:
+                cs["wins"] += 1
+            if (r["reason"] or "") == "stop":
+                cs["stops"] += 1
+
+            rs = regime_stats.setdefault(rg, {"pnl": 0.0, "trades": 0, "wins": 0})
+            rs["pnl"] += pnl
+            rs["trades"] += 1
+            if pnl > 0:
+                rs["wins"] += 1
+        return coin_stats, regime_stats
 
     def _heavy_loss_coins_locked(self):
         cutoff = (datetime.now(timezone.utc) - timedelta(days=self.loss_pressure_days)).isoformat(timespec="seconds")
@@ -1995,28 +2050,53 @@ class TradingEngine:
                 elif px <= _fin(t.get("stop_price") or t.get("stop"), 0.0):
                     self._close(t, px, "stop")
 
-            # Instant F1 momentum entry on hot movers already scanned by indicator sweep
+            # Instant F1 momentum entry on hot movers with coin/regime memory & volume confirmation
             if self.auto_trade and not self._check_degradation_locked():
                 open_list = self.open_trades()
                 open_m = {t["market"] for t in open_list}
                 open_cnt = len(open_list)
                 now_ts = time.time()
-                for mk, px in live_px.items():
+                coin_stats, regime_stats = self._closed_loop_learning_locked()
+                f1_reg = regime_stats.get("F1_TICK", {"pnl": 0.0, "trades": 0})
+                # Raise bar automatically if F1_TICK recently lost money
+                min_tick_req = 1.95 if (f1_reg["trades"] >= 4 and f1_reg["pnl"] < -0.5) else 1.55
+
+                # Prioritize coins with positive track record and strongest tick momentum
+                ranked_ticks = sorted(
+                    live_px.items(),
+                    key=lambda kv: (
+                        coin_stats.get(kv[0], {}).get("pnl", 0.0),
+                        _fin((self.last_signals.get(kv[0]) or {}).get("tick_pct"), 0.0),
+                    ),
+                    reverse=True,
+                )
+                for mk, px in ranked_ticks:
                     if open_cnt >= self.max_positions:
                         break
                     if mk in open_m or mk in self.excluded:
                         continue
                     if (now_ts - self._coin_stop_times.get(mk, 0.0)) < self.coin_stop_cooldown_sec:
                         continue
+                    cs = coin_stats.get(mk, {"pnl": 0.0, "stops": 0})
+                    if cs["pnl"] <= -0.40 or cs["stops"] >= 2:
+                        continue
                     sig = self.last_signals.get(mk)
                     if not isinstance(sig, dict):
+                        continue
+                    if sig.get("news_flag") == "NIEUWS-RISICO":
                         continue
                     tick_pct = _fin(sig.get("tick_pct"), 0.0)
                     rsi_v = _fin(sig.get("rsi"), 50.0)
                     adx_v = _fin(sig.get("adx"), 0.0)
+                    vol_r = _fin(sig.get("vol_ratio"), 0.0)
                     atr_v = _fin(sig.get("atr"), px * 0.01)
-                    # F1 pit-crew breakout trigger: >= +1.45% jump in fast tick loop with healthy ADX & RSI
-                    if tick_pct >= 1.45 and adx_v >= 15.0 and rsi_v <= 84.0 and sig.get("regime") != "PAUSE":
+                    if (
+                        tick_pct >= min_tick_req
+                        and adx_v >= 17.0
+                        and rsi_v <= 82.0
+                        and vol_r >= 1.15
+                        and sig.get("regime") != "PAUSE"
+                    ):
                         if self._open(mk, px, atr_v, version, p, eq, regime="F1_TICK", sent=sent, news_note=f"tick +{tick_pct:.2f}%"):
                             open_m.add(mk)
                             open_cnt += 1
@@ -2075,7 +2155,9 @@ class TradingEngine:
             self.is_scanning = True
             self.scan_log = []
             version, p = self.active_strategy()
-            prev_breadth = self.get_sentiment_context().get("breadth_pct")
+            prev_sent = self.get_sentiment_context()
+            prev_breadth = prev_sent.get("breadth_pct")
+            prev_fng = prev_sent.get("fng_score")
         v2 = is_v2(p)
         breaker = ""
         if v2:
@@ -2107,7 +2189,7 @@ class TradingEngine:
             batch_results = {m: {"error": "timeout"} for m in batch}
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 futures = {
-                    pool.submit(self._analyze_one, m, p, breaker, v2, prev_breadth): m
+                    pool.submit(self._analyze_one, m, p, breaker, v2, prev_breadth, prev_fng): m
                     for m in batch
                 }
                 try:
@@ -2210,10 +2292,45 @@ class TradingEngine:
                 open_list = self.open_trades()
                 open_m = {t["market"] for t in open_list}
                 open_count = len(open_list)
-                for m, s in signals.items():
+                coin_stats, regime_stats = self._closed_loop_learning_locked()
+                trend_stats = regime_stats.get("TREND", {"pnl": 0.0, "trades": 0})
+                range_heavy = sent["range_count"] >= max(6, sent["trend_count"] * 2)
+
+                # Rank entry candidates: winners & positive news catalysts first, RANGE/REBOUND favored in Extreme Fear
+                def _entry_rank(item):
+                    mk, sig = item
+                    cs = coin_stats.get(mk, {"pnl": 0.0})
+                    reg_bonus = 1.0 if (sent["fng_score"] <= 25 and sig.get("regime") in ("RANGE", "REBOUND")) else 0.0
+                    return (
+                        round(cs["pnl"], 2),
+                        float(coin_boost.get(mk, 0.0) or 0.0),
+                        reg_bonus,
+                        _fin(sig.get("vol_ratio"), 0.0),
+                    )
+
+                for m, s in sorted(signals.items(), key=_entry_rank, reverse=True):
                     if open_count >= self.max_positions:
                         break
                     if m in open_m or m in self.excluded or not s.get("_entry"):
+                        continue
+                    cs = coin_stats.get(m, {"pnl": 0.0, "stops": 0})
+                    if cs["pnl"] <= -0.45 and float(coin_boost.get(m, 0.0) or 0.0) < 2.0:
+                        s["_entry"] = False
+                        s["signal"] = "WACHT"
+                        s["reason"] = f"Munt-geheugen pauze ({cs['pnl']:+.2f} EUR)"
+                        continue
+                    # In Extreme Fear or heavily range-bound markets, block weak TREND entries if TREND is bleeding
+                    if (
+                        s.get("regime") == "TREND"
+                        and (sent["fng_score"] <= 20 or range_heavy)
+                        and trend_stats["trades"] >= 10
+                        and trend_stats["pnl"] < -1.5
+                        and float(coin_boost.get(m, 0.0) or 0.0) < 1.5
+                        and "momentum" not in str(s.get("reason", "")).lower()
+                    ):
+                        s["_entry"] = False
+                        s["signal"] = "WACHT"
+                        s["reason"] = f"TREND geremd bij F&G {sent['fng_score']} & {sent['range_count']}R/{sent['trend_count']}T"
                         continue
                     if sent["breadth_pct"] < 15.0 and s.get("regime") == "TREND" and float(coin_boost.get(m, 0.0) or 0.0) < 1.5 and "momentum" not in str(s.get("reason", "")).lower():
                         s["reason"] = "Zwakte-filter: TREND geblokkeerd bij breedte < 15%"
@@ -2549,7 +2666,11 @@ class TradingEngine:
             rng = random.Random(seed)
 
             results, bts, seen = [], {}, set()
-            arch_keys = list(IDEA_ARCHETYPES.keys())
+            sent_now = self.get_sentiment_context()
+            if sent_now["fng_score"] <= 25 or sent_now["range_count"] > sent_now["trend_count"]:
+                arch_keys = ["dip_mean_reversion", "tight_risk_lock", "dip_mean_reversion", "breakout_guard", "trend_momentum"]
+            else:
+                arch_keys = list(IDEA_ARCHETYPES.keys())
             for i in range(iters):
                 arch = IDEA_ARCHETYPES[arch_keys[i % len(arch_keys)]]
                 if i < len(arch_keys):
@@ -2913,6 +3034,7 @@ class TradingEngine:
             f"News spheres study: {json.dumps(news_ctx.get('spheres', []))}. "
             f"Idea factory top: {json.dumps([{k: v for k, v in r.items() if k != 'gate'} for r in factory_ctx.get('top_5', [])[:3]])}. "
             f"Allowed ranges: {json.dumps({k: [v[0], v[1]] for k, v in PARAM_BOUNDS_V2.items()})}. "
+            f"Live improvement telemetry: {json.dumps(self.build_improvement_report()['report']['closed_trades_summary'])}. "
             f"Recent trades: {json.dumps(recent)}. "
             'Reply with JSON only: {"params": {...all keys...}, "rationale": "korte Nederlandse uitleg"}.'
         )
