@@ -214,6 +214,7 @@ def api_strategy_switch(payload: SwitchStrategyPayload):
             force=payload.force,
         )
     except ValueError as e:
+        engine._say(f"Strategiewissel geweigerd: {e}")
         raise HTTPException(status_code=400, detail=str(e))
 
 
@@ -281,6 +282,7 @@ def api_factory_run(payload: IdeaFactoryPayload):
     try:
         return engine.run_idea_factory(iterations=payload.iterations, promote_best=payload.promote_best)
     except Exception as e:
+        engine._say(f"Idea Factory fout: {e}")
         raise HTTPException(status_code=400, detail=str(e))
 
 

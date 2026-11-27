@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Bitvavo Trading Engine</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%233b82f6'/%3E%3Cpath d='M6 22l7-8 5 5 8-10' stroke='white' stroke-width='3' fill='none'/%3E%3C/svg%3E" />
   <style>
     :root {
       --bg: #0b0f17;
@@ -136,6 +137,27 @@
       padding: 10px 14px; border-radius: 8px; box-shadow: 0 10px 25px rgba(0,0,0,0.45);
       display: none; max-width: 380px;
     }
+    * { scrollbar-width: thin; scrollbar-color: #374151 transparent; }
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: #374151; border-radius: 4px; }
+    ::-webkit-scrollbar-thumb:hover { background: #4b5563; }
+    .status-strip { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 6px; }
+    .mode-badge { font-weight: 800; letter-spacing: 0.6px; }
+    .chips { display: flex; gap: 6px; flex-wrap: wrap; }
+    .chip { background: var(--panel-2); border: 1px solid var(--border); color: var(--muted); border-radius: 999px; padding: 3px 10px; font-size: 11px; }
+    .chip.active { background: var(--blue-bg); color: var(--blue); border-color: var(--blue); }
+    .sub { font-size: 11px; color: var(--muted); }
+    .num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .alert-item { display: flex; gap: 10px; align-items: baseline; padding: 6px 10px; }
+    .alert-item .a-time { color: var(--muted); font-size: 11px; min-width: 42px; }
+    .alert-item .a-msg { color: var(--muted); font-size: 11px; }
+    .totals-row td { font-weight: 700; border-top: 1px solid #374151; background: var(--panel-2); }
+    .link-btn { background: none; border: none; color: #93c5fd; padding: 0; font-weight: 600; }
+    .link-btn:hover { background: none; text-decoration: underline; }
+    .banner { display: none; padding: 9px 12px; border-radius: 8px; margin-bottom: 12px; font-weight: 600; }
+    .banner.bad { display: block; background: var(--red-bg); color: #fca5a5; border: 1px solid rgba(239,68,68,0.35); }
+    .banner.warn { display: block; background: var(--amber-bg); color: #fcd34d; border: 1px solid rgba(245,158,11,0.35); }
   </style>
 </head>
 <body>
@@ -144,6 +166,12 @@
     <div class="title-area">
       <h1>Bitvavo Trading Engine</h1>
       <div class="subtitle" id="sub-status">Laden...</div>
+      <div class="status-strip">
+        <span id="mode-badge" class="pill mode-badge">-</span>
+        <span id="api-badge" class="pill">API: -</span>
+        <span id="scan-badge" class="pill">Scan: -</span>
+        <span id="auth-badge" class="pill warn">Controleren...</span>
+      </div>
     </div>
     <div class="actions">
       <button class="btn-primary" id="btn-scan" onclick="triggerScan()">Nu scannen</button>
@@ -156,10 +184,9 @@
   <!-- Inlog & Handmatige Koop -->
   <div class="auth-buy-bar">
     <div class="bar-group">
-      <input id="auth-input" type="password" placeholder="Dashboard wachtwoord of API-key" style="width:220px;" onkeydown="if(event.key==='Enter') doLogin()" />
-      <button type="button" onclick="doLogin()">Inloggen</button>
+      <input id="auth-input" type="password" autocomplete="current-password" placeholder="Dashboard wachtwoord of API-key" style="width:220px;" onkeydown="if(event.key==='Enter') doLogin()" />
+      <button type="button" id="btn-login" onclick="doLogin()">Inloggen</button>
       <button type="button" id="btn-logout" style="display:none;" onclick="doLogout()">Uitloggen</button>
-      <span id="auth-badge" class="pill warn">Controleren...</span>
       <button type="button" id="btn-resume" class="btn-sm" style="display:none;" onclick="resumeEntries()">Instappen hervatten</button>
     </div>
 
@@ -169,6 +196,8 @@
       <button type="button" class="btn-green" id="btn-buy" onclick="doManualBuy()">Koop markt</button>
     </div>
   </div>
+
+  <div id="engine-banner" class="banner"></div>
 
   <div class="tabs">
     <button class="tab-btn active" onclick="switchTab('cockpit', this)">1. Trading Cockpit</button>
@@ -180,41 +209,42 @@
   <div id="tab-cockpit" class="tab-pane active">
     <div class="kpi-grid">
       <div class="kpi-card">
-        <div class="kpi-label">Equity / Cash</div>
-        <div class="kpi-val" id="kpi-equity">€0.00</div>
-        <div class="kpi-sub" id="kpi-cash">Cash: €0.00</div>
+        <div class="kpi-label">Portefeuille</div>
+        <div class="kpi-val num" id="kpi-equity">€0.00</div>
+        <div class="kpi-sub" id="kpi-total">Totaal: -</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">Vandaag</div>
-        <div class="kpi-val" id="kpi-today">0.00%</div>
-        <div class="kpi-sub" id="kpi-total">Totaal: 0.00%</div>
+        <div class="kpi-val num" id="kpi-today">0.00%</div>
+        <div class="kpi-sub" id="kpi-today-sub">Gerealiseerd: -</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">Fear &amp; Greed</div>
+        <div class="kpi-label">Open posities</div>
+        <div class="kpi-val num" id="kpi-open">0 / 0</div>
+        <div class="kpi-sub" id="kpi-open-sub">Ingelegd: - · Cash: -</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Gesloten trades</div>
+        <div class="kpi-val num" id="kpi-winrate">-</div>
+        <div class="kpi-sub" id="kpi-winrate-sub">-</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Markt</div>
         <div class="kpi-val" id="kpi-fng">-</div>
-        <div class="kpi-sub" id="kpi-fng-sub">-</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Marktbreedte (4H)</div>
-        <div class="kpi-val" id="kpi-breadth">0.0%</div>
-        <div class="kpi-sub" id="kpi-breadth-sub">0/0 markten in uptrend</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Nieuws &amp; Scanner</div>
-        <div class="kpi-val" id="kpi-news">0 berichten</div>
-        <div class="kpi-sub" id="kpi-scanner">Scanner: -</div>
+        <div class="kpi-sub" id="kpi-breadth-sub">-</div>
       </div>
     </div>
 
     <div class="card">
       <div class="card-hdr">
-        <span>Nieuwsradar &amp; Scanner Status</span>
+        <span>Markt &amp; Nieuwsradar</span>
         <span class="muted" id="last-scan-ts">-</span>
       </div>
       <div style="display:flex;flex-wrap:wrap;gap:16px;font-size:12px;">
         <div>Nieuws-risico munten: <strong id="detail-risk">-</strong></div>
         <div>Macro risk-off: <strong id="detail-macro">-</strong></div>
         <div>Regimes: <strong id="detail-regimes">-</strong></div>
+        <div>Nieuws: <strong id="kpi-news">-</strong></div>
         <div>Advies: <span class="muted" id="detail-stance">-</span></div>
       </div>
     </div>
@@ -222,7 +252,7 @@
     <div class="card">
       <div class="card-hdr">
         <span>Actuele Meldingen</span>
-        <span class="muted" id="alerts-count">0 meldingen</span>
+        <button class="link-btn" id="alerts-toggle" onclick="toggleAlerts()">-</button>
       </div>
       <div id="alerts-list"><span class="muted">Geen actieve meldingen.</span></div>
     </div>
@@ -238,10 +268,10 @@
             <thead>
               <tr>
                 <th>Markt</th>
-                <th>Entry / Nu</th>
-                <th>Stop</th>
-                <th>Ongerealiseerd</th>
-                <th>Actie</th>
+                <th>Instap / Nu</th>
+                <th>Stop (afstand)</th>
+                <th>Resultaat</th>
+                <th></th>
               </tr>
             </thead>
             <tbody id="open-tbody"></tbody>
@@ -295,7 +325,14 @@
       <div class="card">
         <div class="card-hdr">
           <span>Marktsignalen &amp; Filter-uitleg</span>
-          <input id="signal-filter" type="text" placeholder="Filter munt (bijv. BTC, SOL)..." oninput="renderSignals()" style="width:190px;" />
+          <div class="bar-group">
+            <div class="chips" id="signal-chips">
+              <button class="chip active" data-f="all" onclick="setSignalFilter('all')">Alle</button>
+              <button class="chip" data-f="buy" onclick="setSignalFilter('buy')">Koop-klaar</button>
+              <button class="chip" data-f="open" onclick="setSignalFilter('open')">Open</button>
+            </div>
+            <input id="signal-filter" type="text" placeholder="Zoek munt..." oninput="renderSignals()" style="width:130px;" />
+          </div>
         </div>
         <div class="table-wrap">
           <table>
@@ -429,6 +466,37 @@
 
 <script>
   let lastData = null;
+  let showAllAlerts = false;
+  let signalFilter = "all";
+  const REASON_NL = {
+    stop: "Stop-loss", trailing_stop: "Trailing stop", rsi_take_profit: "RSI winst", momentum_take_profit: "Momentum winst",
+    bollinger_middle: "Bollinger-midden", manual_sell: "Handmatig", daily_hard_stop: "Daglimiet", take_profit: "Take profit", ema_cross: "EMA-kruising",
+  };
+  const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const signed = (v, d = 2) => `${Number(v || 0) >= 0 ? "+" : ""}${Number(v || 0).toFixed(d)}`;
+  const signedEur = v => `${Number(v || 0) >= 0 ? "+" : "-"}€${Math.abs(Number(v || 0)).toFixed(2)}`;
+  const cls = v => Number(v || 0) >= 0 ? "pos" : "neg";
+  function fmtTime(iso) {
+    if (!iso) return "-";
+    const d = new Date(iso);
+    if (isNaN(d)) return iso;
+    const today = new Date().toDateString() === d.toDateString();
+    return today ? d.toLocaleTimeString("nl-NL", { hour: "2-digit", minute: "2-digit" })
+                 : d.toLocaleString("nl-NL", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+  }
+  function ago(iso) {
+    if (!iso) return "nooit";
+    const s = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
+    if (s < 90) return `${Math.round(s)}s geleden`;
+    if (s < 5400) return `${Math.round(s / 60)} min geleden`;
+    return `${Math.round(s / 3600)} uur geleden`;
+  }
+  function toggleAlerts() { showAllAlerts = !showAllAlerts; if (lastData) renderAll(lastData); }
+  function setSignalFilter(f) {
+    signalFilter = f;
+    document.querySelectorAll("#signal-chips .chip").forEach(c => c.classList.toggle("active", c.dataset.f === f));
+    renderSignals();
+  }
 
   function showToast(msg, isErr = false) {
     const el = document.getElementById("toast");
@@ -473,7 +541,11 @@
         badge.className = "pill ok";
         badge.textContent = (st.password_required || st.api_token_required) ? "Ingelogd" : "Open (geen wachtwoord)";
         logoutBtn.style.display = (st.password_required || st.api_token_required) ? "inline-block" : "none";
+        document.getElementById("auth-input").style.display = "none";
+        document.getElementById("btn-login").style.display = "none";
       } else {
+        document.getElementById("auth-input").style.display = "";
+        document.getElementById("btn-login").style.display = "";
         badge.className = "pill bad";
         badge.textContent = "Niet ingelogd (acties vergrendeld)";
         logoutBtn.style.display = "none";
@@ -683,6 +755,8 @@
     const sigs = lastData.signals || {};
     const entries = Object.entries(sigs)
       .filter(([m, s]) => s && typeof s === "object" && "price" in s && (!q || m.includes(q)))
+      .filter(([m, s]) => signalFilter === "buy" ? s.signal === "KOOP"
+        : signalFilter === "open" ? (lastData.open_trades || []).some(t => t.market === m) : true)
       .sort((a, b) => {
         const rank = x => x[1].signal === "KOOP" ? 0 : (x[1].regime === "TREND" || x[1].regime === "RANGE" ? 1 : 2);
         return rank(a) - rank(b) || a[0].localeCompare(b[0]);
@@ -692,8 +766,8 @@
     tbody.innerHTML = entries.slice(0, 120).map(([m, s]) => {
       const sigCls = s.signal === "KOOP" ? "ok" : (s.signal === "PAUSE" ? "warn" : "");
       return `<tr>
-        <td><strong>${m}</strong><div class="muted" style="font-size:11px;">${s.reason || "-"}</div></td>
-        <td>${fmtPx(s.price)}</td>
+        <td><strong>${esc(m)}</strong>${s.news_flag && s.news_flag !== "-" ? ` <span class="pill warn">${esc(s.news_flag)}</span>` : ""}<div class="sub">${esc(s.reason || "-")}</div></td>
+        <td class="num">${fmtPx(s.price)}</td>
         <td>${s.regime || "-"}</td>
         <td>${s.rsi ?? "-"}</td>
         <td>${s.adx ?? "-"}</td>
@@ -706,9 +780,23 @@
   function renderAll(d) {
     lastData = d;
     document.getElementById("sub-status").textContent =
-      `Mode: ${d.mode} · Engine: ${d.engine} · Actieve strategie: v${d.active_version}` +
-      (d.entries_paused ? " · INSTAPPEN GEPAUZEERD" : "") +
-      (d.halted ? " · DAGLIMIET BEREIKT" : "");
+      `Engine ${d.engine} · strategie v${d.active_version} · scan elke ${d.scan_interval_sec || "?"}s`;
+    const modeB = document.getElementById("mode-badge");
+    modeB.textContent = String(d.mode || "-").toUpperCase();
+    modeB.className = "pill mode-badge " + (d.mode === "live" ? "bad" : "info");
+    const api = d.api_health || {};
+    const apiB = document.getElementById("api-badge");
+    apiB.textContent = api.paused ? `Bitvavo API: pauze ${api.pause_left_sec}s` : `Bitvavo API: OK${api.weight_remaining != null ? ` (${api.weight_remaining} over)` : ""}`;
+    apiB.className = "pill " + (api.paused ? "bad" : "ok");
+    const scanB = document.getElementById("scan-badge");
+    const scanAge = d.last_scan ? (Date.now() - new Date(d.last_scan).getTime()) / 1000 : 1e9;
+    scanB.textContent = d.is_scanning ? `Scan bezig ${d.scan_progress || ""}` : `Laatste scan ${ago(d.last_scan)}`;
+    scanB.className = "pill " + (d.is_scanning ? "info" : (scanAge > Math.max(300, 4 * (d.scan_interval_sec || 60)) ? "warn" : "ok"));
+    const banner = document.getElementById("engine-banner");
+    if (d.halted) { banner.className = "banner bad"; banner.textContent = `Daglimiet (${d.max_daily_loss_pct}%) bereikt: handel staat stil tot morgen.`; }
+    else if (d.entries_paused) { banner.className = "banner warn"; banner.textContent = "Nieuwe instappen zijn gepauzeerd door de afwijkingsmonitor. Gebruik 'Instappen hervatten' om door te gaan."; }
+    else if (api.paused) { banner.className = "banner warn"; banner.textContent = `Bitvavo rate-limit: alle marktdata is ${api.pause_left_sec}s gepauzeerd.`; }
+    else { banner.className = "banner"; banner.textContent = ""; }
 
     document.getElementById("btn-resume").style.display = d.entries_paused ? "inline-block" : "none";
 
@@ -719,28 +807,39 @@
     }
 
     // KPI's
+    const opens = d.open_trades || [];
+    const st = d.closed_stats || {};
+    const invested = opens.reduce((a, t) => a + Number(t.cost_eur || 0), 0);
+    const unreal = opens.reduce((a, t) => a + Number(t.pnl_eur_now || 0), 0);
+    const totalEur = Number(d.equity || 0) - Number(d.start_capital || 0);
     document.getElementById("kpi-equity").textContent = fmtEur(d.equity);
-    document.getElementById("kpi-cash").textContent = `Cash: ${fmtEur(d.cash)} (start ${fmtEur(d.start_capital)})`;
+    const totEl = document.getElementById("kpi-total");
+    totEl.innerHTML = `Totaal <span class="${cls(totalEur)}">${signedEur(totalEur)} (${signed(d.pnl_total_pct)}%)</span> · start ${fmtEur(d.start_capital)}`;
 
     const todayEl = document.getElementById("kpi-today");
-    todayEl.textContent = `${Number(d.pnl_today_pct || 0) >= 0 ? "+" : ""}${Number(d.pnl_today_pct || 0).toFixed(2)}%`;
-    todayEl.className = "kpi-val " + (Number(d.pnl_today_pct || 0) >= 0 ? "pos" : "neg");
-    document.getElementById("kpi-total").textContent = `Totaal: ${Number(d.pnl_total_pct || 0) >= 0 ? "+" : ""}${Number(d.pnl_total_pct || 0).toFixed(2)}%`;
+    todayEl.textContent = `${signed(d.pnl_today_pct)}%`;
+    todayEl.className = "kpi-val num " + cls(d.pnl_today_pct);
+    document.getElementById("kpi-today-sub").innerHTML = `Gerealiseerd vandaag <span class="${cls(st.pnl_today_eur)}">${signedEur(st.pnl_today_eur)}</span>`;
+
+    document.getElementById("kpi-open").textContent = `${opens.length} / ${d.max_positions ?? "-"}`;
+    document.getElementById("kpi-open-sub").innerHTML = `Ingelegd ${fmtEur(invested)} · <span class="${cls(unreal)}">${signedEur(unreal)}</span> · cash ${fmtEur(d.cash)}`;
+
+    const wr = document.getElementById("kpi-winrate");
+    wr.textContent = st.trades ? `${st.win_rate}% win` : "-";
+    document.getElementById("kpi-winrate-sub").innerHTML = st.trades
+      ? `${st.trades} trades · totaal <span class="${cls(st.pnl_eur)}">${signedEur(st.pnl_eur)}</span>` : "Nog geen gesloten trades";
 
     const sent = d.sentiment || {};
-    document.getElementById("kpi-fng").textContent = `${sent.fng_score ?? "-"} (${sent.fng_label || "-"})`;
-    document.getElementById("kpi-fng-sub").textContent = `24u delta: ${sent.fng_delta >= 0 ? "+" : ""}${sent.fng_delta ?? 0}`;
-
-    document.getElementById("kpi-breadth").textContent = `${Number(sent.breadth_pct || 0).toFixed(1)}%`;
-    document.getElementById("kpi-breadth-sub").textContent = `${sent.uptrend_count || 0}/${sent.scanned_count || 0} markten in uptrend`;
+    const fngEl = document.getElementById("kpi-fng");
+    fngEl.textContent = `F&G ${sent.fng_score ?? "-"}`;
+    fngEl.className = "kpi-val " + ((sent.fng_score ?? 50) <= 25 ? "neg" : ((sent.fng_score ?? 50) >= 75 ? "pos" : ""));
+    document.getElementById("kpi-breadth-sub").textContent =
+      `${sent.fng_label || "-"} (${signed(sent.fng_delta, 0)}) · breedte ${Number(sent.breadth_pct || 0).toFixed(0)}% (${sent.uptrend_count || 0}/${sent.scanned_count || 0})`;
 
     const news = d.news || {};
     document.getElementById("kpi-news").textContent = `${(news.items || []).length} berichten`;
-    document.getElementById("kpi-scanner").textContent = d.is_scanning
-      ? `Bezig (${d.scan_progress || "..."})`
-      : `In rust (${(d.markets || []).length} EUR-markten)`;
 
-    document.getElementById("last-scan-ts").textContent = `Laatste scan: ${d.last_scan || "-"}`;
+    document.getElementById("last-scan-ts").textContent = `${(d.markets || []).length} EUR-markten · laatste scan ${fmtTime(d.last_scan)}`;
     document.getElementById("detail-risk").textContent = (news.coin_risk || []).join(", ") || "geen";
     document.getElementById("detail-macro").textContent = news.macro_risk_off ? "Ja" : "Nee";
     document.getElementById("detail-regimes").textContent = `${sent.trend_count || 0} TREND / ${sent.range_count || 0} RANGE`;
@@ -748,43 +847,48 @@
 
     // Alerts
     const alerts = d.alerts || [];
-    document.getElementById("alerts-count").textContent = `${alerts.length} meldingen`;
-    document.getElementById("alerts-list").innerHTML = alerts.length
-      ? alerts.map(a => `<div class="alert-item ${a.kind || ""}"><strong>${a.title}</strong> <span class="muted">(${a.ts})</span><div>${a.message}</div></div>`).join("")
+    const shown = showAllAlerts ? alerts : alerts.slice(0, 4);
+    const tog = document.getElementById("alerts-toggle");
+    tog.textContent = alerts.length > 4 ? (showAllAlerts ? "Toon minder" : `Toon alle ${alerts.length}`) : `${alerts.length} meldingen`;
+    tog.disabled = alerts.length <= 4;
+    document.getElementById("alerts-list").innerHTML = shown.length
+      ? shown.map(a => `<div class="alert-item ${esc(a.kind || "")}"><span class="a-time">${fmtTime(a.ts)}</span><div><strong>${esc(a.title)}</strong> <span class="a-msg">${esc(a.message)}</span></div></div>`).join("")
       : `<span class="muted">Geen actieve meldingen.</span>`;
 
     // Open posities
-    const opens = d.open_trades || [];
-    document.getElementById("open-count").textContent = opens.length;
+    document.getElementById("open-count").textContent = `${opens.length} / ${d.max_positions ?? "-"}`;
+    const openRows = opens.map(t => {
+      const curPx = t.cur_price || t.entry_price;
+      const stopPx = t.stop_price || t.stop || 0;
+      const pnl = Number(t.pnl_eur_now || 0);
+      const sd = t.stop_dist_pct;
+      return `<tr>
+        <td><strong>${esc(t.market)}</strong>${t.sell_now ? ` <span class="pill bad" title="${esc(t.sell_reason)}">verkoop?</span>` : ""}<div class="sub">${t.regime ? esc(t.regime) + " · " : ""}${fmtTime(t.opened_at)}</div></td>
+        <td class="num">${fmtPx(t.entry_price)}<div class="sub">nu ${fmtPx(curPx)}</div></td>
+        <td class="num">${fmtPx(stopPx)}<div class="sub">${sd != null ? sd.toFixed(2) + "% ruimte" : "-"}</div></td>
+        <td class="num ${cls(pnl)}">${signedEur(pnl)}<div class="sub ${cls(pnl)}">${signed(t.pnl_pct_now)}%</div></td>
+        <td><button class="btn-red" onclick="doManualSell('${esc(t.market)}')">Sluit</button></td>
+      </tr>`;
+    }).join("");
     document.getElementById("open-tbody").innerHTML = opens.length
-      ? opens.map(t => {
-          const curPx = (d.signals?.[t.market]?.price) || t.entry_price;
-          const stopPx = t.stop_price || t.stop || 0;
-          const pnl = (curPx * 0.9975 - t.entry_price * 1.0025) * t.qty;
-          return `<tr>
-            <td><strong>${t.market}</strong><div class="muted" style="font-size:11px;">${t.regime || ""}</div></td>
-            <td>${fmtPx(t.entry_price)}<div class="muted" style="font-size:11px;">nu ${fmtPx(curPx)}</div></td>
-            <td>${fmtPx(stopPx)}</td>
-            <td class="${pnl >= 0 ? "pos" : "neg"}">${pnl >= 0 ? "+" : ""}${fmtEur(pnl)}</td>
-            <td><button class="btn-red" onclick="doManualSell('${t.market}')">Sluit</button></td>
-          </tr>`;
-        }).join("")
+      ? openRows + `<tr class="totals-row"><td>Totaal</td><td class="num">${fmtEur(invested)}</td><td></td><td class="num ${cls(unreal)}">${signedEur(unreal)}</td><td></td></tr>`
       : `<tr><td colspan="5" class="muted">Geen open posities.</td></tr>`;
 
     // Gesloten trades
     const closed = d.closed_trades || [];
     const cpnl = Number(d.closed_pnl_eur || 0);
     const cbadge = document.getElementById("closed-pnl-badge");
-    cbadge.textContent = `${cpnl >= 0 ? "+" : ""}${fmtEur(cpnl)}`;
+    cbadge.textContent = `Laatste ${closed.length}: ${signedEur(cpnl)}`;
     cbadge.className = "pill " + (cpnl >= 0 ? "ok" : "bad");
     document.getElementById("closed-tbody").innerHTML = closed.length
       ? closed.map(t => {
           const pnl = Number(t.pnl_eur || 0);
+          const pct = t.exit_price && t.entry_price ? (t.exit_price / t.entry_price - 1) * 100 : null;
           return `<tr>
-            <td><strong>${t.market}</strong></td>
-            <td class="${pnl >= 0 ? "pos" : "neg"}">${pnl >= 0 ? "+" : ""}${fmtEur(pnl)}</td>
-            <td><span class="pill">${t.reason || "-"}</span></td>
-            <td class="muted">${(t.closed_at || "").replace("T", " ").slice(0, 16)}</td>
+            <td><strong>${esc(t.market)}</strong><div class="sub">${esc(t.regime || "")}</div></td>
+            <td class="num ${cls(pnl)}">${signedEur(pnl)}<div class="sub">${pct != null ? signed(pct) + "% koers" : ""}</div></td>
+            <td><span class="pill ${pnl >= 0 ? "ok" : "bad"}">${esc(REASON_NL[t.reason] || t.reason || "-")}</span></td>
+            <td class="muted num">${fmtTime(t.closed_at)}</td>
           </tr>`;
         }).join("")
       : `<tr><td colspan="4" class="muted">Nog geen gesloten trades.</td></tr>`;
@@ -883,300 +987,3 @@
 </script>
 </body>
 </html>
-
-app
-from contextlib import asynccontextmanager
-import hashlib
-import hmac
-import math
-import os
-from pathlib import Path
-import time
-
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import BaseModel
-
-from engine import TradingEngine
-
-engine = TradingEngine()
-TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "index.html"
-
-API_TOKEN = os.getenv("API_TOKEN", "").strip()
-DASHBOARD_PASSWORD = os.getenv("DASHBOARD_PASSWORD", "").strip()
-SESSION_SECRET = os.getenv("SESSION_SECRET", "").strip()
-PROTECT_READS = os.getenv("PROTECT_READS", "false").strip().lower() in ("1", "true", "yes", "on")
-EXPOSE_NTFY_TOPIC = os.getenv("EXPOSE_NTFY_TOPIC", "false").strip().lower() in ("1", "true", "yes", "on")
-COOKIE_NAME = "bitvavo_session"
-SESSION_TTL_SEC = 7 * 86400
-
-
-def _signing_key() -> bytes:
-    seed = SESSION_SECRET or API_TOKEN or DASHBOARD_PASSWORD or "bitvavo-dev-secret"
-    return hashlib.sha256(f"bitvavo-session:{seed}".encode("utf-8")).digest()
-
-
-def _create_session_cookie_value() -> str:
-    exp = int(time.time()) + SESSION_TTL_SEC
-    payload = f"ok:{exp}"
-    sig = hmac.new(_signing_key(), payload.encode("utf-8"), hashlib.sha256).hexdigest()
-    return f"{payload}.{sig}"
-
-
-def _valid_session_cookie(token: str | None) -> bool:
-    if not token or "." not in token:
-        return False
-    payload, sig = token.rsplit(".", 1)
-    expected = hmac.new(_signing_key(), payload.encode("utf-8"), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(sig, expected):
-        return False
-    parts = payload.split(":")
-    if len(parts) != 2 or parts[0] != "ok":
-        return False
-    try:
-        exp = int(parts[1])
-    except ValueError:
-        return False
-    return exp > int(time.time())
-
-
-def _is_authenticated(request: Request, x_api_key: str = "") -> bool:
-    if not DASHBOARD_PASSWORD and not API_TOKEN:
-        return engine.mode != "live"
-
-    cookie_val = request.cookies.get(COOKIE_NAME)
-    if DASHBOARD_PASSWORD and _valid_session_cookie(cookie_val):
-        return True
-
-    if API_TOKEN and x_api_key and hmac.compare_digest(x_api_key, API_TOKEN):
-        return True
-
-    if API_TOKEN and not DASHBOARD_PASSWORD and _valid_session_cookie(cookie_val):
-        return True
-
-    return False
-
-
-def _enforce_auth(request: Request, x_api_key: str = ""):
-    if not DASHBOARD_PASSWORD and not API_TOKEN and engine.mode == "live":
-        raise HTTPException(status_code=503, detail="Stel DASHBOARD_PASSWORD of API_TOKEN in voor live-mode")
-    if not _is_authenticated(request, x_api_key=x_api_key):
-        raise HTTPException(status_code=401, detail="Niet ingelogd of ongeldige API-sleutel")
-
-
-def require_token(request: Request, x_api_key: str = Header(default="")):
-    _enforce_auth(request, x_api_key=x_api_key)
-
-
-def require_token_reads(request: Request, x_api_key: str = Header(default="")):
-    if PROTECT_READS:
-        _enforce_auth(request, x_api_key=x_api_key)
-
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    engine.start_scheduler()
-    try:
-        yield
-    finally:
-        engine.stop_scheduler()
-
-
-def _json_safe(o):
-    if isinstance(o, float):
-        return o if math.isfinite(o) else None
-    if isinstance(o, dict):
-        return {k: _json_safe(v) for k, v in o.items()}
-    if isinstance(o, (list, tuple, set)):
-        return [_json_safe(v) for v in o]
-    if hasattr(o, "item") and not isinstance(o, (str, bytes)):
-        try:
-            return _json_safe(o.item())
-        except Exception:
-            return str(o)
-    return o
-
-
-class SafeJSONResponse(JSONResponse):
-    def render(self, content) -> bytes:
-        return super().render(_json_safe(content))
-
-
-app = FastAPI(title="Bitvavo Trading Engine", lifespan=lifespan, default_response_class=SafeJSONResponse)
-
-
-class LoginPayload(BaseModel):
-    password: str = ""
-    api_key: str = ""
-
-
-class MarketPayload(BaseModel):
-    market: str
-
-
-class VersionPayload(BaseModel):
-    version: int
-
-
-class SwitchStrategyPayload(BaseModel):
-    version: int | None = None
-    best_candidate: bool = False
-    force: bool = False
-
-
-class IdeaFactoryPayload(BaseModel):
-    iterations: int = 120
-    promote_best: bool = True
-
-
-@app.get("/healthz")
-def healthz():
-    return {"status": "ok", "mode": engine.mode}
-
-
-@app.get("/api/auth/status")
-def api_auth_status(request: Request, x_api_key: str = Header(default="")):
-    return {
-        "authenticated": _is_authenticated(request, x_api_key=x_api_key),
-        "password_required": bool(DASHBOARD_PASSWORD),
-        "api_token_required": bool(API_TOKEN),
-        "protect_reads": PROTECT_READS,
-        "mode": engine.mode,
-    }
-
-
-@app.post("/api/login")
-def api_login(payload: LoginPayload, response: Response):
-    pwd = (payload.password or "").strip()
-    key = (payload.api_key or "").strip()
-
-    pwd_ok = bool(DASHBOARD_PASSWORD and pwd and hmac.compare_digest(pwd, DASHBOARD_PASSWORD))
-    key_ok = bool(API_TOKEN and key and hmac.compare_digest(key, API_TOKEN))
-
-    if not pwd_ok and not key_ok:
-        raise HTTPException(status_code=401, detail="Onjuist wachtwoord of API-sleutel")
-
-    cookie_val = _create_session_cookie_value()
-    is_https = os.getenv("RAILWAY_ENVIRONMENT") is not None or bool(os.getenv("HTTPS_ONLY", ""))
-    response.set_cookie(
-        key=COOKIE_NAME,
-        value=cookie_val,
-        max_age=SESSION_TTL_SEC,
-        httponly=True,
-        samesite="lax",
-        secure=is_https,
-        path="/",
-    )
-    return {"authenticated": True, "message": "Ingelogd"}
-
-
-@app.post("/api/logout")
-def api_logout(response: Response):
-    response.delete_cookie(key=COOKIE_NAME, path="/")
-    return {"authenticated": False}
-
-
-@app.get("/api/status", dependencies=[Depends(require_token_reads)])
-def api_status():
-    data = engine.status()
-    if not EXPOSE_NTFY_TOPIC:
-        data.pop("ntfy_topic", None)
-    return SafeJSONResponse(data)
-
-
-@app.get("/api/improvement-brief", dependencies=[Depends(require_token_reads)])
-def api_improvement_brief():
-    return SafeJSONResponse(engine.build_improvement_report())
-
-
-@app.post("/api/strategy/switch", dependencies=[Depends(require_token)])
-def api_strategy_switch(payload: SwitchStrategyPayload):
-    try:
-        return engine.switch_strategy(
-            version=payload.version,
-            use_best_candidate=payload.best_candidate,
-            force=payload.force,
-        )
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-
-@app.post("/api/strategy/validate", dependencies=[Depends(require_token)])
-def api_strategy_validate(payload: VersionPayload):
-    try:
-        return engine.validate_version(payload.version)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.post("/api/entries/resume", dependencies=[Depends(require_token)])
-def api_entries_resume():
-    return engine.resume_entries()
-
-
-@app.post("/api/scan", dependencies=[Depends(require_token)])
-def api_scan():
-    started = engine.start_background_scan(source="manual")
-    return {"started": started, "is_scanning": engine.is_scanning}
-
-
-@app.post("/api/news/refresh", dependencies=[Depends(require_token)])
-def api_news_refresh():
-    engine.refresh_news(force=True)
-    return {"ok": True}
-
-
-@app.post("/api/buy", dependencies=[Depends(require_token)])
-def api_buy(payload: MarketPayload):
-    try:
-        return engine.manual_buy(payload.market)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-
-@app.post("/api/sell", dependencies=[Depends(require_token)])
-def api_sell(payload: MarketPayload):
-    try:
-        return engine.manual_sell(payload.market)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-
-@app.post("/api/ai/propose", dependencies=[Depends(require_token)])
-def api_ai_propose():
-    try:
-        return engine.propose_ai_improvement()
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-
-@app.post("/api/strategy/approve", dependencies=[Depends(require_token)])
-def api_strategy_approve(payload: VersionPayload):
-    ok = engine.approve(payload.version)
-    if not ok:
-        raise HTTPException(status_code=404, detail="Strategieversie niet gevonden")
-    return {"approved": True, "version": payload.version}
-
-
-@app.post("/api/factory/run", dependencies=[Depends(require_token)])
-def api_factory_run(payload: IdeaFactoryPayload):
-    try:
-        return engine.run_idea_factory(iterations=payload.iterations, promote_best=payload.promote_best)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-
-@app.get("/", response_class=HTMLResponse)
-def index():
-    if TEMPLATE_PATH.exists():
-        return TEMPLATE_PATH.read_text(encoding="utf-8")
-    return "<h1>Bitvavo Trading Engine</h1><p>Plaats templates/index.html om het volledige dashboard te laden.</p>"
-
-
-if __name__ == "__main__":
-    import uvicorn
-
-    port = int(os.getenv("PORT", "8000"))
-    uvicorn.run("app:app", host="0.0.0.0", port=port)
