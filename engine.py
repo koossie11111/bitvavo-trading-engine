@@ -5,6 +5,7 @@ nu met: validatiepoort (hold-out, walk-forward folds, kostenstress, parameter-bu
 snelle numpy-portefeuillesimulatie met breadth-filter, champion/challenger-beveiliging bij
 strategiewissels, afwijkingsmonitor en echte fill-administratie voor live orders.
 """
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -73,6 +74,22 @@ class BitvavoRateGuard:
         self.reset_at = 0.0
         self.ban_until = 0.0
         self.bans = 0
+        self.latencies = deque(maxlen=300)
+
+    def record_latency(self, ms):
+        with self.lock:
+            self.latencies.append(float(ms))
+
+    def latency_stats(self):
+        with self.lock:
+            arr = list(self.latencies)
+        if not arr:
+            return {"p50_ms": None, "p99_ms": None, "n": 0}
+        return {
+            "p50_ms": round(float(np.percentile(arr, 50))),
+            "p99_ms": round(float(np.percentile(arr, 99))),
+            "n": len(arr),
+        }
 
     def pause_left(self, essential=False):
         now = time.time()
@@ -113,12 +130,14 @@ class BitvavoRateGuard:
 
     def state(self):
         left = self.pause_left()
+        lat = self.latency_stats()
         with self.lock:
             return {
                 "paused": left > 0,
                 "pause_left_sec": round(left),
                 "weight_remaining": self.remaining,
                 "bans": self.bans,
+                **lat,
             }
 
 
@@ -775,6 +794,18 @@ class TradingEngine:
         self.loss_pressure_pct = float(os.getenv("LOSS_PRESSURE_PCT", "0.2"))
         self.max_candidates = max(3, int(os.getenv("MAX_CANDIDATES", "8")))
 
+        # Pre-trade risicopoort: elke koop moet alle harde checks passeren
+        self.max_order_eur = float(os.getenv("MAX_ORDER_EUR", str(max(25.0, self.start_capital * self.position_pct / 100.0 * 3))))
+        self.price_band_pct = float(os.getenv("PRICE_BAND_PCT", "1.5"))
+        self.max_orders_per_min = max(1, int(os.getenv("MAX_ORDERS_PER_MIN", "6")))
+        self.max_exposure_pct = float(os.getenv("MAX_EXPOSURE_PCT", "90"))
+        self.feed_stale_sec = max(10.0, float(os.getenv("FEED_STALE_SEC", "30")))
+        self.book_check = _bool("ORDERBOOK_CHECK", "true")
+        self.book_depth = max(5, min(50, int(os.getenv("BOOK_DEPTH", "20"))))
+        self.max_spread_pct = float(os.getenv("MAX_SPREAD_PCT", "0.5"))
+        self.min_book_imbalance = float(os.getenv("MIN_BOOK_IMBALANCE", "-0.6"))
+        self.book_block_sec = max(30, int(os.getenv("BOOK_BLOCK_SEC", "300")))
+
         self.gate = {
             "min_trades": int(os.getenv("GATE_MIN_TRADES", "30")),
             "min_holdout_trades": int(os.getenv("GATE_MIN_HOLDOUT_TRADES", "8")),
@@ -788,6 +819,9 @@ class TradingEngine:
             "max_age_h": float(os.getenv("GATE_MAX_AGE_H", "12")),
             "min_edge_pct": float(os.getenv("GATE_MIN_EDGE_PCT", "0.0")),
             "max_validations": max(1, int(os.getenv("GATE_MAX_VALIDATIONS", "3"))),
+            "mc_paths": max(200, int(os.getenv("GATE_MC_PATHS", "1000"))),
+            "mc_max_dd": abs(float(os.getenv("GATE_MC_MAX_DD_PCT", str(1.5 * abs(float(os.getenv("GATE_MAX_DD_PCT", "10"))))))),
+            "mc_max_loss_prob": float(os.getenv("GATE_MC_MAX_LOSS_PROB", "0.25")),
         }
         self.switch_cooldown_h = float(os.getenv("SWITCH_COOLDOWN_H", "72"))
         self.degrade_n = max(5, int(os.getenv("DEGRADE_MIN_TRADES", "15")))
@@ -805,6 +839,15 @@ class TradingEngine:
         self._news_last_fetch = 0.0
         self._coin_stop_times = {}
         self._factory_running = False
+        self._order_times = deque(maxlen=100)
+        self._risk_stats = {"passed": 0, "blocked": 0, "by_reason": {}}
+        self._risk_recent = deque(maxlen=12)
+        self._risk_log_at = {}
+        self._risk_counted_at = {}
+        self._book_block_until = {}
+        self._last_open_block = ""
+        self._slippage = deque(maxlen=50)
+        self.learner_enabled = False
         self.last_scan = None
         self.last_signals = {}
         self.is_scanning = False
@@ -1288,9 +1331,11 @@ class TradingEngine:
             if bitvavo:
                 RATE_GUARD.check(essential=essential)
             try:
+                t0 = time.perf_counter()
                 with urllib.request.urlopen(req, timeout=timeout) as r:
                     if bitvavo:
                         RATE_GUARD.update(r.headers)
+                        RATE_GUARD.record_latency((time.perf_counter() - t0) * 1000.0)
                     return json.loads(r.read())
             except urllib.error.HTTPError as e:
                 if bitvavo:
@@ -1657,13 +1702,214 @@ class TradingEngine:
         c = float(t.get("cost_eur") or 0.0)
         return c if c > 0 else float(t["qty"]) * float(t["entry_price"]) * (1.0 + FEE)
 
+    # ------------------------------------------------------------------ risicopoort
+    def _risk_gate(self, market, notional, equity):
+        """Goedkope harde checks vóór elke koop (geen API-calls)."""
+        if self._get("kill_switch") == "1":
+            return "Noodstop actief"
+        if self._get("halted") == "1":
+            return "Daglimiet bereikt"
+        if notional > self.max_order_eur:
+            return f"Ordergrootte €{notional:.2f} > max €{self.max_order_eur:.2f}"
+        open_list = self.open_trades()
+        if any(t["market"] == market for t in open_list):
+            return "Al een open positie"
+        if len(open_list) >= self.max_positions:
+            return f"Max {self.max_positions} posities bereikt"
+        now = time.time()
+        if sum(1 for ts in self._order_times if now - ts < 60) >= self.max_orders_per_min:
+            return f"Order-limiet: max {self.max_orders_per_min} kopen per minuut"
+        if equity > 0:
+            invested = sum(self._trade_cost(t) for t in open_list)
+            expo = (invested + notional) / equity * 100.0
+            if expo > self.max_exposure_pct:
+                return f"Blootstelling {expo:.0f}% > max {self.max_exposure_pct:.0f}%"
+        if self.auto_trade and self._scheduler_started and self._last_tick_ts:
+            age = now - self._last_tick_ts
+            if age > self.feed_stale_sec:
+                return f"Koersfeed niet actueel ({age:.0f}s oud)"
+        if now < self._book_block_until.get(market, 0.0):
+            return "Orderboek recent afgekeurd"
+        return ""
+
+    def _order_book(self, market):
+        raw = self._http(f"{API}/{market}/book?depth={self.book_depth}", retries=0, timeout=3)
+        bids = [(float(px), float(a)) for px, a, *_ in (raw or {}).get("bids") or []]
+        asks = [(float(px), float(a)) for px, a, *_ in (raw or {}).get("asks") or []]
+        if not bids or not asks:
+            raise ValueError("leeg orderboek")
+        bid, ask = bids[0][0], asks[0][0]
+        mid = (bid + ask) / 2.0
+        bid_q = sum(px * a for px, a in bids)
+        ask_q = sum(px * a for px, a in asks)
+        tot = bid_q + ask_q
+        return {
+            "bid": bid,
+            "ask": ask,
+            "mid": mid,
+            "spread_pct": (ask - bid) / mid * 100.0 if mid > 0 else 99.0,
+            "imbalance": (bid_q - ask_q) / tot if tot > 0 else 0.0,
+            "bid_eur": round(bid_q, 2),
+            "ask_eur": round(ask_q, 2),
+        }
+
+    def _book_check(self, market, price):
+        """Orderboek vlak vóór de koop: spread, onbalans en prijsband t.o.v. het actuele midden."""
+        if not self.book_check:
+            ref = _fin((self.last_signals.get(market) or {}).get("price"), 0.0)
+            if ref > 0 and (time.time() - self._last_tick_ts) <= self.feed_stale_sec:
+                dev = abs(price / ref - 1.0) * 100.0
+                if dev > self.price_band_pct:
+                    return f"Prijsband: signaal {dev:.2f}% van actuele koers (max {self.price_band_pct}%)", None
+            return "", None
+        try:
+            book = self._order_book(market)
+        except Exception as e:
+            return f"Orderboek niet beschikbaar ({str(e)[:60]})", None
+        if book["spread_pct"] > self.max_spread_pct:
+            return f"Spread {book['spread_pct']:.2f}% > max {self.max_spread_pct}%", book
+        if book["imbalance"] < self.min_book_imbalance:
+            return f"Verkoopdruk in orderboek (onbalans {book['imbalance']:+.2f})", book
+        dev = abs(price / book["mid"] - 1.0) * 100.0
+        if dev > self.price_band_pct:
+            return f"Prijsband: signaal {dev:.2f}% van orderboek-midden (max {self.price_band_pct}%)", book
+        return "", book
+
+    def _risk_block(self, market, reason, book_cooldown=False):
+        self._last_open_block = reason
+        now = time.time()
+        if book_cooldown:
+            self._book_block_until[market] = now + self.book_block_sec
+        key = reason.split(":")[0].split("(")[0].split(" ")[0]
+        # Portefeuille-brede blokkades één keer per minuut tellen, per-markt blokkades één keer per 10 min.
+        is_global = key in ("Noodstop", "Daglimiet", "Order-limiet", "Max", "Blootstelling", "Koersfeed")
+        event_key, window = (key, 60) if is_global else ((market, key), 600)
+        if now - self._risk_counted_at.get(event_key, 0.0) < window:
+            return
+        self._risk_counted_at[event_key] = now
+        self._risk_stats["blocked"] += 1
+        self._risk_stats["by_reason"][key] = self._risk_stats["by_reason"].get(key, 0) + 1
+        self._risk_recent.appendleft({"ts": now_iso(), "market": market, "reason": reason})
+        if now - self._risk_log_at.get(key, 0.0) > 60:
+            self._risk_log_at[key] = now
+            self._say(f"RISICOPOORT blokkeert {market}: {reason}")
+
+    def _record_slippage(self, market, side, expected, filled):
+        if expected and expected > 0 and filled and filled > 0:
+            pct = (filled / expected - 1.0) * 100.0 if side == "buy" else (expected / filled - 1.0) * 100.0
+            self._slippage.append({"market": market, "side": side, "pct": round(pct, 3), "mode": self.mode})
+
+    def kill_switch(self, reason="handmatig"):
+        """Noodstop: annuleer open orders, verkoop alle posities en blokkeer nieuwe kopen."""
+        self._set("kill_switch", "1")
+        self._say(f"NOODSTOP geactiveerd ({reason})")
+        cancelled = None
+        if self.mode == "live":
+            try:
+                res = self._client().cancelOrders({})
+                cancelled = len(res) if isinstance(res, list) else 0
+            except Exception as e:
+                self._say(f"NOODSTOP: open orders annuleren mislukt: {e}")
+        live_px = {}
+        try:
+            raw = self._http(f"{API}/ticker/price", retries=1, timeout=4, essential=True)
+            for item in raw if isinstance(raw, list) else []:
+                px = _fin(item.get("price"), 0.0)
+                if px > 0:
+                    live_px[str(item.get("market", "")).upper()] = px
+        except Exception as e:
+            self._say(f"NOODSTOP: geen actuele koersen, laatst bekende koers gebruikt ({e})")
+        closed = []
+        with self.lock:
+            for t in self.open_trades():
+                m = t["market"]
+                px = live_px.get(m) or _fin((self.last_signals.get(m) or {}).get("price"), 0.0) or float(t["entry_price"])
+                self._close(t, px, "kill_switch")
+                closed.append(m)
+            remaining = [t["market"] for t in self.open_trades()]
+        msg = f"Noodstop: {len(closed) - len(remaining)} posities gesloten"
+        if remaining:
+            msg += f", {len(remaining)} NIET gesloten ({', '.join(remaining)})"
+        if cancelled is not None:
+            msg += f", {cancelled} open orders geannuleerd"
+        self._say(msg)
+        self.notify("kill", "SYSTEM", "NOODSTOP", msg, cooldown_sec=0)
+        return {"kill_switch": True, "closed": [m for m in closed if m not in remaining], "remaining": remaining, "cancelled_orders": cancelled}
+
+    def release_kill_switch(self):
+        self._set("kill_switch", "0")
+        self._say("Noodstop vrijgegeven: nieuwe kopen weer toegestaan")
+        return {"kill_switch": False}
+
+    def record_learner_summary(self, summary):
+        stab = summary.get("stability") or {}
+        compact = {
+            "learned_at": summary.get("learned_at"),
+            "planned_actions": summary.get("planned_actions") or [],
+            "executed": summary.get("executed") or [],
+            "stable": bool(stab.get("passed")),
+            "stability_reason": str(stab.get("reason") or "")[:240],
+            "hypothesis": str(summary.get("hypothesis") or "")[:400],
+        }
+        self._set("learner_last", json.dumps(compact))
+        self._say(f"Learner: {', '.join(compact['executed']) or 'alleen observeren'} · {compact['hypothesis'][:140]}")
+
+    def _monitor_state(self):
+        try:
+            learner = json.loads(self._get("learner_last", "") or "null")
+        except Exception:
+            learner = None
+        slips = list(self._slippage)
+        feed_age = (time.time() - self._last_tick_ts) if self._last_tick_ts else None
+        return {
+            "feed_age_sec": round(feed_age, 1) if feed_age is not None else None,
+            "feed_ok": feed_age is not None and feed_age <= self.feed_stale_sec,
+            "fast_tick_sec": self.fast_tick_sec,
+            "slippage_avg_pct": round(sum(x["pct"] for x in slips) / len(slips), 3) if slips else None,
+            "slippage_n": len(slips),
+            "slippage_recent": slips[-5:][::-1],
+            "learner_enabled": self.learner_enabled,
+            "learner": learner,
+        }
+
+    def _risk_state(self):
+        return {
+            **self._risk_stats,
+            "recent": list(self._risk_recent),
+            "limits": {
+                "max_order_eur": round(self.max_order_eur, 2),
+                "price_band_pct": self.price_band_pct,
+                "max_orders_per_min": self.max_orders_per_min,
+                "max_exposure_pct": self.max_exposure_pct,
+                "max_spread_pct": self.max_spread_pct if self.book_check else None,
+                "min_book_imbalance": self.min_book_imbalance if self.book_check else None,
+                "max_positions": self.max_positions,
+                "max_daily_loss_pct": self.max_daily_loss,
+            },
+        }
+
     def _open(self, market, price, atr_v, version, p, equity, regime=None, sent=None, news_note=""):
         sent = sent or self.get_sentiment_context()
+        self._last_open_block = ""
         notional = max(equity * self.position_pct / 100, self.min_order)
         est_cost = notional * (1.0 + FEE)
         if est_cost > self.cash() or notional < self.min_order:
+            self._last_open_block = "Onvoldoende cash of ordergrootte onder minimum"
             return None
-        qty, entry, cost = notional / price, price, est_cost
+        block = self._risk_gate(market, notional, equity)
+        if block:
+            self._risk_block(market, block)
+            return None
+        block, book = self._book_check(market, price)
+        if block:
+            self._risk_block(market, block, book_cooldown=True)
+            return None
+        self._risk_stats["passed"] += 1
+        self._order_times.append(time.time())
+        ref_px = book["ask"] if book else price
+        qty, entry, cost = notional / ref_px, ref_px, est_cost
+        book_note = f"spread {book['spread_pct']:.2f}% · onbalans {book['imbalance']:+.2f}" if book else ""
+        news_note = " · ".join(x for x in (news_note, book_note) if x)
         if self.mode == "live":
             try:
                 res = self._client().placeOrder(market, "buy", "market", {"amountQuote": f"{notional:.2f}"})
@@ -1676,6 +1922,7 @@ class TradingEngine:
             fi = self._fill_info(res, market)
             if fi:
                 qty, entry, cost = fi["qty"], fi["price"], fi["spent"]
+                self._record_slippage(market, "buy", ref_px, entry)
             else:
                 self._say(f"Waarschuwing {market}: geen fill-info in orderantwoord, kosten geschat")
         with self.lock, self._conn() as c:
@@ -1691,6 +1938,8 @@ class TradingEngine:
                     sent.get("breadth_pct"), cost,
                 ),
             )
+        if self.mode != "live":
+            self._record_slippage(market, "buy", price, entry)
         self._set("cash", self.cash() - cost)
         extra = f" · {news_note}" if news_note else ""
         msg = (
@@ -1746,6 +1995,7 @@ class TradingEngine:
             fi = self._fill_info(res, t["market"])
             if fi:
                 exit_px, proceeds = fi["price"], fi["received"]
+                self._record_slippage(t["market"], "sell", price, exit_px)
             else:
                 proceeds = amount * price * (1.0 - FEE)
         pnl = proceeds - self._trade_cost(t)
@@ -1877,8 +2127,9 @@ class TradingEngine:
                 atr_v = price * 0.01
             eq = self.equity({m: price})
             if not self._open(m, price, atr_v, version, p, eq, regime="MANUAL"):
-                raise ValueError("Onvoldoende cash of ordergrootte onder minimum")
-            return {"market": m, "price": price}
+                raise ValueError(self._last_open_block or "Koop geweigerd")
+            opened = next((t for t in self.open_trades() if t["market"] == m), None)
+            return {"market": m, "price": float(opened["entry_price"]) if opened else price}
 
     def manual_sell(self, market):
         m = str(market).upper().strip()
@@ -2739,7 +2990,40 @@ class TradingEngine:
                 reasons.append(f"bootstrap: p{g['bootstrap_pctl']:.0f} van gemiddelde trade {ci:+.4f} EUR is niet > 0 (edge niet aantoonbaar)")
         else:
             out["bootstrap"] = {"pctl": g["bootstrap_pctl"], "mean_eur_per_trade_low": None, "n": len(pnls)}
+        if reasons and fail_fast:
+            return finish()
+
+        mc = self._monte_carlo(pnls)
+        out["monte_carlo"] = mc
+        if mc:
+            if mc["dd_p95_pct"] <= -g["mc_max_dd"]:
+                reasons.append(f"monte carlo: in 5% van de paden drawdown {mc['dd_p95_pct']}% (max {g['mc_max_dd']:.0f}%)")
+            if mc["loss_prob"] > g["mc_max_loss_prob"]:
+                reasons.append(f"monte carlo: {mc['loss_prob']:.0%} kans op verlies (max {g['mc_max_loss_prob']:.0%})")
         return finish()
+
+    def _monte_carlo(self, pnls):
+        """Herschik/herbemonster de trade-volgorde en meet de spreiding van drawdown en eindresultaat."""
+        if len(pnls) < 10 or self.start_capital <= 0:
+            return None
+        arr = np.asarray(pnls, dtype=float)
+        n_paths = int(self.gate["mc_paths"])
+        rng = np.random.default_rng(54321)
+        idx = rng.integers(0, len(arr), size=(n_paths, len(arr)))
+        cap = float(self.start_capital)
+        eq = np.concatenate([np.full((n_paths, 1), cap), cap + np.cumsum(arr[idx], axis=1)], axis=1)
+        peak = np.maximum.accumulate(eq, axis=1)
+        dd = ((eq - peak) / peak).min(axis=1) * 100.0
+        final = (eq[:, -1] / cap - 1.0) * 100.0
+        return {
+            "paths": n_paths,
+            "trades": len(arr),
+            "dd_median_pct": round(float(np.median(dd)), 2),
+            "dd_p95_pct": round(float(np.percentile(dd, 5)), 2),
+            "pnl_p5_pct": round(float(np.percentile(final, 5)), 2),
+            "pnl_median_pct": round(float(np.median(final)), 2),
+            "loss_prob": round(float((final <= 0).mean()), 3),
+        }
 
     def get_validation_state(self):
         return {
@@ -3102,7 +3386,11 @@ class TradingEngine:
             gate = (json.loads(row["backtest"] or "{}") or {}).get("gate")
         except Exception:
             gate = None
-        stale = (not gate) or ((time.time() - float(gate.get("validated_ts") or 0)) / 3600.0 > self.gate["max_age_h"])
+        stale = (
+            (not gate)
+            or ((time.time() - float(gate.get("validated_ts") or 0)) / 3600.0 > self.gate["max_age_h"])
+            or (gate.get("passed") and "monte_carlo" not in gate)
+        )
         if stale:
             gate = self.validate_candidate(params, fail_fast=False)
             self._store_gate(version, gate)
@@ -3405,6 +3693,9 @@ class TradingEngine:
             "max_positions": self.max_positions,
             "scan_interval_sec": self.scan_interval,
             "closed_stats": self._closed_stats(),
+            "kill_switch": self._get("kill_switch") == "1",
+            "risk_gate": self._risk_state(),
+            "monitor": self._monitor_state(),
             "log": self._recent_logs(),
             "scan_log": getattr(self, "scan_log", []),
             "engine": V2_ENGINE if is_v2(params) else "legacy",

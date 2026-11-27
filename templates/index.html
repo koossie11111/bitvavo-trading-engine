@@ -178,6 +178,7 @@
       <button onclick="triggerNews()">Nieuws verversen</button>
       <button onclick="triggerAi()">AI-voorstel</button>
       <button onclick="refreshAll()">Ververs</button>
+      <button class="btn-red" id="btn-kill" onclick="toggleKill()" title="Annuleer orders, verkoop alles en stop nieuwe kopen">NOODSTOP</button>
     </div>
   </div>
 
@@ -247,6 +248,22 @@
         <div>Nieuws: <strong id="kpi-news">-</strong></div>
         <div>Advies: <span class="muted" id="detail-stance">-</span></div>
       </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hdr">
+        <span>Systeem &amp; Risicopoort</span>
+        <span class="muted" id="risk-limits">-</span>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:16px;font-size:12px;margin-bottom:6px;">
+        <div>API-reactietijd: <strong id="mon-latency">-</strong></div>
+        <div>Koersfeed: <strong id="mon-feed">-</strong></div>
+        <div>Slippage: <strong id="mon-slip">-</strong></div>
+        <div>Risicopoort: <strong id="mon-gate">-</strong></div>
+        <div>Learner: <strong id="mon-learner">-</strong></div>
+      </div>
+      <div class="muted" style="font-size:12px;margin-bottom:4px;" id="mon-hypothesis"></div>
+      <div id="risk-recent" style="font-size:12px;"></div>
     </div>
 
     <div class="card">
@@ -469,8 +486,8 @@
   let showAllAlerts = false;
   let signalFilter = "all";
   const REASON_NL = {
-    stop: "Stop-loss", trailing_stop: "Trailing stop", rsi_take_profit: "RSI winst", momentum_take_profit: "Momentum winst",
-    bollinger_middle: "Bollinger-midden", manual_sell: "Handmatig", daily_hard_stop: "Daglimiet", take_profit: "Take profit", ema_cross: "EMA-kruising",
+    stop: "Stop-loss", kill_switch: "Noodstop", trailing_stop: "Trailing stop", rsi_take_profit: "RSI winst", momentum_take_profit: "Momentum winst",
+    bollinger_middle: "Bollinger-midden", manual_sell: "Handmatig", daily_hard_stop: "Daglimiet", kill_switch: "Noodstop", take_profit: "Take profit", ema_cross: "EMA-kruising",
   };
   const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const signed = (v, d = 2) => `${Number(v || 0) >= 0 ? "+" : ""}${Number(v || 0).toFixed(d)}`;
@@ -743,6 +760,18 @@
     }
   }
 
+  async function toggleKill() {
+    const active = lastData && lastData.kill_switch;
+    if (!active && !confirm("NOODSTOP: alle open orders annuleren, alle posities direct verkopen en nieuwe kopen blokkeren?")) return;
+    try {
+      const r = await apiFetch(active ? "/api/kill/release" : "/api/kill", { method: "POST" });
+      showToast(active ? "Noodstop vrijgegeven" : `Noodstop: ${(r.closed || []).length} posities gesloten${(r.remaining || []).length ? `, ${(r.remaining || []).length} niet` : ""}`, !active && (r.remaining || []).length > 0);
+      await refreshAll();
+    } catch (e) {
+      showToast(e.message, true);
+    }
+  }
+
   function copyReport() {
     const txt = document.getElementById("improvement-text").textContent || "";
     navigator.clipboard?.writeText(txt);
@@ -793,12 +822,39 @@
     scanB.textContent = d.is_scanning ? `Scan bezig ${d.scan_progress || ""}` : `Laatste scan ${ago(d.last_scan)}`;
     scanB.className = "pill " + (d.is_scanning ? "info" : (scanAge > Math.max(300, 4 * (d.scan_interval_sec || 60)) ? "warn" : "ok"));
     const banner = document.getElementById("engine-banner");
-    if (d.halted) { banner.className = "banner bad"; banner.textContent = `Daglimiet (${d.max_daily_loss_pct}%) bereikt: handel staat stil tot morgen.`; }
+    if (d.kill_switch) { banner.className = "banner bad"; banner.textContent = "NOODSTOP actief: alle posities zijn gesloten en nieuwe kopen zijn geblokkeerd. Klik 'Noodstop vrijgeven' om weer te handelen."; }
+    else if (d.halted) { banner.className = "banner bad"; banner.textContent = `Daglimiet (${d.max_daily_loss_pct}%) bereikt: handel staat stil tot morgen.`; }
     else if (d.entries_paused) { banner.className = "banner warn"; banner.textContent = "Nieuwe instappen zijn gepauzeerd door de afwijkingsmonitor. Gebruik 'Instappen hervatten' om door te gaan."; }
     else if (api.paused) { banner.className = "banner warn"; banner.textContent = `Bitvavo rate-limit: alle marktdata is ${api.pause_left_sec}s gepauzeerd.`; }
     else { banner.className = "banner"; banner.textContent = ""; }
 
     document.getElementById("btn-resume").style.display = d.entries_paused ? "inline-block" : "none";
+    const killBtn = document.getElementById("btn-kill");
+    killBtn.textContent = d.kill_switch ? "Noodstop vrijgeven" : "NOODSTOP";
+    killBtn.className = d.kill_switch ? "btn-green" : "btn-red";
+
+    // Systeem & risicopoort
+    const mon = d.monitor || {};
+    const rg = d.risk_gate || {};
+    const lim = rg.limits || {};
+    const latEl = document.getElementById("mon-latency");
+    latEl.textContent = api.n ? `p50 ${api.p50_ms} ms · p99 ${api.p99_ms} ms` : "nog geen metingen";
+    latEl.className = api.p99_ms > 2000 ? "neg" : "";
+    const feedEl = document.getElementById("mon-feed");
+    feedEl.textContent = mon.feed_age_sec == null ? "nog geen tick" : `${mon.feed_ok ? "actueel" : "VERTRAAGD"} (${mon.feed_age_sec}s oud, tick elke ${mon.fast_tick_sec}s)`;
+    feedEl.className = mon.feed_age_sec == null ? "" : (mon.feed_ok ? "pos" : "neg");
+    document.getElementById("mon-slip").textContent = mon.slippage_n ? `gem. ${signed(mon.slippage_avg_pct, 3)}% over ${mon.slippage_n} orders` : "nog geen orders";
+    document.getElementById("mon-gate").textContent = `${rg.passed || 0} doorgelaten · ${rg.blocked || 0} geblokkeerd`;
+    const ln = mon.learner;
+    document.getElementById("mon-learner").textContent = !mon.learner_enabled ? "uit" : (ln ? `${ago(ln.learned_at)} · ${(ln.executed || []).join(", ") || "alleen observeren"}` : "wacht op eerste cyclus");
+    document.getElementById("mon-hypothesis").textContent = ln && ln.hypothesis ? `Hypothese: ${ln.hypothesis}` : "";
+    document.getElementById("risk-limits").textContent =
+      `max €${lim.max_order_eur ?? "-"}/order · prijsband ${lim.price_band_pct ?? "-"}% · ${lim.max_orders_per_min ?? "-"}/min · blootstelling ${lim.max_exposure_pct ?? "-"}%` +
+      (lim.max_spread_pct != null ? ` · spread ≤${lim.max_spread_pct}%` : "");
+    const recent = rg.recent || [];
+    document.getElementById("risk-recent").innerHTML = recent.length
+      ? recent.slice(0, 5).map(r => `<div><span class="muted">${fmtTime(r.ts)}</span> <strong>${esc(r.market)}</strong> ${esc(r.reason)}</div>`).join("")
+      : `<span class="muted">Nog geen geblokkeerde orders.</span>`;
 
     // Datalist voor koopveld vullen
     const dl = document.getElementById("market-options");

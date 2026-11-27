@@ -3,3 +3,5 @@ __pycache__/
 *.db
 .env
 .agent-sessions/
+learner_report.json
+learner_latest.txt

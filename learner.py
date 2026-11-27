@@ -18,13 +18,13 @@ def now_iso():
 
 class LearnerAgent:
     def __init__(self):
-        self.app_url = os.getenv("TRADING_APP_URL", "[http://127.0.0.1:8000](http://127.0.0.1:8000)").strip().rstrip("/")
+        self.app_url = os.getenv("TRADING_APP_URL", "http://127.0.0.1:8000").strip().rstrip("/")
         self.api_token = os.getenv("API_TOKEN", "").strip()
         self.interval_sec = max(900, int(os.getenv("LEARNER_INTERVAL_SEC", "21600")))
         self.factory_iterations = max(40, min(300, int(os.getenv("LEARNER_FACTORY_ITERATIONS", "120"))))
         self.auto_switch = os.getenv("LEARNER_AUTO_SWITCH", "false").strip().lower() in ("1", "true", "yes", "on")
         self.ntfy_topic = os.getenv("NTFY_TOPIC", "").strip()
-        self.ntfy_server = os.getenv("NTFY_SERVER", "[https://ntfy.sh](https://ntfy.sh)").strip().rstrip("/")
+        self.ntfy_server = os.getenv("NTFY_SERVER", "https://ntfy.sh").strip().rstrip("/")
         self.report_json_path = os.getenv("LEARNER_REPORT_JSON", "learner_report.json")
         self.report_txt_path = os.getenv("LEARNER_REPORT_TXT", "learner_latest.txt")
 
@@ -229,14 +229,53 @@ class LearnerAgent:
         print(txt)
         return summary
 
-    def loop(self):
+    def loop(self, stop_event=None, initial_delay=0):
         print(f"Learner gestart voor {self.app_url} (elke {self.interval_sec}s)")
-        while True:
+        wait = stop_event.wait if stop_event else time.sleep
+        if initial_delay and wait(initial_delay):
+            return
+        while not (stop_event and stop_event.is_set()):
             try:
                 self.run_cycle()
             except Exception as e:
                 print(f"[{now_iso()}] Learner cyclus fout: {e}")
-            time.sleep(self.interval_sec)
+            if wait(self.interval_sec):
+                return
+
+
+class InProcessLearner(LearnerAgent):
+    """Draait de learner binnen de app en roept de engine direct aan (geen HTTP/API-token nodig)."""
+
+    def __init__(self, engine):
+        super().__init__()
+        self.engine = engine
+        self.app_url = "in-process"
+
+    def _req(self, method, path, payload=None, timeout=180):
+        payload = payload or {}
+        if path == "/api/improvement-brief":
+            return self.engine.build_improvement_report()
+        if path == "/api/factory/run":
+            return self.engine.run_idea_factory(
+                iterations=payload.get("iterations"), promote_best=payload.get("promote_best", True)
+            )
+        if path == "/api/strategy/switch":
+            return self.engine.switch_strategy(use_best_candidate=bool(payload.get("best_candidate")))
+        raise ValueError(f"Onbekend pad voor in-process learner: {path}")
+
+    def _decide_actions(self, report_dict, stability):
+        actions = super()._decide_actions(report_dict, stability)
+        last_factory = float(self.engine._get("last_factory_ts", "0") or 0)
+        if "run_factory" in actions and time.time() - last_factory < self.engine.auto_factory_interval_sec / 2:
+            actions.remove("run_factory")
+            if not actions:
+                actions.append("observe_only")
+        return actions
+
+    def run_cycle(self):
+        summary = super().run_cycle()
+        self.engine.record_learner_summary(summary)
+        return summary
 
 
 def main():
