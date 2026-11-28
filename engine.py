@@ -761,7 +761,7 @@ class TradingEngine:
         self.start_capital = float(os.getenv("START_CAPITAL_EUR", "200.0"))
         self.position_pct = float(os.getenv("POSITION_SIZE_PCT", "5.0"))
         self.min_order = float(os.getenv("MIN_ORDER_EUR", "6.0"))
-        self.max_positions = max(1, int(os.getenv("MAX_OPEN_TRADES", os.getenv("MAX_OPEN_POSITIONS", str(CATALYST_MAX_TRADES or 15)))))
+        self.max_positions = max(1, min(15, int(os.getenv("MAX_OPEN_TRADES", os.getenv("MAX_OPEN_POSITIONS", "15")))))
         self.max_daily_loss = float(os.getenv("MAX_DAILY_LOSS_PCT", "5.0"))
         self.ntfy_topic = os.getenv("NTFY_TOPIC", "").strip()
         self.ntfy_server = os.getenv("NTFY_SERVER", "https://ntfy.sh").strip().rstrip("/")
@@ -1054,7 +1054,7 @@ class TradingEngine:
                 matched_market = f"{sym}-EUR"
                 break
         if matched_market == "BTC-EUR":
-            upper_tokens = set(re.findall(r"[A-Z0-9]{3,6}", title))
+            upper_tokens = set(re.findall(r" [A-Z0-9]{3,6} ", title))
             for m in valid_markets:
                 sym = m.split("-")[0]
                 if len(sym) >= 3 and sym in upper_tokens:
