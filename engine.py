@@ -147,6 +147,14 @@ NEWS_FEEDS = [
     {"source": "Cointelegraph", "url": "https://cointelegraph.com/rss", "default_sphere": "Adoptie & Sentiment"},
     {"source": "Decrypt", "url": "https://decrypt.co/feed", "default_sphere": "Protocol & Exploits"},
     {"source": "CryptoSlate", "url": "https://cryptoslate.com/feed/", "default_sphere": "Macro & Rente"},
+    {"source": "TheBlock", "url": "https://www.theblock.co/rss.xml", "default_sphere": "Regelgeving & ETF"},
+    {"source": "WuBlockchain", "url": "https://wublock.substack.com/feed", "default_sphere": "Adoptie & Sentiment"},
+    {"source": "BitcoinMagazine", "url": "https://bitcoinmagazine.com/.rss/full/", "default_sphere": "Adoptie & Sentiment"},
+    {
+        "source": "AsiaGlobalMacro",
+        "url": "https://news.google.com/rss/search?q=(crypto+OR+bitcoin+OR+ethereum+OR+%22Olivier+Janssens%22+OR+%22network+state%22)+(Asia+OR+Hong+Kong+OR+Singapore+OR+Nevis+OR+ETF)&hl=en-US&gl=US&ceid=US:en",
+        "default_sphere": "Adoptie & Sentiment",
+    },
 ]
 
 SPHERES = [
@@ -160,10 +168,12 @@ SPHERE_KEYWORDS = {
     "Macro & Rente": [
         "fed", "ecb", "interest rate", "inflation", "cpi", "fomc", "powell", "lagarde",
         "recession", "tariff", "treasury", "dollar", "oil", "yield", "macro", "central bank",
+        "hong kong", "singapore", "asia", "boj", "pboc", "liquidity",
     ],
     "Regelgeving & ETF": [
         "sec", "etf", "mica", "regulation", "lawsuit", "court", "approval", "approved",
         "gensler", "blackrock", "fidelity", "institutional", "license", "compliance", "ban",
+        "special economic zone", "special sustainability zone", "network state", "nevis",
     ],
     "Protocol & Exploits": [
         "hack", "exploit", "vulnerability", "outage", "halt", "upgrade", "mainnet",
@@ -172,19 +182,22 @@ SPHERE_KEYWORDS = {
     "Adoptie & Sentiment": [
         "listing", "listed", "partnership", "adoption", "whale", "surge", "rally",
         "plunge", "crash", "launch", "airdrop", "treasury reserve", "accumulat",
+        "olivier janssens", "destiny", "strategic bitcoin reserve", "buyback", "korea", "japan",
     ],
 }
 
 POSITIVE_WORDS = {
     "approve", "approved", "approval", "surge", "rally", "bullish", "inflow", "inflows",
     "adoption", "partnership", "launch", "upgrade", "record", "gain", "soar", "breakout",
-    "accumulat", "institutional", "listing", "listed", "greenlight", "boost",
+    "accumulat", "institutional", "listing", "listed", "greenlight", "boost", "buyback",
+    "reserve", "goedkeuring", "doorbraak", "adoptie",
 }
 
 NEGATIVE_WORDS = {
     "hack", "hacked", "exploit", "drained", "ban", "banned", "lawsuit", "sue", "sued",
     "crash", "plunge", "bearish", "outflow", "outflows", "halt", "outage", "breach",
     "fraud", "insolvency", "bankrupt", "fine", "crackdown", "tariff", "recession", "liquidation",
+    "verbod", "rechtszaak", "faillissement",
 }
 
 COIN_ALIASES = {
@@ -245,6 +258,18 @@ IDEA_ARCHETYPES = {
     "breakout_guard": {
         "label": "Breakout-Wachter",
         "overrides": {"adx_trend": 26.0, "adx_range": 23.0, "rsi_range_max": 37.0, "vol_mult_trend": 1.25, "atr_stop": 2.4, "atr_trail": 2.0, "be_trigger_pct": 1.35, "rsi_exit": 76.0},
+    },
+    "bollinger_mean_reversion": {
+        "label": "Bollinger Mean-Reversion",
+        "overrides": {"adx_range": 25.0, "rsi_range_max": 37.0, "vol_mult_range": 0.95, "atr_stop": 2.85, "atr_trail": 2.2, "be_trigger_pct": 1.15, "be_lock_pct": 0.75, "rsi_exit": 76.0},
+    },
+    "asia_volume_breakout": {
+        "label": "Asia/Volume Breakout",
+        "overrides": {"adx_trend": 26.5, "rsi_trend_min": 42.0, "rsi_trend_max": 66.0, "vol_mult_trend": 1.35, "atr_stop": 2.5, "atr_trail": 2.15, "be_trigger_pct": 1.35, "be_lock_pct": 0.75, "rsi_exit": 78.0},
+    },
+    "volatility_combo_swing": {
+        "label": "Volatility COMBO Swing",
+        "overrides": {"adx_trend": 23.5, "adx_range": 23.5, "rsi_range_max": 38.0, "vol_mult_trend": 1.15, "atr_stop": 2.85, "atr_trail": 2.45, "be_trigger_pct": 1.45, "be_lock_pct": 0.80, "rsi_exit": 79.0},
     },
 }
 
@@ -1054,7 +1079,7 @@ class TradingEngine:
                 matched_market = f"{sym}-EUR"
                 break
         if matched_market == "BTC-EUR":
-            upper_tokens = set(re.findall(r" [A-Z0-9]{3,6} ", title))
+            upper_tokens = set(re.findall(r"[A-Z0-9]{3,6}", title))
             for m in valid_markets:
                 sym = m.split("-")[0]
                 if len(sym) >= 3 and sym in upper_tokens:
@@ -2925,7 +2950,7 @@ class TradingEngine:
             results, bts, seen = [], {}, set()
             sent_now = self.get_sentiment_context()
             if sent_now["fng_score"] <= 25 or sent_now["range_count"] > sent_now["trend_count"]:
-                arch_keys = ["dip_mean_reversion", "tight_risk_lock", "dip_mean_reversion", "breakout_guard", "trend_momentum"]
+                arch_keys = ["bollinger_mean_reversion", "dip_mean_reversion", "volatility_combo_swing", "tight_risk_lock", "asia_volume_breakout", "breakout_guard"]
             else:
                 arch_keys = list(IDEA_ARCHETYPES.keys())
             for i in range(iters):
@@ -3292,6 +3317,7 @@ class TradingEngine:
             f"Idea factory top: {json.dumps([{k: v for k, v in r.items() if k != 'gate'} for r in factory_ctx.get('top_5', [])[:3]])}. "
             f"Allowed ranges: {json.dumps({k: [v[0], v[1]] for k, v in PARAM_BOUNDS_V2.items()})}. "
             f"Live improvement telemetry: {json.dumps(self.build_improvement_report()['report']['closed_trades_summary'])}. "
+            f"Catalyst role learning telemetry: {json.dumps(self.funnel_tracker.snapshot() if self.funnel_tracker else {})}. "
             f"Recent trades: {json.dumps(recent)}. "
             'Reply with JSON only: {"params": {...all keys...}, "rationale": "korte Nederlandse uitleg"}.'
         )
@@ -3497,11 +3523,7 @@ class TradingEngine:
             "gemini_configured": bool(os.getenv("GEMINI_API_KEY")),
             "api_health": RATE_GUARD.state(),
             "max_positions": self.max_positions,
-            "catalyst_funnel": {
-                "role_pnl": self.funnel_tracker.role_pnl,
-                "role_trades": self.funnel_tracker.role_trades,
-                "drops": dict(sorted(self.funnel_tracker.drops.items(), key=lambda x: x[1], reverse=True)[:10]),
-            } if self.funnel_tracker is not None else None,
+            "catalyst_funnel": self.funnel_tracker.snapshot() if self.funnel_tracker is not None else None,
             "scan_interval_sec": self.scan_interval,
             "closed_stats": self._closed_stats(),
             "log": self._recent_logs(),
