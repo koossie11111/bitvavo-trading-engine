@@ -27,6 +27,23 @@ import pandas as pd
 
 load_dotenv()
 
+try:
+    from catalyst_layer import (
+        MAX_OPEN_TRADES as CATALYST_MAX_TRADES,
+        CatalystScanner,
+        FunnelTracker,
+        can_open_trade as catalyst_can_open_trade,
+        classify_opportunity as catalyst_classify_opportunity,
+    )
+    _HAS_CATALYST = True
+except Exception as _cat_err:
+    CATALYST_MAX_TRADES = 15
+    CatalystScanner = None
+    FunnelTracker = None
+    catalyst_can_open_trade = None
+    catalyst_classify_opportunity = None
+    _HAS_CATALYST = False
+
 
 def resolve_db_path():
     if os.getenv("DB_PATH"):
@@ -742,7 +759,7 @@ class TradingEngine:
         self.start_capital = float(os.getenv("START_CAPITAL_EUR", "200.0"))
         self.position_pct = float(os.getenv("POSITION_SIZE_PCT", "5.0"))
         self.min_order = float(os.getenv("MIN_ORDER_EUR", "6.0"))
-        self.max_positions = max(1, int(os.getenv("MAX_OPEN_POSITIONS", "10")))
+        self.max_positions = max(1, int(os.getenv("MAX_OPEN_TRADES", os.getenv("MAX_OPEN_POSITIONS", str(CATALYST_MAX_TRADES or 15)))))
         self.max_daily_loss = float(os.getenv("MAX_DAILY_LOSS_PCT", "5.0"))
         self.ntfy_topic = os.getenv("NTFY_TOPIC", "").strip()
         self.ntfy_server = os.getenv("NTFY_SERVER", "https://ntfy.sh").strip().rstrip("/")
@@ -815,6 +832,8 @@ class TradingEngine:
         self._last_alert_keys = {}
         self._scheduler_started = False
         self._stop_event = threading.Event()
+        self.catalyst_scanner = CatalystScanner() if _HAS_CATALYST and CatalystScanner else None
+        self.funnel_tracker = FunnelTracker() if _HAS_CATALYST and FunnelTracker else None
         self._init_db()
         try:
             self._coin_stop_times = {k: float(v) for k, v in json.loads(self._get("coin_stop_times", "{}") or "{}").items()}
@@ -1755,6 +1774,10 @@ class TradingEngine:
                 (exit_px, pnl, now_iso(), reason, t["id"]),
             )
         self._coin_exit_times[t["market"]] = time.time()
+        if self.funnel_tracker is not None:
+            role_tag = str(t.get("regime") or "BOLLINGER_DIP")
+            if role_tag in ("NEWS_SCOUT", "RS_TREND", "BOLLINGER_DIP"):
+                self.funnel_tracker.record_close(role_tag, pnl)
         if reason in ("stop", "trailing_stop") and pnl < 0:
             self._coin_stop_times[t["market"]] = time.time()
             self._set("coin_stop_times", json.dumps(self._coin_stop_times))
@@ -1973,13 +1996,20 @@ class TradingEngine:
             breadth_pct=breadth_pct, mom_pct=mom_1h_pct, price_above_ema20=(price > ema20_v),
             fng_score=fng_score, live_price=price
         )
+        bbu_v = _fin(c.bbu, close_v)
+        bb_span = bbu_v - bbl_v
+        bb_pos_pct = max(0.0, min(1.0, (price - bbl_v) / bb_span)) if bb_span > 0 else 0.5
+        vol_ratio_v = round(vol_v / vsma_v, 2) if vsma_v > 0 else 0.0
+        upside_to_upper = ((bbu_v - price) / price * 100.0) if price > 0 else 0.0
+        expected_upside_pct = max(upside_to_upper, 1.6 if vol_ratio_v >= 1.8 else 0.8)
+
         return {
             "price": price,
             "rsi": round(rsi_v, 1),
             "adx": round(adx_v, 1),
             "atr": round(atr_v, 4),
             "atr_pct": round(atr_pct_v, 2),
-            "vol_ratio": round(vol_v / vsma_v, 2) if vsma_v > 0 else None,
+            "vol_ratio": vol_ratio_v if vsma_v > 0 else None,
             "trend_4h": up,
             "ema50_4h": h4["ema50_4h"],
             "ema200_4h": h4["ema200_4h"],
@@ -1990,6 +2020,9 @@ class TradingEngine:
             "_atr": atr_v,
             "_entry": ok,
             "_bbm": bbm_v,
+            "_mom_1h_pct": mom_1h_pct,
+            "_bb_pos_pct": bb_pos_pct,
+            "_expected_upside_pct": expected_upside_pct,
         }
 
     def _manage_v2(self, t, s, p, sent=None):
@@ -2035,7 +2068,7 @@ class TradingEngine:
             self._close(t, price, "rsi_take_profit")
         elif gain_pct >= 1.85 and rsi_v >= (eff_rsi_exit - 4.0) and tick_pct <= -0.35:
             self._close(t, price, "momentum_take_profit")
-        elif t.get("regime") in ("RANGE", "REBOUND") and bbm_v > 0 and price >= bbm_v and price >= e * (1 + be_lock / 100):
+        elif t.get("regime") in ("RANGE", "REBOUND", "BOLLINGER_DIP") and bbm_v > 0 and price >= bbm_v and price >= e * (1 + be_lock / 100):
             self._close(t, price, "bollinger_middle")
         else:
             self._check_sell_now_advice(t, s, stop, eff_rsi_exit, p)
@@ -2364,6 +2397,11 @@ class TradingEngine:
             self.refresh_news(force=(source == "manual"))
         except Exception:
             pass
+        if self.catalyst_scanner is not None:
+            try:
+                self.catalyst_scanner.refresh()
+            except Exception:
+                pass
 
         with self.lock:
             self._evaluate_news_outcomes_locked(prices)
@@ -2460,11 +2498,43 @@ class TradingEngine:
                         _fin(sig.get("vol_ratio"), 0.0),
                     )
 
+                btc_1h_pct = _fin((signals.get("BTC-EUR") or {}).get("_mom_1h_pct"), 0.0)
+                if self.catalyst_scanner is not None and catalyst_classify_opportunity is not None:
+                    for m, s in signals.items():
+                        if m in open_m or m in self.excluded or "price" not in s:
+                            continue
+                        if s.get("news_flag") in ("STABLECOIN", "NIEUWS-RISICO", "STOP-COOLDOWN"):
+                            continue
+                        news_sig = self.catalyst_scanner.score_coin(m)
+                        opp = catalyst_classify_opportunity(
+                            market=m,
+                            price_change_1h_pct=_fin(s.get("_mom_1h_pct"), 0.0),
+                            btc_change_1h_pct=btc_1h_pct,
+                            vol_ratio=_fin(s.get("vol_ratio"), 0.0),
+                            rsi=_fin(s.get("rsi"), 50.0),
+                            bb_pos_pct=_fin(s.get("_bb_pos_pct"), 0.5),
+                            fng_score=int(sent.get("fng_score") or 50),
+                            expected_upside_pct=_fin(s.get("_expected_upside_pct"), 1.0),
+                            news_sig=news_sig,
+                            tracker=self.funnel_tracker,
+                        )
+                        if opp:
+                            s["_catalyst_role"] = opp["role"]
+                            s["_catalyst_upside"] = opp["net_upside_pct"]
+                            s["_catalyst_news"] = opp["news_score"]
+                            if not s.get("_entry"):
+                                s["_entry"] = True
+                                s["signal"] = "KOOP"
+                                s["regime"] = opp["role"]
+                                s["reason"] = opp["reason"]
+
                 for m, s in signals.items():
                     if m in open_m or not s.get("_entry"):
                         continue
                     block = self._entry_block_reason(m, s.get("rsi"), p, sent)
                     if block:
+                        if self.funnel_tracker is not None:
+                            self.funnel_tracker.drop("entry_block")
                         s["_entry"] = False
                         s["signal"] = "WACHT"
                         s["reason"] = block
@@ -2499,6 +2569,20 @@ class TradingEngine:
                     if sent["fng_score"] >= 80 and (s.get("rsi") or 0) > (p["rsi_trend_max"] - 3):
                         s["reason"] = "Oververhit (F&G >= 80 & hoge RSI)"
                         continue
+                    cat_role = s.get("_catalyst_role") or (
+                        "BOLLINGER_DIP" if s.get("regime") in ("RANGE", "REBOUND")
+                        else ("NEWS_SCOUT" if coin_boost.get(m, 0.0) >= 1.5 else "RS_TREND")
+                    )
+                    if catalyst_can_open_trade is not None:
+                        pseudo_open = [{"role": (t.get("regime") if t.get("regime") in ("NEWS_SCOUT", "RS_TREND", "BOLLINGER_DIP") else "RS_TREND")} for t in self.open_trades()]
+                        ok_role, role_reason = catalyst_can_open_trade(pseudo_open, cat_role, self.max_positions)
+                        if not ok_role:
+                            if self.funnel_tracker is not None:
+                                self.funnel_tracker.drop(role_reason)
+                            s["_entry"] = False
+                            s["signal"] = "WACHT"
+                            s["reason"] = f"Rol-limiet bereikt ({role_reason})"
+                            continue
                     news_note = f"nieuws +{coin_boost[m]:.1f}" if coin_boost.get(m, 0.0) > 0 else ""
                     if self._open(m, s["price"], s["_atr"], version, p, eq, s.get("regime"), sent=sent, news_note=news_note):
                         open_m.add(m)
@@ -3403,6 +3487,11 @@ class TradingEngine:
             "gemini_configured": bool(os.getenv("GEMINI_API_KEY")),
             "api_health": RATE_GUARD.state(),
             "max_positions": self.max_positions,
+            "catalyst_funnel": {
+                "role_pnl": self.funnel_tracker.role_pnl,
+                "role_trades": self.funnel_tracker.role_trades,
+                "drops": dict(sorted(self.funnel_tracker.drops.items(), key=lambda x: x[1], reverse=True)[:10]),
+            } if self.funnel_tracker is not None else None,
             "scan_interval_sec": self.scan_interval,
             "closed_stats": self._closed_stats(),
             "log": self._recent_logs(),
