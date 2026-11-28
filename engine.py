@@ -218,11 +218,11 @@ DEFAULT_PARAMS_V2 = {
     "vol_mult_trend": 1.05,
     "rsi_range_max": 36.0,
     "vol_mult_range": 0.95,
-    "atr_stop": 2.4,
-    "atr_trail": 2.1,
-    "be_trigger_pct": 1.5,
-    "be_lock_pct": 0.65,
-    "rsi_exit": 77.0,
+    "atr_stop": 2.75,
+    "atr_trail": 2.35,
+    "be_trigger_pct": 1.35,
+    "be_lock_pct": 0.75,
+    "rsi_exit": 78.0,
 }
 
 IDEA_ARCHETYPES = {
@@ -554,11 +554,13 @@ def classify(adx_v, uptrend, breaker, close, ema20, rsi_v, vol, vsma, bbl, p, br
     if strong_mom and rsi_v <= 84.0:
         return "TREND", f"Sterk actueel momentum ({mom_pct:+.1f}%)", True
 
-    # Smart Rebound setup: catches oversold bounces near lower Bollinger even before full 4H uptrend flips
+    # Smart Rebound setup: stricter oversold confirmation right at/below lower Bollinger + volume surge
     px_now = float(live_price) if (live_price is not None and live_price > 0) else float(close)
-    bouncing = px_now > close and close <= (bbl * 1.008)
-    rebound_rsi_cap = min(43.0, max(range_rsi_max + 4.0, 38.0))
-    if bouncing and rsi_v <= rebound_rsi_cap and bool(vsma and vol >= max(0.9, p["vol_mult_range"]) * vsma):
+    weak_mkt = breadth_pct is not None and float(breadth_pct) < 35.0
+    bouncing = px_now > close and close <= (bbl * (1.001 if weak_mkt else 1.004))
+    rebound_rsi_cap = 36.5 if fearful else 35.0
+    rebound_vol_mult = max(1.20 if weak_mkt else 1.05, p["vol_mult_range"])
+    if bouncing and rsi_v <= rebound_rsi_cap and bool(vsma and vol >= rebound_vol_mult * vsma):
         return "REBOUND", f"Oversold veerkracht bij onder-Bollinger (RSI {rsi_v:.1f})", True
 
     if not uptrend:
@@ -1698,7 +1700,8 @@ class TradingEngine:
             else:
                 self._say(f"Waarschuwing {market}: geen fill-info in orderantwoord, kosten geschat")
         with self.lock, self._conn() as c:
-            stop = entry - p["atr_stop"] * atr_v
+            stop_mult = max(float(p["atr_stop"]), 2.85) if regime in ("RANGE", "REBOUND", "BOLLINGER_DIP") else float(p["atr_stop"])
+            stop = entry - stop_mult * atr_v
             take = None if is_v2(p) else entry + p["atr_take"] * atr_v
             c.execute(
                 "INSERT INTO trades(market,side,mode,qty,entry_price,stop,stop_price,highest_price,take,status,"
@@ -2000,6 +2003,7 @@ class TradingEngine:
         bb_span = bbu_v - bbl_v
         bb_pos_pct = max(0.0, min(1.0, (price - bbl_v) / bb_span)) if bb_span > 0 else 0.5
         vol_ratio_v = round(vol_v / vsma_v, 2) if vsma_v > 0 else 0.0
+        upside_to_mid = ((bbm_v - price) / price * 100.0) if price > 0 else 0.0
         upside_to_upper = ((bbu_v - price) / price * 100.0) if price > 0 else 0.0
         expected_upside_pct = max(upside_to_upper, 1.6 if vol_ratio_v >= 1.8 else 0.8)
 
@@ -2022,6 +2026,7 @@ class TradingEngine:
             "_bbm": bbm_v,
             "_mom_1h_pct": mom_1h_pct,
             "_bb_pos_pct": bb_pos_pct,
+            "_mid_upside_pct": upside_to_mid,
             "_expected_upside_pct": expected_upside_pct,
         }
 
@@ -2046,7 +2051,7 @@ class TradingEngine:
         # Tiered profit lock ("plussen vastklikken")
         fearful = int(sent.get("fng_score", 50) or 50) <= 25 or _fin(sent.get("breadth_pct"), 50.0) < 25.0
         be_trig = min(_fin(p.get("be_trigger_pct"), 1.5), 1.10) if fearful else _fin(p.get("be_trigger_pct"), 1.5)
-        be_lock = max(_fin(p.get("be_lock_pct"), 0.65), 0.70)  # always cover ~0.60% round-trip costs
+        be_lock = max(_fin(p.get("be_lock_pct"), 0.75), 0.75)  # strictly cover ~0.60% round-trip costs + buffer
         if peak_gain_pct >= be_trig:
             stop = max(stop, e * (1.0 + be_lock / 100.0))
         if peak_gain_pct >= 2.20:
@@ -2055,7 +2060,7 @@ class TradingEngine:
             stop = max(stop, e * 1.0240)  # Tier 3: lock at least +2.40%
 
         trail_scale = 0.88 if peak_gain_pct >= 2.5 else 1.0
-        eff_trail = _fin(p.get("atr_trail"), 2.1) * _fin(sent.get("trail_mult"), 1.0) * trail_scale
+        eff_trail = max(_fin(p.get("atr_trail"), 2.35), 2.1) * _fin(sent.get("trail_mult"), 1.0) * trail_scale
         eff_rsi_exit = self._eff_rsi_exit(p, sent)
         trail_stop = hi - eff_trail * atr_v
         if math.isfinite(trail_stop):
@@ -2064,7 +2069,7 @@ class TradingEngine:
             c.execute("UPDATE trades SET highest_price=?, stop_price=? WHERE id=?", (hi, stop, t["id"]))
         if stop > 0 and price <= stop:
             self._close(t, price, "trailing_stop" if stop > e else "stop")
-        elif rsi_v >= eff_rsi_exit and gain_pct >= be_lock:
+        elif rsi_v >= eff_rsi_exit and gain_pct >= max(be_lock, 0.80):
             self._close(t, price, "rsi_take_profit")
         elif gain_pct >= 1.85 and rsi_v >= (eff_rsi_exit - 4.0) and tick_pct <= -0.35:
             self._close(t, price, "momentum_take_profit")
@@ -2517,12 +2522,15 @@ class TradingEngine:
                             expected_upside_pct=_fin(s.get("_expected_upside_pct"), 1.0),
                             news_sig=news_sig,
                             tracker=self.funnel_tracker,
+                            breadth_pct=sent.get("breadth_pct"),
+                            mid_upside_pct=_fin(s.get("_mid_upside_pct"), 0.5),
                         )
                         if opp:
                             s["_catalyst_role"] = opp["role"]
                             s["_catalyst_upside"] = opp["net_upside_pct"]
                             s["_catalyst_news"] = opp["news_score"]
-                            if not s.get("_entry"):
+                            # Promote BOLLINGER_DIP / NEWS_SCOUT / RS_TREND, or upgrade generic RANGE/REBOUND to BOLLINGER_DIP
+                            if not s.get("_entry") or opp["role"] == "BOLLINGER_DIP":
                                 s["_entry"] = True
                                 s["signal"] = "KOOP"
                                 s["regime"] = opp["role"]
@@ -2544,11 +2552,13 @@ class TradingEngine:
                         break
                     if m in open_m or m in self.excluded or not s.get("_entry"):
                         continue
-                    cs = coin_stats.get(m, {"pnl": 0.0, "stops": 0})
-                    if cs["pnl"] <= -0.45 and float(coin_boost.get(m, 0.0) or 0.0) < 2.0:
+                    cs = coin_stats.get(m, {"pnl": 0.0, "stops": 0, "wins": 0})
+                    if (cs["pnl"] <= -0.30 or (cs.get("stops", 0) >= 2 and cs.get("wins", 0) == 0)) and float(coin_boost.get(m, 0.0) or 0.0) < 2.5:
+                        if self.funnel_tracker is not None:
+                            self.funnel_tracker.drop("coin_loss_memory")
                         s["_entry"] = False
                         s["signal"] = "WACHT"
-                        s["reason"] = f"Munt-geheugen pauze ({cs['pnl']:+.2f} EUR)"
+                        s["reason"] = f"Munt-geheugen pauze ({cs['pnl']:+.2f} EUR, {cs.get('stops', 0)} stops)"
                         continue
                     # In Extreme Fear or heavily range-bound markets, block weak TREND entries if TREND is bleeding
                     if (
@@ -2570,7 +2580,7 @@ class TradingEngine:
                         s["reason"] = "Oververhit (F&G >= 80 & hoge RSI)"
                         continue
                     cat_role = s.get("_catalyst_role") or (
-                        "BOLLINGER_DIP" if s.get("regime") in ("RANGE", "REBOUND")
+                        "BOLLINGER_DIP" if s.get("regime") in ("RANGE", "REBOUND", "BOLLINGER_DIP")
                         else ("NEWS_SCOUT" if coin_boost.get(m, 0.0) >= 1.5 else "RS_TREND")
                     )
                     if catalyst_can_open_trade is not None:
