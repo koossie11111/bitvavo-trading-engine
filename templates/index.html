@@ -1207,8 +1207,7 @@
 
     // Logs
     document.getElementById("improvement-text").textContent = d.improvement_report?.text || "Geen rapport beschikbaar.";
-    document.getElementById("system-log").textContent = (d.log || []).slice().reverse().join("
-") || "Geen logs.";
+document.getElementById("system-log").textContent = (d.log || []).slice().reverse().join("\n") || "Geen logs.";
   }
 
   async function refreshAll() {
