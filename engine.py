@@ -3433,7 +3433,6 @@ class TradingEngine:
             "gemini-3.5-flash",
             "gemini-3.5-flash-lite",
             "gemini-2.5-flash",
-            "gemini-2.5-flash-lite",
         ]
         found = []
         try:
@@ -3462,12 +3461,20 @@ class TradingEngine:
         )
         resp, used_model, last_err = None, None, None
         for model_name in models:
-            try:
-                resp = client.models.generate_content(model=model_name, contents=prompt)
-                used_model = model_name
+            for attempt in range(3):
+                try:
+                    resp = client.models.generate_content(model=model_name, contents=prompt)
+                    used_model = model_name
+                    break
+                except Exception as e:
+                    last_err = e
+                    msg = str(e)
+                    transient = "503" in msg or "UNAVAILABLE" in msg or "overloaded" in msg.lower()
+                    if not transient or attempt == 2:
+                        break  # permanent error or retries exhausted -> next model
+                    time.sleep(2 * (2 ** attempt))
+            if resp is not None:
                 break
-            except Exception as e:
-                last_err = e
         if resp is None:
             raise RuntimeError(f"Geen Gemini-model beschikbaar: {last_err}")
 
