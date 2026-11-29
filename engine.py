@@ -139,6 +139,23 @@ class BitvavoRateGuard:
             }
 
 
+def _csv(name, default):
+    return [m.strip().upper() for m in os.getenv(name, default).split(",") if m.strip()]
+
+
+def _bool(name, default):
+    return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _fin(x, default=0.0):
+    """Maak een getal JSON- en rekenveilig (geen NaN/inf)."""
+    try:
+        x = float(x)
+    except (TypeError, ValueError):
+        return default
+    return x if math.isfinite(x) else default
+
+
 RATE_GUARD = BitvavoRateGuard(low_water=int(os.getenv("RATE_LIMIT_LOW_WATER", "150")))
 SLIP = float(os.getenv("SLIPPAGE_PCT", "0.05")) / 100.0
 MAX_HOLD_HOURS = float(os.getenv("MAX_HOLD_HOURS", "18.0"))
@@ -407,23 +424,6 @@ def now_iso():
 
 def today_str():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
-
-
-def _csv(name, default):
-    return [m.strip().upper() for m in os.getenv(name, default).split(",") if m.strip()]
-
-
-def _bool(name, default):
-    return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
-
-
-def _fin(x, default=0.0):
-    """Maak een getal JSON- en rekenveilig (geen NaN/inf)."""
-    try:
-        x = float(x)
-    except (TypeError, ValueError):
-        return default
-    return x if math.isfinite(x) else default
 
 
 def ema(s, n):
