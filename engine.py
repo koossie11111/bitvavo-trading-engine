@@ -395,6 +395,24 @@ PARAM_BOUNDS_V2 = {
     "rsi_exit": (66.0, 90.0, float),
 }
 
+# Tighter bounds for AI-proposed candidates only (Extreme Fear, ~0.60% round-trip friction).
+# Search/factory code keeps PARAM_BOUNDS_V2; the validation gate is untouched.
+AI_BOUNDS_V2 = {
+    **{k: (v[0], v[1]) for k, v in PARAM_BOUNDS_V2.items()},
+    "rsi_range_max": (18.0, 24.0),
+    "vol_mult_range": (1.8, 2.6),
+    "be_trigger_pct": (1.6, 3.2),
+}
+
+
+def clamp_ai_params(params):
+    out = dict(params)
+    for k, (lo, hi) in AI_BOUNDS_V2.items():
+        if k in out:
+            out[k] = type(out[k])(min(max(out[k], lo), hi))
+    return out
+
+
 DEFAULT_PARAMS = {
     "ema_fast": 12,
     "ema_slow": 26,
@@ -3453,7 +3471,8 @@ class TradingEngine:
             f"Sentiment: {json.dumps({'fng_score': sent['fng_score'], 'fng_label': sent['fng_label'], 'breadth_pct': sent['breadth_pct']})}. "
             f"News spheres study: {json.dumps(news_ctx.get('spheres', []))}. "
             f"Idea factory top: {json.dumps([{k: v for k, v in r.items() if k != 'gate'} for r in factory_ctx.get('top_5', [])[:3]])}. "
-            f"Allowed ranges: {json.dumps({k: [v[0], v[1]] for k, v in PARAM_BOUNDS_V2.items()})}. "
+            f"Allowed ranges: {json.dumps({k: [v[0], v[1]] for k, v in AI_BOUNDS_V2.items()})}. "
+            "Market regime: Extreme Fear. Round-trip friction is 0.60% (2x 0.25% fee + 2x 0.05% slippage); a candidate must clear it, so prefer fewer, higher-quality entries. Hard limits: rsi_range_max <= 24.0, vol_mult_range >= 1.8, be_trigger_pct >= 1.6. "
             f"Live improvement telemetry: {json.dumps(self.build_improvement_report()['report']['closed_trades_summary'])}. "
             f"Catalyst role learning telemetry: {json.dumps(self.funnel_tracker.snapshot() if self.funnel_tracker else {})}. "
             f"Recent trades: {json.dumps(recent)}. "
@@ -3487,7 +3506,7 @@ class TradingEngine:
         if s_idx == -1 or e_idx == -1:
             raise ValueError(f"Geen JSON in AI-antwoord: {raw[:160]}")
         parsed = json.loads(raw[s_idx : e_idx + 1])
-        params = sanitize_params({**parsed.get("params", {}), "engine": V2_ENGINE})
+        params = clamp_ai_params(sanitize_params({**parsed.get("params", {}), "engine": V2_ENGINE}))
         if self._strategy_exists(params):
             return None
         bt = self.backtest_params(params, bundle=bundle)
