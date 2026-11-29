@@ -1216,7 +1216,10 @@
       const data = await apiFetch("/api/status");
       renderAll(data);
     } catch (e) {
-      showToast(e.message, true);
+      if (!lastData) {
+        document.getElementById("sub-status").textContent = "Wacht op statusverbinding...";
+      }
+      console.warn("Refresh melding:", e.message);
     }
   }
 
