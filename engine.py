@@ -141,6 +141,10 @@ class BitvavoRateGuard:
 
 RATE_GUARD = BitvavoRateGuard(low_water=int(os.getenv("RATE_LIMIT_LOW_WATER", "150")))
 SLIP = float(os.getenv("SLIPPAGE_PCT", "0.05")) / 100.0
+MAX_HOLD_HOURS = float(os.getenv("MAX_HOLD_HOURS", "18.0"))
+MAX_SPREAD_PCT = float(os.getenv("MAX_SPREAD_PCT", "1.20"))
+MIN_TICK_PRICE_EUR = float(os.getenv("MIN_TICK_PRICE_EUR", "0.00005"))
+WATCH_RISK_COINS = set(_csv("WATCH_RISK_COINS", "COW-EUR,TAI-EUR,1INCH-EUR,LISTA-EUR"))
 
 NEWS_FEEDS = [
     {"source": "CoinDesk", "url": "https://www.coindesk.com/arc/outboundfeeds/rss/", "default_sphere": "Regelgeving & ETF"},
@@ -270,6 +274,22 @@ IDEA_ARCHETYPES = {
     "volatility_combo_swing": {
         "label": "Volatility COMBO Swing",
         "overrides": {"adx_trend": 23.5, "adx_range": 23.5, "rsi_range_max": 38.0, "vol_mult_trend": 1.15, "atr_stop": 2.85, "atr_trail": 2.45, "be_trigger_pct": 1.45, "be_lock_pct": 0.80, "rsi_exit": 79.0},
+    },
+    "range_bb_mid_exit": {
+        "label": "Range BB-Mid Exit",
+        "overrides": {"adx_range": 24.0, "rsi_range_max": 37.0, "vol_mult_range": 1.0, "atr_stop": 2.6, "atr_trail": 2.0, "be_trigger_pct": 1.0, "be_lock_pct": 0.75, "rsi_exit": 77.0},
+    },
+    "donchian_breakout_filtered": {
+        "label": "Donchian Breakout Filtered",
+        "overrides": {"adx_trend": 27.0, "rsi_trend_min": 44.0, "rsi_trend_max": 68.0, "vol_mult_trend": 1.4, "atr_stop": 2.6, "atr_trail": 2.2, "be_trigger_pct": 1.4, "be_lock_pct": 0.75, "rsi_exit": 80.0},
+    },
+    "momentum_trend_only": {
+        "label": "Momentum Trend Only",
+        "overrides": {"adx_trend": 25.0, "adx_range": 18.0, "rsi_trend_min": 42.0, "rsi_trend_max": 67.0, "vol_mult_trend": 1.25, "atr_stop": 2.5, "atr_trail": 2.2, "be_trigger_pct": 1.35, "be_lock_pct": 0.75, "rsi_exit": 79.0},
+    },
+    "volatility_squeeze_expansion": {
+        "label": "Volatility Squeeze Expansion",
+        "overrides": {"adx_trend": 24.0, "rsi_trend_min": 40.0, "rsi_trend_max": 68.0, "vol_mult_trend": 1.3, "atr_stop": 2.4, "atr_trail": 2.05, "be_trigger_pct": 1.2, "be_lock_pct": 0.75, "rsi_exit": 78.0},
     },
 }
 
@@ -695,7 +715,7 @@ def simulate_portfolio_v2(pm, p, capital, size_pct, max_positions, min_order=6.0
                     cash -= cost
                     positions[m] = {
                         "entry": o, "qty": order_amt / o, "cost": cost,
-                        "stop": o - p["atr_stop"] * pend[0], "hi": o, "regime": pend[1],
+                        "stop": o - p["atr_stop"] * pend[0], "hi": o, "regime": pend[1], "bars": 0,
                     }
 
             pos = positions.get(m)
@@ -719,15 +739,19 @@ def simulate_portfolio_v2(pm, p, capital, size_pct, max_positions, min_order=6.0
                         be_trig = min(be_trig, 1.0)
                     if h >= e * (1 + be_trig / 100.0):
                         pos["stop"] = max(pos["stop"], e * (1 + be_lock))
+                    pos["bars"] = pos.get("bars", 0) + 1
                     trail = pos["hi"] - p["atr_trail"] * row[7]
                     if trail > pos["stop"]:
                         pos["stop"] = trail
                     locked = c >= e * (1 + be_lock)
-                    if row[10] >= p["rsi_exit"] or (pos["regime"] == "RANGE" and c >= row[12] and locked):
+                    stale = pos["bars"] >= 96 and not locked
+                    if row[10] >= p["rsi_exit"] or stale or (pos["regime"] == "RANGE" and c >= row[12] and locked):
                         proceeds = pos["qty"] * c * sell_mult
                         pnl = proceeds - pos["cost"]
                         cash += proceeds
                         pnls.append(pnl)
+                        if stale and pnl < 0:
+                            cooldown_until[m] = ts + cooldown_ms
                         del positions[m]
 
             if m not in positions and ts >= cooldown_until.get(m, 0):
@@ -818,6 +842,10 @@ class TradingEngine:
         self.loss_pressure_days = max(1, int(os.getenv("LOSS_PRESSURE_DAYS", "7")))
         self.loss_pressure_pct = float(os.getenv("LOSS_PRESSURE_PCT", "0.2"))
         self.max_candidates = max(3, int(os.getenv("MAX_CANDIDATES", "8")))
+        self.max_hold_hours = max(2.0, float(os.getenv("MAX_HOLD_HOURS", str(MAX_HOLD_HOURS))))
+        self.max_spread_pct = max(0.1, float(os.getenv("MAX_SPREAD_PCT", str(MAX_SPREAD_PCT))))
+        self.min_tick_price = max(0.0, float(os.getenv("MIN_TICK_PRICE_EUR", str(MIN_TICK_PRICE_EUR))))
+        self.watch_risk_coins = set(_csv("WATCH_RISK_COINS", ",".join(sorted(WATCH_RISK_COINS))))
 
         self.gate = {
             "min_trades": int(os.getenv("GATE_MIN_TRADES", "30")),
@@ -1703,9 +1731,32 @@ class TradingEngine:
         c = float(t.get("cost_eur") or 0.0)
         return c if c > 0 else float(t["qty"]) * float(t["entry_price"]) * (1.0 + FEE)
 
-    def _open(self, market, price, atr_v, version, p, equity, regime=None, sent=None, news_note=""):
+    def _execution_quality_ok(self, market, price):
+        if price <= 0 or (self.min_tick_price > 0 and price < self.min_tick_price and market not in self.default_markets):
+            return False, f"Koers €{price:.8f} onder tick-drempel"
+        try:
+            book = self._http(f"{API}/{market}/book?depth=1", retries=0, timeout=2.5)
+            bids = (book or {}).get("bids") or []
+            asks = (book or {}).get("asks") or []
+            if bids and asks:
+                best_bid = float(bids[0][0])
+                best_ask = float(asks[0][0])
+                if best_bid > 0 and best_ask >= best_bid:
+                    spread_pct = (best_ask - best_bid) / best_bid * 100.0
+                    if spread_pct > self.max_spread_pct:
+                        return False, f"Spread te breed ({spread_pct:.2f}% > {self.max_spread_pct:.2f}%)"
+        except Exception:
+            pass
+        return True, ""
+
+    def _open(self, market, price, atr_v, version, p, equity, regime=None, sent=None, news_note="", size_mult=1.0):
         sent = sent or self.get_sentiment_context()
-        notional = max(equity * self.position_pct / 100, self.min_order)
+        ok_exec, exec_reason = self._execution_quality_ok(market, price)
+        if not ok_exec:
+            self._say(f"Instap {market} overgeslagen ({regime or ''}): {exec_reason}")
+            return None
+        eff_mult = max(0.5, min(1.35, float(size_mult or 1.0)))
+        notional = max((equity * self.position_pct / 100) * eff_mult, self.min_order)
         est_cost = notional * (1.0 + FEE)
         if est_cost > self.cash() or notional < self.min_order:
             return None
@@ -2090,10 +2141,24 @@ class TradingEngine:
         trail_stop = hi - eff_trail * atr_v
         if math.isfinite(trail_stop):
             stop = max(stop, trail_stop)
+        opened_raw = t.get("opened_at")
+        age_hours = 0.0
+        if opened_raw:
+            try:
+                opened_dt = datetime.fromisoformat(str(opened_raw).replace("Z", "+00:00"))
+                if opened_dt.tzinfo is None:
+                    opened_dt = opened_dt.replace(tzinfo=timezone.utc)
+                age_hours = max(0.0, (datetime.now(timezone.utc) - opened_dt).total_seconds() / 3600.0)
+            except Exception:
+                age_hours = 0.0
+        stale_trade = age_hours >= self.max_hold_hours and peak_gain_pct < be_lock
+
         with self.lock, self._conn() as c:
             c.execute("UPDATE trades SET highest_price=?, stop_price=? WHERE id=?", (hi, stop, t["id"]))
         if stop > 0 and price <= stop:
             self._close(t, price, "trailing_stop" if stop > e else "stop")
+        elif stale_trade:
+            self._close(t, price, "stale_trade_exit")
         elif rsi_v >= eff_rsi_exit and gain_pct >= max(be_lock, 0.80):
             self._close(t, price, "rsi_take_profit")
         elif gain_pct >= 1.85 and rsi_v >= (eff_rsi_exit - 4.0) and tick_pct <= -0.35:
@@ -2277,6 +2342,9 @@ class TradingEngine:
                         continue
                     cs = coin_stats.get(mk, {"pnl": 0.0, "stops": 0})
                     if cs["pnl"] <= -0.40 or cs["stops"] >= 2:
+                        continue
+                    tick_pct_chk = _fin((self.last_signals.get(mk) or {}).get("tick_pct"), 0.0)
+                    if mk in self.watch_risk_coins and (cs["pnl"] < -0.15 or tick_pct_chk >= 2.2):
                         continue
                     sig = self.last_signals.get(mk)
                     if not isinstance(sig, dict):
@@ -2516,19 +2584,22 @@ class TradingEngine:
                 trend_stats = regime_stats.get("TREND", {"pnl": 0.0, "trades": 0})
                 range_heavy = sent["range_count"] >= max(6, sent["trend_count"] * 2)
 
-                # Rank entry candidates: winners & positive news catalysts first, RANGE/REBOUND favored in Extreme Fear
+                btc_1h_pct = _fin((signals.get("BTC-EUR") or {}).get("_mom_1h_pct"), 0.0)
+
+                # Rank entry candidates: winners, positive news catalysts & relative strength first
                 def _entry_rank(item):
                     mk, sig = item
                     cs = coin_stats.get(mk, {"pnl": 0.0})
-                    reg_bonus = 1.0 if (sent["fng_score"] <= 25 and sig.get("regime") in ("RANGE", "REBOUND")) else 0.0
+                    reg_bonus = 1.0 if (sent["fng_score"] <= 25 and sig.get("regime") in ("RANGE", "REBOUND", "BOLLINGER_DIP")) else 0.0
+                    rs_bonus = round(_fin(sig.get("_mom_1h_pct"), 0.0) - btc_1h_pct, 2) if sent["breadth_pct"] < 35.0 else 0.0
                     return (
                         round(cs["pnl"], 2),
                         float(coin_boost.get(mk, 0.0) or 0.0),
                         reg_bonus,
+                        rs_bonus,
                         _fin(sig.get("vol_ratio"), 0.0),
                     )
 
-                btc_1h_pct = _fin((signals.get("BTC-EUR") or {}).get("_mom_1h_pct"), 0.0)
                 if self.catalyst_scanner is not None and catalyst_classify_opportunity is not None:
                     for m, s in signals.items():
                         if m in open_m or m in self.excluded or "price" not in s:
@@ -2618,8 +2689,24 @@ class TradingEngine:
                             s["signal"] = "WACHT"
                             s["reason"] = f"Rol-limiet bereikt ({role_reason})"
                             continue
+                    if m in self.watch_risk_coins and (cs["pnl"] < -0.15 or _fin(s.get("_mom_1h_pct"), 0.0) >= 8.0) and float(coin_boost.get(m, 0.0) or 0.0) < 2.5:
+                        s["_entry"] = False
+                        s["signal"] = "WACHT"
+                        s["reason"] = f"Watchlist/spike-fade bescherming op {m}"
+                        continue
+                    if s.get("regime") == "REBOUND" and (sent["breadth_pct"] < 35.0 or sent["fng_score"] <= 20):
+                        if _fin(s.get("vol_ratio"), 0.0) < 1.35 or _fin(s.get("_bb_pos_pct"), 0.5) > 0.15:
+                            s["_entry"] = False
+                            s["signal"] = "WACHT"
+                            s["reason"] = f"Fear/Rebound-poort strenger bij breedte {sent['breadth_pct']}% & F&G {sent['fng_score']}"
+                            continue
+                    size_mult = 1.0
+                    if sent["breadth_pct"] < 35.0 or sent["fng_score"] <= 20:
+                        size_mult *= 0.80
+                    if _fin(s.get("_mom_1h_pct"), 0.0) > btc_1h_pct and float(coin_boost.get(m, 0.0) or 0.0) > 0:
+                        size_mult *= 1.15
                     news_note = f"nieuws +{coin_boost[m]:.1f}" if coin_boost.get(m, 0.0) > 0 else ""
-                    if self._open(m, s["price"], s["_atr"], version, p, eq, s.get("regime"), sent=sent, news_note=news_note):
+                    if self._open(m, s["price"], s["_atr"], version, p, eq, s.get("regime"), sent=sent, news_note=news_note, size_mult=size_mult):
                         open_m.add(m)
                         open_count += 1
             current_open = [t["market"] for t in self.open_trades()]
@@ -2950,7 +3037,16 @@ class TradingEngine:
             results, bts, seen = [], {}, set()
             sent_now = self.get_sentiment_context()
             if sent_now["fng_score"] <= 25 or sent_now["range_count"] > sent_now["trend_count"]:
-                arch_keys = ["bollinger_mean_reversion", "dip_mean_reversion", "volatility_combo_swing", "tight_risk_lock", "asia_volume_breakout", "breakout_guard"]
+                arch_keys = [
+                    "range_bb_mid_exit",
+                    "bollinger_mean_reversion",
+                    "dip_mean_reversion",
+                    "volatility_squeeze_expansion",
+                    "momentum_trend_only",
+                    "donchian_breakout_filtered",
+                    "volatility_combo_swing",
+                    "tight_risk_lock",
+                ]
             else:
                 arch_keys = list(IDEA_ARCHETYPES.keys())
             for i in range(iters):
