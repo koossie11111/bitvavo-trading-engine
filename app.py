@@ -11,8 +11,10 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
 from engine import TradingEngine
+from friday_desk import FridayDesk
 
 engine = TradingEngine()
+desk = FridayDesk(engine)
 TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "index.html"
 
 API_TOKEN = os.getenv("API_TOKEN", "").strip()
@@ -54,8 +56,6 @@ def _valid_session_cookie(token: str | None) -> bool:
 
 
 def _is_authenticated(request: Request, x_api_key: str = "") -> bool:
-    # Als er geen DASHBOARD_PASSWORD en geen API_TOKEN is ingesteld:
-    # in live-mode blokkeren we acties zonder auth voor veiligheid.
     if not DASHBOARD_PASSWORD and not API_TOKEN:
         return engine.mode != "live"
 
@@ -66,7 +66,6 @@ def _is_authenticated(request: Request, x_api_key: str = "") -> bool:
     if API_TOKEN and x_api_key and hmac.compare_digest(x_api_key, API_TOKEN):
         return True
 
-    # Als alleen API_TOKEN is gezet en geen DASHBOARD_PASSWORD, staat een geldige cookie ook toe
     if API_TOKEN and not DASHBOARD_PASSWORD and _valid_session_cookie(cookie_val):
         return True
 
@@ -118,7 +117,7 @@ class SafeJSONResponse(JSONResponse):
         return super().render(_json_safe(content))
 
 
-app = FastAPI(title="Bitvavo Trading Engine", lifespan=lifespan, default_response_class=SafeJSONResponse)
+app = FastAPI(title="Bitvavo Trading Engine + F.R.I.D.A.Y.", lifespan=lifespan, default_response_class=SafeJSONResponse)
 
 
 class LoginPayload(BaseModel):
@@ -145,9 +144,25 @@ class IdeaFactoryPayload(BaseModel):
     promote_best: bool = True
 
 
+class FridayCommandPayload(BaseModel):
+    command: str
+
+
+class FridayProposalPayload(BaseModel):
+    market: str
+    side: str = "buy"
+    notional_eur: float | None = None
+    regime: str = "MANUAL_PROPOSAL"
+    rationale: str = ""
+
+
+class FridayDecisionPayload(BaseModel):
+    approve: bool
+
+
 @app.get("/healthz")
 def healthz():
-    return {"status": "ok", "mode": engine.mode}
+    return {"status": "ok", "mode": engine.mode, "desk": "F.R.I.D.A.Y."}
 
 
 @app.get("/api/auth/status")
@@ -195,6 +210,8 @@ def api_logout(response: Response):
 @app.get("/api/status", dependencies=[Depends(require_token_reads)])
 def api_status():
     data = engine.status()
+    data["friday"] = desk.run_desk_brief(trigger_scan=False)
+    data["friday_proposals"] = desk.list_proposals("pending")
     if not EXPOSE_NTFY_TOPIC:
         data.pop("ntfy_topic", None)
     return SafeJSONResponse(data)
@@ -203,6 +220,50 @@ def api_status():
 @app.get("/api/improvement-brief", dependencies=[Depends(require_token_reads)])
 def api_improvement_brief():
     return SafeJSONResponse(engine.build_improvement_report())
+
+
+# ---------------- F.R.I.D.A.Y. Multi-Agent Desk Endpoints ----------------
+@app.get("/api/friday/brief", dependencies=[Depends(require_token_reads)])
+def api_friday_brief(scan: bool = False):
+    return SafeJSONResponse(desk.run_desk_brief(trigger_scan=scan))
+
+
+@app.post("/api/friday/command", dependencies=[Depends(require_token)])
+def api_friday_command(payload: FridayCommandPayload):
+    try:
+        return SafeJSONResponse(desk.handle_command(payload.command))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/friday/proposals", dependencies=[Depends(require_token_reads)])
+def api_friday_proposals(status: str = "pending"):
+    st = None if status.lower() == "all" else status
+    return SafeJSONResponse({"proposals": desk.list_proposals(st)})
+
+
+@app.post("/api/friday/proposals", dependencies=[Depends(require_token)])
+def api_friday_create_proposal(payload: FridayProposalPayload):
+    try:
+        return SafeJSONResponse(
+            desk.queue_trade_proposal(
+                market=payload.market,
+                side=payload.side,
+                notional_eur=payload.notional_eur,
+                regime=payload.regime,
+                rationale=payload.rationale,
+            )
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/friday/proposals/{proposal_id}/decide", dependencies=[Depends(require_token)])
+def api_friday_decide_proposal(proposal_id: int, payload: FridayDecisionPayload):
+    try:
+        return SafeJSONResponse(desk.decide_proposal(proposal_id, approve=payload.approve))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.post("/api/strategy/switch", dependencies=[Depends(require_token)])
