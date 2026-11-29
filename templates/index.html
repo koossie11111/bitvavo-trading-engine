@@ -1,9 +1,9 @@
-<!DOCTYPE html>
+html = """<!DOCTYPE html>
 <html lang="nl">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Bitvavo Trading Engine</title>
+  <title>Bitvavo Trading Engine · F.R.I.D.A.Y.</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%233b82f6'/%3E%3Cpath d='M6 22l7-8 5 5 8-10' stroke='white' stroke-width='3' fill='none'/%3E%3C/svg%3E" />
   <style>
     :root {
@@ -21,6 +21,8 @@
       --amber-bg: rgba(245, 158, 11, 0.14);
       --blue: #3b82f6;
       --blue-bg: rgba(59, 130, 246, 0.14);
+      --purple: #8b5cf6;
+      --purple-bg: rgba(139, 92, 246, 0.16);
     }
     * { box-sizing: border-box; }
     body {
@@ -52,6 +54,10 @@
     .btn-green:hover { background: #15803d; }
     .btn-red { background: #dc2626; border-color: #dc2626; color: #fff; padding: 4px 10px; }
     .btn-red:hover { background: #b91c1c; }
+    .btn-purple { background: #7c3aed; border-color: #7c3aed; color: #fff; }
+    .btn-purple:hover { background: #6d28d9; }
+    .btn-purple.listening { background: #ef4444; border-color: #ef4444; animation: pulse 1.2s infinite; }
+    @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.65; } }
     .btn-sm { padding: 4px 9px; font-size: 11px; }
 
     input, select {
@@ -75,6 +81,7 @@
     .pill.warn { background: var(--amber-bg); color: var(--amber); }
     .pill.bad { background: var(--red-bg); color: var(--red); }
     .pill.info { background: var(--blue-bg); color: var(--blue); }
+    .pill.purple { background: var(--purple-bg); color: #c4b5fd; }
 
     .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
     .tab-btn { background: var(--panel); border-color: var(--border); color: var(--muted); }
@@ -93,6 +100,10 @@
       background: var(--panel); border: 1px solid var(--border);
       border-radius: 8px; padding: 12px 14px; margin-bottom: 12px;
     }
+    .friday-card {
+      border-color: rgba(139, 92, 246, 0.45);
+      background: linear-gradient(180deg, rgba(139, 92, 246, 0.08) 0%, var(--panel) 100%);
+    }
     .kpi-card {
       background: var(--panel); border: 1px solid var(--border);
       border-radius: 8px; padding: 11px 13px;
@@ -105,7 +116,7 @@
     @media (max-width: 1024px) { .grid-2 { grid-template-columns: 1fr; } }
 
     .card-hdr {
-      display: flex; justify-content: space-between; align-items: center;
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;
       gap: 8px; margin-bottom: 10px; font-weight: 700; font-size: 13px;
     }
     .table-wrap { max-height: 330px; overflow: auto; }
@@ -158,18 +169,32 @@
     .banner { display: none; padding: 9px 12px; border-radius: 8px; margin-bottom: 12px; font-weight: 600; }
     .banner.bad { display: block; background: var(--red-bg); color: #fca5a5; border: 1px solid rgba(239,68,68,0.35); }
     .banner.warn { display: block; background: var(--amber-bg); color: #fcd34d; border: 1px solid rgba(245,158,11,0.35); }
+    .friday-reply {
+      background: #0b101b; border: 1px solid rgba(139, 92, 246, 0.3); border-radius: 6px;
+      padding: 8px 10px; margin-top: 8px; color: #ddd6fe; font-size: 12px;
+    }
+    .agent-grid {
+      display: grid; grid-template-columns: repeat(4, minmax(140px, 1fr)); gap: 8px; margin-top: 10px;
+    }
+    @media (max-width: 900px) { .agent-grid { grid-template-columns: repeat(2, 1fr); } }
+    .agent-box {
+      background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px;
+    }
+    .agent-box .ag-name { font-size: 10px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--muted); }
+    .agent-box .ag-val { font-weight: 700; font-size: 12px; margin-top: 2px; }
   </style>
 </head>
 <body>
 <div class="wrap">
   <div class="topbar">
     <div class="title-area">
-      <h1>Bitvavo Trading Engine</h1>
+      <h1>Bitvavo Trading Engine · F.R.I.D.A.Y.</h1>
       <div class="subtitle" id="sub-status">Laden...</div>
       <div class="status-strip">
         <span id="mode-badge" class="pill mode-badge">-</span>
         <span id="api-badge" class="pill">API: -</span>
         <span id="scan-badge" class="pill">Scan: -</span>
+        <span id="friday-wd-badge" class="pill purple">Watchdog: -</span>
         <span id="auth-badge" class="pill warn">Controleren...</span>
       </div>
     </div>
@@ -181,7 +206,7 @@
     </div>
   </div>
 
-  <!-- Inlog & Handmatige Koop -->
+  <!-- Inlog & Handmatige Koop / Voorstel -->
   <div class="auth-buy-bar">
     <div class="bar-group">
       <input id="auth-input" type="password" autocomplete="current-password" placeholder="Dashboard wachtwoord of API-key" style="width:220px;" onkeydown="if(event.key==='Enter') doLogin()" />
@@ -193,7 +218,8 @@
     <div class="bar-group">
       <input id="buy-market" list="market-options" type="text" value="BTC-EUR" placeholder="Markt (bijv. BTC-EUR)" style="width:155px;text-transform:uppercase;" />
       <datalist id="market-options"></datalist>
-      <button type="button" class="btn-green" id="btn-buy" onclick="doManualBuy()">Koop markt</button>
+      <button type="button" class="btn-purple" onclick="doQueueProposal()">Voorstel (RiskGuard)</button>
+      <button type="button" class="btn-green" id="btn-buy" onclick="doManualBuy()">Koop direct</button>
     </div>
   </div>
 
@@ -207,6 +233,70 @@
 
   <!-- TAB 1: COCKPIT -->
   <div id="tab-cockpit" class="tab-pane active">
+    <!-- F.R.I.D.A.Y. COMMAND DESK -->
+    <div class="card friday-card">
+      <div class="card-hdr">
+        <div class="bar-group">
+          <span>F.R.I.D.A.Y. Command Desk</span>
+          <span class="pill purple">Multi-Agent</span>
+          <label class="sub" style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
+            <input type="checkbox" id="friday-tts" checked /> Spraak-antwoord
+          </label>
+        </div>
+        <div class="bar-group">
+          <button class="btn-sm" onclick="sendFridayCommand('status')">Status</button>
+          <button class="btn-sm" onclick="sendFridayCommand('scan')">Scan</button>
+          <button class="btn-sm" onclick="sendFridayCommand('pauzeer')">Pauzeer</button>
+          <button class="btn-sm" onclick="sendFridayCommand('hervat')">Hervat</button>
+        </div>
+      </div>
+
+      <div class="bar-group" style="width:100%;">
+        <button type="button" class="btn-purple" id="btn-voice" onclick="startVoiceCommand()">Spreek commando</button>
+        <input id="friday-cmd-input" type="text" placeholder="Bijv. 'status', 'scan', 'voorstel SOL-EUR 15', 'keur goed #1'..." style="flex:1;min-width:220px;" onkeydown="if(event.key==='Enter') submitFridayInput()" />
+        <button type="button" class="btn-primary" onclick="submitFridayInput()">Uitvoeren</button>
+      </div>
+
+      <div class="friday-reply" id="friday-reply">F.R.I.D.A.Y. gereed. Spreek of typ een commando om de desk aan te sturen.</div>
+
+      <div class="agent-grid">
+        <div class="agent-box">
+          <div class="ag-name">01 · Watchdog</div>
+          <div class="ag-val" id="ag-watchdog">-</div>
+        </div>
+        <div class="agent-box">
+          <div class="ag-name">02 · RiskGuard Wachtrij</div>
+          <div class="ag-val" id="ag-proposals">0 voorstellen</div>
+        </div>
+        <div class="agent-box">
+          <div class="ag-name">03 · Sentiment &amp; Breedte</div>
+          <div class="ag-val" id="ag-sentiment">-</div>
+        </div>
+        <div class="agent-box">
+          <div class="ag-name">04 · Actieve KOOP-setups</div>
+          <div class="ag-val" id="ag-setups">-</div>
+        </div>
+      </div>
+
+      <div id="friday-proposals-wrap" style="margin-top:10px;display:none;">
+        <div class="sub" style="margin-bottom:6px;font-weight:700;color:#ddd6fe;">Openstaande voorstellen ter goedkeuring:</div>
+        <div class="table-wrap" style="max-height:180px;">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Actie / Markt</th>
+                <th>Bedrag</th>
+                <th>RiskGuard Oordeel</th>
+                <th>Beslissing</th>
+              </tr>
+            </thead>
+            <tbody id="friday-proposals-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
     <div class="kpi-grid">
       <div class="kpi-card">
         <div class="kpi-label">Portefeuille</div>
@@ -344,7 +434,7 @@
                 <th>RSI</th>
                 <th>ADX</th>
                 <th>Signaal</th>
-                <th>Koop</th>
+                <th>Actie</th>
               </tr>
             </thead>
             <tbody id="signals-tbody"></tbody>
@@ -507,6 +597,18 @@
     window._toastTimer = setTimeout(() => { el.style.display = "none"; }, 4200);
   }
 
+  function speakFriday(text) {
+    if (!document.getElementById("friday-tts")?.checked) return;
+    if (!("speechSynthesis" in window) || !text) return;
+    try {
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = "nl-NL";
+      u.rate = 1.04;
+      window.speechSynthesis.speak(u);
+    } catch (_) {}
+  }
+
   function getStoredKey() {
     return localStorage.getItem("bitvavo_api_key") || "";
   }
@@ -604,6 +706,101 @@
     if (n >= 100) return "€" + n.toFixed(2);
     if (n >= 1) return "€" + n.toFixed(4);
     return "€" + n.toFixed(6);
+  }
+
+  // ---------------- F.R.I.D.A.Y. Command & Voice Functions ----------------
+  async function sendFridayCommand(cmd) {
+    const text = (cmd || "").trim();
+    if (!text) return;
+    try {
+      const res = await apiFetch("/api/friday/command", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ command: text }),
+      });
+      const reply = res.reply || "Commando verwerkt.";
+      document.getElementById("friday-reply").textContent = reply;
+      speakFriday(reply);
+      await refreshAll();
+    } catch (e) {
+      showToast(e.message, true);
+    }
+  }
+
+  function submitFridayInput() {
+    const inp = document.getElementById("friday-cmd-input");
+    const val = (inp.value || "").trim();
+    if (!val) return;
+    inp.value = "";
+    sendFridayCommand(val);
+  }
+
+  function startVoiceCommand() {
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      showToast("Spraakherkenning wordt niet ondersteund in deze browser; typ je commando.", true);
+      return;
+    }
+    const btn = document.getElementById("btn-voice");
+    const rec = new SpeechRec();
+    rec.lang = "nl-NL";
+    rec.interimResults = false;
+    rec.maxAlternatives = 1;
+
+    btn.classList.add("listening");
+    btn.textContent = "Luisteren...";
+
+    rec.onresult = (event) => {
+      const transcript = event.results?.[0]?.[0]?.transcript || "";
+      document.getElementById("friday-cmd-input").value = transcript;
+      sendFridayCommand(transcript);
+    };
+    rec.onerror = (event) => {
+      showToast(`Spraakfout: ${event.error || "onbekend"}`, true);
+    };
+    rec.onend = () => {
+      btn.classList.remove("listening");
+      btn.textContent = "Spreek commando";
+    };
+    rec.start();
+  }
+
+  async function doQueueProposal(marketArg) {
+    const market = (marketArg || document.getElementById("buy-market").value || "").trim().toUpperCase();
+    if (!market) {
+      showToast("Vul een markt in, zoals BTC-EUR", true);
+      return;
+    }
+    try {
+      const res = await apiFetch("/api/friday/proposals", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ market, side: "buy", regime: "DASHBOARD_PROPOSAL" }),
+      });
+      const r = res.risk || {};
+      const msg = `Voorstel #${res.proposal_id} (${market}): ${res.status.toUpperCase()} — ${(r.reasons || []).join(", ")}`;
+      document.getElementById("friday-reply").textContent = msg;
+      showToast(msg, res.status === "vetoed");
+      await refreshAll();
+    } catch (e) {
+      showToast(e.message, true);
+    }
+  }
+
+  async function decideProposal(id, approve) {
+    try {
+      const res = await apiFetch(`/api/friday/proposals/${id}/decide`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ approve }),
+      });
+      const msg = `Voorstel #${id} -> ${res.status}`;
+      document.getElementById("friday-reply").textContent = msg;
+      showToast(msg, res.status === "vetoed");
+      await refreshAll();
+    } catch (e) {
+      showToast(e.message, true);
+    }
   }
 
   async function doManualBuy(marketArg) {
@@ -772,7 +969,10 @@
         <td>${s.rsi ?? "-"}</td>
         <td>${s.adx ?? "-"}</td>
         <td><span class="pill ${sigCls}">${s.signal || "-"}</span></td>
-        <td><button class="btn-green btn-sm" onclick="doManualBuy('${m}')">Koop</button></td>
+        <td style="white-space:nowrap;">
+          <button class="btn-purple btn-sm" onclick="doQueueProposal('${m}')" title="Laat RiskGuard beoordelen">Voorstel</button>
+          <button class="btn-green btn-sm" onclick="doManualBuy('${m}')">Koop</button>
+        </td>
       </tr>`;
     }).join("") || `<tr><td colspan="7" class="muted">Nog geen marktsignalen geladen.</td></tr>`;
   }
@@ -792,6 +992,45 @@
     const scanAge = d.last_scan ? (Date.now() - new Date(d.last_scan).getTime()) / 1000 : 1e9;
     scanB.textContent = d.is_scanning ? `Scan bezig ${d.scan_progress || ""}` : `Laatste scan ${ago(d.last_scan)}`;
     scanB.className = "pill " + (d.is_scanning ? "info" : (scanAge > Math.max(300, 4 * (d.scan_interval_sec || 60)) ? "warn" : "ok"));
+
+    // F.R.I.D.A.Y. Desk UI
+    const fr = d.friday || {};
+    const wd = fr.watchdog || {};
+    const wdB = document.getElementById("friday-wd-badge");
+    wdB.textContent = wd.healthy === false ? "Watchdog: LET OP" : "Watchdog: OK";
+    wdB.className = "pill " + (wd.healthy === false ? "bad" : "purple");
+    document.getElementById("ag-watchdog").textContent = wd.healthy === false
+      ? (wd.issues || ["Fout"])[0]
+      : ((wd.warnings || [])[0] || `OK · ${wd.scanned_markets ?? 0} markten`);
+    const props = d.friday_proposals || [];
+    document.getElementById("ag-proposals").textContent = `${props.length} wachtend`;
+    document.getElementById("ag-sentiment").textContent = `${fr.sentiment?.fng || "-"} · ${fr.sentiment?.breadth_pct ?? 0}%`;
+    const setups = fr.active_koop_setups || [];
+    document.getElementById("ag-setups").textContent = setups.length
+      ? setups.map(x => x.market).slice(0, 3).join(", ")
+      : "Geen actieve KOOP";
+
+    const propWrap = document.getElementById("friday-proposals-wrap");
+    if (props.length > 0) {
+      propWrap.style.display = "block";
+      document.getElementById("friday-proposals-tbody").innerHTML = props.map(p => {
+        const rv = p.risk_verdict || {};
+        const rTxt = (rv.reasons || []).join(" · ") || "-";
+        return `<tr>
+          <td>#${p.id}</td>
+          <td><strong>${esc(String(p.action || "").toUpperCase())} ${esc(p.market)}</strong><div class="sub">${esc(p.regime || "")}</div></td>
+          <td class="num">${fmtEur(p.notional_eur)}</td>
+          <td>${esc(rTxt)}</td>
+          <td style="white-space:nowrap;">
+            <button class="btn-green btn-sm" onclick="decideProposal(${p.id}, true)">Keur goed</button>
+            <button class="btn-red btn-sm" onclick="decideProposal(${p.id}, false)">Wijs af</button>
+          </td>
+        </tr>`;
+      }).join("");
+    } else {
+      propWrap.style.display = "none";
+    }
+
     const banner = document.getElementById("engine-banner");
     if (d.halted) { banner.className = "banner bad"; banner.textContent = `Daglimiet (${d.max_daily_loss_pct}%) bereikt: handel staat stil tot morgen.`; }
     else if (d.entries_paused) { banner.className = "banner warn"; banner.textContent = "Nieuwe instappen zijn gepauzeerd door de afwijkingsmonitor. Gebruik 'Instappen hervatten' om door te gaan."; }
@@ -987,3 +1226,8 @@
 </script>
 </body>
 </html>
+"""
+
+with open("index.html", "w", encoding="utf-8") as f:
+    f.write(html)
+print("index.html generated successfully, size:", len(html))
