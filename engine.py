@@ -1803,6 +1803,39 @@ class TradingEngine:
     def _eff_rsi_exit(p, sent):
         return min(90.0, max(66.0, _fin(p.get("rsi_exit"), 77.0) + _fin((sent or {}).get("rsi_exit_shift"), 0.0)))
 
+    def _should_route_to_friday_proposal(self, sent=None):
+        """Voorkomt blind bijkopen bij zwakke marktbreedte, extreme angst of (bijna) volle posities."""
+        sent = sent or self.get_sentiment_context()
+        fng = int(sent.get("fng_score") or 50)
+        breadth = float(sent.get("breadth_pct") or 0.0)
+        open_cnt = len(self.open_trades())
+        return (fng <= 20) or (breadth < 25.0) or (open_cnt >= max(1, self.max_positions - 1))
+
+    def _submit_friday_proposal_if_available(self, market, side="buy", regime="AUTO_SETUP", rationale="", notional_eur=None):
+        desk = getattr(self, "friday_desk", None)
+        if desk is None or not hasattr(desk, "queue_trade_proposal"):
+            return False
+        try:
+            res = desk.queue_trade_proposal(
+                market=market,
+                side=side,
+                notional_eur=notional_eur,
+                regime=regime,
+                rationale=rationale,
+                skip_if_exists=True,
+            )
+            st = res.get("status")
+            if st == "pending":
+                self._say(f"F.R.I.D.A.Y. voorstel #{res.get('proposal_id')} geplaatst voor {market} ({regime}) — wacht op goedkeuring")
+                return True
+            if st == "vetoed":
+                reasons = ", ".join((res.get("risk") or {}).get("reasons") or [])
+                self._say(f"RiskGuard veto op {market}: {reasons}")
+                return True
+        except Exception as e:
+            self._say(f"F.R.I.D.A.Y. voorstel mislukt voor {market}: {e}")
+        return False
+
     def _entry_block_reason(self, market, rsi_v, p, sent):
         """Gedeelde instap-filters voor scan- en F1-instappen (voorkomt koop/verkoop-churn)."""
         if not self.allow_stablecoins and is_stablecoin(market):
@@ -2365,7 +2398,12 @@ class TradingEngine:
                         and vol_r >= 1.15
                         and sig.get("regime") != "PAUSE"
                     ):
-                        if self._open(mk, px, atr_v, version, p, eq, regime="F1_TICK", sent=sent, news_note=f"tick +{tick_pct:.2f}%"):
+                        if self._should_route_to_friday_proposal(sent):
+                            self._submit_friday_proposal_if_available(
+                                mk, side="buy", regime="F1_TICK",
+                                rationale=f"F1 tick +{tick_pct:.2f}%, RSI {rsi_v:.1f}, ADX {adx_v:.1f}"
+                            )
+                        elif self._open(mk, px, atr_v, version, p, eq, regime="F1_TICK", sent=sent, news_note=f"tick +{tick_pct:.2f}%"):
                             open_m.add(mk)
                             open_cnt += 1
 
@@ -2706,7 +2744,12 @@ class TradingEngine:
                     if _fin(s.get("_mom_1h_pct"), 0.0) > btc_1h_pct and float(coin_boost.get(m, 0.0) or 0.0) > 0:
                         size_mult *= 1.15
                     news_note = f"nieuws +{coin_boost[m]:.1f}" if coin_boost.get(m, 0.0) > 0 else ""
-                    if self._open(m, s["price"], s["_atr"], version, p, eq, s.get("regime"), sent=sent, news_note=news_note, size_mult=size_mult):
+                    if self._should_route_to_friday_proposal(sent):
+                        self._submit_friday_proposal_if_available(
+                            m, side="buy", regime=str(s.get("regime") or "SCAN_KOOP"),
+                            rationale=f"{s.get('regime', '-')} (RSI {s.get('rsi', '-')}) — {s.get('reason', '')}"
+                        )
+                    elif self._open(m, s["price"], s["_atr"], version, p, eq, s.get("regime"), sent=sent, news_note=news_note, size_mult=size_mult):
                         open_m.add(m)
                         open_count += 1
             current_open = [t["market"] for t in self.open_trades()]
@@ -3623,6 +3666,7 @@ class TradingEngine:
             "scan_interval_sec": self.scan_interval,
             "closed_stats": self._closed_stats(),
             "log": self._recent_logs(),
+            "friday_proposals": self.friday_desk.list_proposals("pending") if getattr(self, "friday_desk", None) and hasattr(self.friday_desk, "list_proposals") else [],
             "scan_log": getattr(self, "scan_log", []),
             "engine": V2_ENGINE if is_v2(params) else "legacy",
         }
