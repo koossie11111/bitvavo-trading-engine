@@ -1,4 +1,4 @@
-html = """<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="nl">
 <head>
   <meta charset="UTF-8" />
@@ -71,7 +71,7 @@ html = """<!DOCTYPE html>
       background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
       padding: 9px 12px; margin-bottom: 12px;
     }
-    .bar-group { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .bar-group { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; min-width: 0; max-width: 100%; }
     .pill {
       display: inline-flex; align-items: center; gap: 5px;
       padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
@@ -247,13 +247,14 @@ html = """<!DOCTYPE html>
           <button class="btn-sm" onclick="sendFridayCommand('status')">Status</button>
           <button class="btn-sm" onclick="sendFridayCommand('scan')">Scan</button>
           <button class="btn-sm" onclick="sendFridayCommand('pauzeer')">Pauzeer</button>
+          <button class="btn-sm" onclick="sendFridayCommand('stops')">Check stops</button>
           <button class="btn-sm" onclick="sendFridayCommand('hervat')">Hervat</button>
         </div>
       </div>
 
       <div class="bar-group" style="width:100%;">
         <button type="button" class="btn-purple" id="btn-voice" onclick="startVoiceCommand()">Spreek commando</button>
-        <input id="friday-cmd-input" type="text" placeholder="Bijv. 'status', 'scan', 'voorstel SOL-EUR 15', 'keur goed #1'..." style="flex:1;min-width:220px;" onkeydown="if(event.key==='Enter') submitFridayInput()" />
+        <input id="friday-cmd-input" type="text" placeholder="Bijv. 'status', 'scan', 'voorstel SOL-EUR 15', 'keur goed #1'..." style="flex:1 1 200px;min-width:0;max-width:100%;" onkeydown="if(event.key==='Enter') submitFridayInput()" />
         <button type="button" class="btn-primary" onclick="submitFridayInput()">Uitvoeren</button>
       </div>
 
@@ -1206,7 +1207,8 @@ html = """<!DOCTYPE html>
 
     // Logs
     document.getElementById("improvement-text").textContent = d.improvement_report?.text || "Geen rapport beschikbaar.";
-    document.getElementById("system-log").textContent = (d.log || []).slice().reverse().join("\n") || "Geen logs.";
+    document.getElementById("system-log").textContent = (d.log || []).slice().reverse().join("
+") || "Geen logs.";
   }
 
   async function refreshAll() {
@@ -1226,8 +1228,3 @@ html = """<!DOCTYPE html>
 </script>
 </body>
 </html>
-"""
-
-with open("index.html", "w", encoding="utf-8") as f:
-    f.write(html)
-print("index.html generated successfully, size:", len(html))
