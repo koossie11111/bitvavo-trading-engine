@@ -40,6 +40,10 @@ class RiskGuardAgent:
             veto = True
             reasons.append(f"Maximum aantal open posities bereikt ({len(open_trades)}/{max_pos})")
 
+        if side == "buy" and any(str(t.get("market", "")).upper() == market for t in open_trades):
+            veto = True
+            reasons.append(f"Al een open positie in {market} (geen dubbel bijkopen)")
+
         news_ctx = self.engine.get_news_overview() if hasattr(self.engine, "get_news_overview") else {}
         coin_risk = set(news_ctx.get("coin_risk") or [])
         if side == "buy" and market in coin_risk:
@@ -55,6 +59,9 @@ class RiskGuardAgent:
             veto = True
             reasons.append(f"Marktbreedte extreem laag ({breadth:.1f}%): TREND-instap geblokkeerd")
 
+        if side == "buy" and fng <= 15:
+            reasons.append(f"Extreme Fear actief (F&G {fng}): extra bevestiging vereist")
+
         eq = float(self.engine.equity() if hasattr(self.engine, "equity") else getattr(self.engine, "start_capital", 200.0))
         min_ord = float(getattr(self.engine, "min_order", 6.0))
         pos_pct = float(getattr(self.engine, "position_pct", 5.0))
@@ -66,7 +73,10 @@ class RiskGuardAgent:
             reasons.append(f"Positieomvang (€{proposed_eur:.2f} / {risk_pct_of_eq:.1f}% equity) overschrijdt risicolimiet")
 
         requires_approval = (not veto) and (
-            getattr(self.engine, "mode", "paper") == "live" or proposed_eur >= self.require_approval_above_eur
+            getattr(self.engine, "mode", "paper") == "live"
+            or proposed_eur >= self.require_approval_above_eur
+            or fng <= 20
+            or breadth < 25.0
         )
 
         return {
@@ -84,10 +94,11 @@ class RiskGuardAgent:
 
 
 class WatchdogAgent:
-    """Monitors system health, rate limits, stale signals, and open positions."""
+    """Monitors system health, rate limits, stale signals, tight stops, and open positions."""
 
-    def __init__(self, engine):
+    def __init__(self, engine, tight_stop_pct: float = 0.30):
         self.engine = engine
+        self.tight_stop_pct = float(tight_stop_pct)
 
     def run_check(self) -> Dict[str, Any]:
         issues: List[str] = []
@@ -112,6 +123,23 @@ class WatchdogAgent:
             warnings.append("Nieuwe instappen gepauzeerd door afwijkingsmonitor")
 
         open_trades = self.engine.open_trades() if hasattr(self.engine, "open_trades") else []
+        tight_stops: List[Dict[str, Any]] = []
+        for t in open_trades:
+            mk = str(t.get("market", ""))
+            sd = t.get("stop_dist_pct")
+            sell_now = bool(t.get("sell_now"))
+            if sell_now or (sd is not None and float(sd) <= self.tight_stop_pct):
+                tight_stops.append({
+                    "market": mk,
+                    "stop_dist_pct": round(float(sd), 2) if sd is not None else None,
+                    "sell_now": sell_now,
+                    "pnl_eur": round(float(t.get("pnl_eur_now") or 0.0), 2),
+                })
+
+        if tight_stops:
+            mk_list = ", ".join(x["market"] for x in tight_stops[:4])
+            warnings.append(f"{len(tight_stops)} positie(s) op scherp bij stop ({mk_list})")
+
         return {
             "agent": "Watchdog",
             "checked_at": _now_iso(),
@@ -120,6 +148,7 @@ class WatchdogAgent:
             "warnings": warnings,
             "open_positions": len(open_trades),
             "scanned_markets": len(valid_sigs),
+            "tight_stops": tight_stops,
         }
 
 
@@ -169,8 +198,20 @@ class FridayDesk:
                 (_now_iso(), str(command)[:300], str(agent_summary)[:1000], str(outcome)[:500]),
             )
 
-    def queue_trade_proposal(self, market: str, side: str = "buy", notional_eur: Optional[float] = None, regime: str = "MANUAL_PROPOSAL", rationale: str = "") -> Dict[str, Any]:
+    def _has_open_pending_for_market(self, market: str, side: str = "buy") -> bool:
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT id FROM friday_proposals WHERE market=? AND action=? AND status='pending' LIMIT 1",
+                (market.upper().strip(), side.lower().strip()),
+            ).fetchone()
+        return row is not None
+
+    def queue_trade_proposal(self, market: str, side: str = "buy", notional_eur: Optional[float] = None, regime: str = "MANUAL_PROPOSAL", rationale: str = "", skip_if_exists: bool = False) -> Dict[str, Any]:
         market = str(market).upper().strip()
+        side = str(side).lower().strip()
+        if skip_if_exists and self._has_open_pending_for_market(market, side):
+            return {"proposal_id": None, "status": "duplicate", "market": market, "side": side, "risk": {"reasons": ["Staat al in wachtrij"]}}
+
         verdict = self.risk_guard.evaluate_setup(market, side=side, notional_eur=notional_eur, regime=regime)
         status = "vetoed" if verdict["veto"] else "pending"
         with self.lock, self._conn() as c:
@@ -190,6 +231,40 @@ class FridayDesk:
             )
             pid = cur.lastrowid
         return {"proposal_id": pid, "status": status, "market": market, "side": side, "risk": verdict}
+
+    def sync_koop_signals_to_proposals(self, max_new: int = 3) -> List[Dict[str, Any]]:
+        """Queues active KOOP signals as proposals when cautious mode applies so nothing buys blindly."""
+        sent = self.engine.get_sentiment_context() if hasattr(self.engine, "get_sentiment_context") else {}
+        fng = int(sent.get("fng_score") or 50)
+        breadth = float(sent.get("breadth_pct") or 0.0)
+        open_trades = self.engine.open_trades() if hasattr(self.engine, "open_trades") else []
+        max_pos = int(getattr(self.engine, "max_positions", 15))
+        open_markets = {str(t.get("market", "")).upper() for t in open_trades}
+
+        cautious = (fng <= 20) or (breadth < 25.0) or (len(open_trades) >= max_pos - 1)
+        if not cautious:
+            return []
+
+        signals = getattr(self.engine, "last_signals", {}) or {}
+        created: List[Dict[str, Any]] = []
+        for mk, sig in signals.items():
+            if len(created) >= max_new:
+                break
+            if not isinstance(sig, dict) or sig.get("signal") != "KOOP":
+                continue
+            mk_up = str(mk).upper()
+            if mk_up in open_markets or self._has_open_pending_for_market(mk_up, "buy"):
+                continue
+            res = self.queue_trade_proposal(
+                market=mk_up,
+                side="buy",
+                regime=str(sig.get("regime") or "SCAN_KOOP"),
+                rationale=f"Auto-setup ({sig.get('regime', '-')}, RSI {sig.get('rsi', '-')}) — {sig.get('reason', '')}",
+                skip_if_exists=True,
+            )
+            if res.get("status") == "pending":
+                created.append(res)
+        return created
 
     def list_proposals(self, status: Optional[str] = "pending") -> List[Dict[str, Any]]:
         with self._conn() as c:
@@ -247,9 +322,15 @@ class FridayDesk:
             )
             return {"proposal_id": int(proposal_id), "status": "executed", "result": res}
 
-    def run_desk_brief(self, trigger_scan: bool = False) -> Dict[str, Any]:
+    def run_desk_brief(self, trigger_scan: bool = False, sync_signals: bool = True) -> Dict[str, Any]:
         if trigger_scan and hasattr(self.engine, "start_background_scan"):
             self.engine.start_background_scan(source="friday_desk")
+
+        if sync_signals:
+            try:
+                self.sync_koop_signals_to_proposals(max_new=3)
+            except Exception:
+                pass
 
         sent = self.engine.get_sentiment_context() if hasattr(self.engine, "get_sentiment_context") else {}
         news = self.engine.get_news_overview() if hasattr(self.engine, "get_news_overview") else {}
@@ -318,6 +399,17 @@ class FridayDesk:
             self._log_journal(raw, json.dumps(res), reply)
             return {"ok": True, "action": "resume_entries", "reply": reply, "result": res}
 
+        if any(k in low for k in ("stops", "verkoop", "risico")):
+            wd = self.watchdog.run_check()
+            tight = wd.get("tight_stops") or []
+            if not tight:
+                reply = "Geen posities staan momenteel op scherp bij hun stop-loss."
+            else:
+                parts = [f"{x['market']} ({x['stop_dist_pct']}% ruimte, €{x['pnl_eur']:+.2f})" for x in tight]
+                reply = f"Let op, {len(tight)} posities dicht bij stop: " + ", ".join(parts) + "."
+            self._log_journal(raw, json.dumps(wd), reply)
+            return {"ok": True, "action": "check_stops", "reply": reply, "watchdog": wd}
+
         m_app = re.search(r"(?:keur goed|approve|bevestig)\s*#?(\d+)", low)
         if m_app:
             pid = int(m_app.group(1))
@@ -347,10 +439,11 @@ class FridayDesk:
             return {"ok": True, "action": "queue_proposal", "reply": reply, "result": res}
 
         brief = self.run_desk_brief(trigger_scan=False)
+        tight_cnt = len(brief["watchdog"].get("tight_stops") or [])
         reply = (
-            f"F.R.I.D.A.Y. ({brief['mode']}): {brief['open_positions']} open posities, "
-            f"{brief['pending_proposals']} voorstellen in wachtrij, F&G {brief['sentiment']['fng']}, "
-            f"breedte {brief['sentiment']['breadth_pct']}%, watchdog gezond={brief['watchdog']['healthy']}."
+            f"F.R.I.D.A.Y. ({brief['mode']}): {brief['open_positions']} open posities "
+            f"({tight_cnt} dicht bij stop), {brief['pending_proposals']} voorstellen in wachtrij, "
+            f"F&G {brief['sentiment']['fng']}, breedte {brief['sentiment']['breadth_pct']}%."
         )
         self._log_journal(raw, json.dumps(brief), reply)
         return {"ok": True, "action": "status", "reply": reply, "brief": brief}
