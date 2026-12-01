@@ -501,6 +501,10 @@ def add_v2_indicators(df):
     df["bbu"], df["bbl"] = df["bbm"] + 2 * sd, df["bbm"] - 2 * sd
     df["vsma"] = df["volume"].rolling(20).mean()
     df["adx"] = adx(df, 14)
+    if _HAS_QUANT_SUITE:
+        df["zscore"] = compute_zscore(df["close"], window=20)
+    else:
+        df["zscore"] = (df["close"] - df["bbm"]) / sd.replace(0, np.nan)
     return df
 
 
@@ -839,6 +843,8 @@ class TradingEngine:
         )
         self.auto_detect = _bool("AUTO_DETECT_HOLDINGS", "true")
         self.excluded = set(_csv("EXCLUDED_MARKETS", "SHIB-EUR"))
+        if _HAS_QUANT_SUITE:
+            self.excluded |= set(DEFAULT_EXCLUDED_COINS)
         self.scan_all_eur = _bool("SCAN_ALL_EUR_MARKETS", "true")
         self.scan_workers = max(2, min(16, int(os.getenv("SCAN_WORKERS", "12"))))
         self.scan_batch_size = max(10, min(80, int(os.getenv("SCAN_BATCH_SIZE", "60"))))
@@ -1860,7 +1866,16 @@ class TradingEngine:
         if not self.allow_stablecoins and is_stablecoin(market):
             return "Stablecoin: geen handel"
         last_exit = self._coin_exit_times.get(market, 0.0)
-        if self.reentry_cooldown_sec and (time.time() - last_exit) < self.reentry_cooldown_sec:
+        if _HAS_QUANT_SUITE and last_exit > 0:
+            last_exit_iso = datetime.fromtimestamp(last_exit, tz=timezone.utc).isoformat()
+            cooled, cd_reason = is_coin_cooled_down(
+                market,
+                last_exit_iso,
+                cooldown_hours=max(0.1, self.reentry_cooldown_sec / 3600.0),
+            )
+            if not cooled:
+                return f"Herinstap-rust ({cd_reason})"
+        elif self.reentry_cooldown_sec and (time.time() - last_exit) < self.reentry_cooldown_sec:
             return "Herinstap-rust na recente verkoop"
         cap = self._eff_rsi_exit(p, sent) - 5.0
         if rsi_v is not None and _fin(rsi_v, 0.0) >= cap:
@@ -2128,6 +2143,7 @@ class TradingEngine:
             fng_score=fng_score, live_price=price
         )
         bbu_v = _fin(c.bbu, close_v)
+        zscore_v = _fin(getattr(c, "zscore", None), 0.0)
         bb_span = bbu_v - bbl_v
         bb_pos_pct = max(0.0, min(1.0, (price - bbl_v) / bb_span)) if bb_span > 0 else 0.5
         vol_ratio_v = round(vol_v / vsma_v, 2) if vsma_v > 0 else 0.0
@@ -2149,6 +2165,7 @@ class TradingEngine:
             "reason": reason,
             "signal": "KOOP" if ok else ("PAUSE" if regime == "PAUSE" else "WACHT"),
             "bbm": round(bbm_v, 6),
+            "zscore": round(zscore_v, 2),
             "_atr": atr_v,
             "_entry": ok,
             "_bbm": bbm_v,
@@ -2761,6 +2778,19 @@ class TradingEngine:
                         s["signal"] = "WACHT"
                         s["reason"] = f"Watchlist/spike-fade bescherming op {m}"
                         continue
+                    if _HAS_QUANT_SUITE and s.get("regime") in ("RANGE", "REBOUND", "BOLLINGER_DIP"):
+                        mr_ok, mr_reason = passes_mean_reversion_filter(
+                            zscore=_fin(s.get("zscore"), 0.0),
+                            rsi=_fin(s.get("rsi"), 50.0),
+                            adx=_fin(s.get("adx"), 25.0),
+                            volume_ratio=_fin(s.get("vol_ratio"), 1.0),
+                            regime=str(s.get("regime")),
+                        )
+                        if not mr_ok:
+                            s["_entry"] = False
+                            s["signal"] = "WACHT"
+                            s["reason"] = f"Z-score/MR-filter: {mr_reason}"
+                            continue
                     if s.get("regime") == "REBOUND" and (sent["breadth_pct"] < 35.0 or sent["fng_score"] <= 20):
                         if _fin(s.get("vol_ratio"), 0.0) < 1.35 or _fin(s.get("_bb_pos_pct"), 0.5) > 0.15:
                             s["_entry"] = False
