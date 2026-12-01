@@ -168,6 +168,14 @@ def _bool(name, default):
 
 def _fin(x, default=0.0):
     """Maak een getal JSON- en rekenveilig (geen NaN/inf)."""
+    if isinstance(x, pd.Series):
+        if x.empty:
+            return default
+        x = x.iloc[-1]
+    elif isinstance(x, np.ndarray):
+        if x.size == 0:
+            return default
+        x = x.flat[-1]
     try:
         x = float(x)
     except (TypeError, ValueError):
@@ -501,11 +509,19 @@ def add_v2_indicators(df):
     df["bbu"], df["bbl"] = df["bbm"] + 2 * sd, df["bbm"] - 2 * sd
     df["vsma"] = df["volume"].rolling(20).mean()
     df["adx"] = adx(df, 14)
+    computed_z = None
     if _HAS_QUANT_SUITE:
         try:
-            df["zscore"] = compute_zscore(df["close"], 20)
+            computed_z = compute_zscore(df["close"], 20)
         except TypeError:
-            df["zscore"] = compute_zscore(df["close"])
+            try:
+                computed_z = compute_zscore(df["close"])
+            except Exception:
+                computed_z = None
+        except Exception:
+            computed_z = None
+    if computed_z is not None and isinstance(computed_z, (pd.Series, np.ndarray, list)):
+        df["zscore"] = computed_z
     else:
         df["zscore"] = (df["close"] - df["bbm"]) / sd.replace(0, np.nan)
     return df
