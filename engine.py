@@ -44,7 +44,7 @@ except Exception as _cat_err:
     catalyst_classify_opportunity = None
     _HAS_CATALYST = False
     try:
-    from friday_quant_suite import (
+        from friday_quant_suite import (
         DEFAULT_EXCLUDED_COINS,
         QuantStrategySuite,
         build_psychology_checklist,
