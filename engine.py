@@ -502,7 +502,10 @@ def add_v2_indicators(df):
     df["vsma"] = df["volume"].rolling(20).mean()
     df["adx"] = adx(df, 14)
     if _HAS_QUANT_SUITE:
-        df["zscore"] = compute_zscore(df["close"], window=20)
+        try:
+            df["zscore"] = compute_zscore(df["close"], 20)
+        except TypeError:
+            df["zscore"] = compute_zscore(df["close"])
     else:
         df["zscore"] = (df["close"] - df["bbm"]) / sd.replace(0, np.nan)
     return df
