@@ -40,11 +40,8 @@ except Exception as _cat_err:
     CATALYST_MAX_TRADES = 15
     CatalystScanner = None
     FunnelTracker = None
-    catalyst_can_open_trade = None
-    catalyst_classify_opportunity = None
-    _HAS_CATALYST = False
-    try:
-        from friday_quant_suite import (
+   try:
+    from friday_quant_suite import (
         DEFAULT_EXCLUDED_COINS,
         QuantStrategySuite,
         build_psychology_checklist,
@@ -61,7 +58,6 @@ except Exception as _cat_err:
     _HAS_QUANT_SUITE = True
 except Exception as _quant_err:
     _HAS_QUANT_SUITE = False
-
 
 def resolve_db_path():
     if os.getenv("DB_PATH"):
