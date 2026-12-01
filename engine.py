@@ -40,24 +40,10 @@ except Exception as _cat_err:
     CATALYST_MAX_TRADES = 15
     CatalystScanner = None
     FunnelTracker = None
-   try:
-    from friday_quant_suite import (
-        DEFAULT_EXCLUDED_COINS,
-        QuantStrategySuite,
-        build_psychology_checklist,
-        build_trading_plan,
-        compute_calibrated_stop,
-        compute_zscore,
-        evaluate_strategy_gate,
-        generate_mistake_review,
-        is_coin_cooled_down,
-        passes_mean_reversion_filter,
-        run_stress_test,
-        should_trigger_hard_stop,
-    )
-    _HAS_QUANT_SUITE = True
-except Exception as _quant_err:
-    _HAS_QUANT_SUITE = False
+    catalyst_can_open_trade = None
+    catalyst_classify_opportunity = None
+    _HAS_CATALYST = False
+
 
 def resolve_db_path():
     if os.getenv("DB_PATH"):
@@ -2357,17 +2343,7 @@ class TradingEngine:
                 }
                 if v2:
                     self._manage_v2(t, merged, p, sent=sent)
-               elif (
-                    should_trigger_hard_stop(
-                        px,
-                        _fin(t.get("stop_price") or t.get("stop"), 0.0),
-                        candle_low=_fin(merged.get("low"), px),
-                        prev_close=_fin(merged.get("prev_close"), px),
-                        confirm_with_prev_close=True,
-                    )[0]
-                    if _HAS_QUANT_SUITE
-                    else px <= _fin(t.get("stop_price") or t.get("stop"), 0.0)
-                ):
+                elif px <= _fin(t.get("stop_price") or t.get("stop"), 0.0):
                     self._close(t, px, "stop")
 
             # Instant F1 momentum entry on hot movers with coin/regime memory & volume confirmation
