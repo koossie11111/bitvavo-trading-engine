@@ -2830,7 +2830,7 @@ class TradingEngine:
                                 _fin(s.get("rsi"), 50.0),
                                 _fin(s.get("adx"), 25.0),
                                 _fin(s.get("vol_ratio"), 1.0),
-                            )
+                            
                             )
                         if not mr_ok:
                             s["_entry"] = False
