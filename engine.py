@@ -1598,6 +1598,15 @@ class TradingEngine:
             if cur_day_eq and cur_day_eq["value"] is not None:
                 new_day_eq = round(float(cur_day_eq["value"]) + amt, 6)
                 c.execute("INSERT OR REPLACE INTO state VALUES('day_equity',?)", (str(new_day_eq),))
+            bots_row = c.execute("SELECT value FROM state WHERE key='tournament_bots'").fetchone()
+            if bots_row and bots_row["value"]:
+                bots = json.loads(bots_row["value"])
+                if bots:
+                    per_bot = round(amt / len(bots), 4)
+                    for b in bots.values():
+                        b["cash"] = round(float(b.get("cash", 0.0)) + per_bot, 4)
+                        b["day_equity"] = round(float(b.get("day_equity", 0.0)) + per_bot, 4)
+                    c.execute("INSERT OR REPLACE INTO state VALUES('tournament_bots',?)", (json.dumps(bots),))
         self._say(f"Bijstorting verwerkt: +€{amt:.2f} ({note}) -> nieuw cash-saldo €{new_cash:.2f}")
         return {
             "ok": True,
@@ -2241,16 +2250,15 @@ class TradingEngine:
         gain_pct = (price / e - 1.0) * 100.0
         peak_gain_pct = (hi / e - 1.0) * 100.0
 
-        # Tiered profit lock ("plussen vastklikken")
         fearful = int(sent.get("fng_score", 50) or 50) <= 25 or _fin(sent.get("breadth_pct"), 50.0) < 25.0
         be_trig = min(_fin(p.get("be_trigger_pct"), 1.5), 1.10) if fearful else _fin(p.get("be_trigger_pct"), 1.5)
-        be_lock = max(_fin(p.get("be_lock_pct"), 0.75), 0.75)  # strictly cover ~0.60% round-trip costs + buffer
+        be_lock = max(_fin(p.get("be_lock_pct"), 0.75), 0.75)
         if peak_gain_pct >= be_trig:
             stop = max(stop, e * (1.0 + be_lock / 100.0))
         if peak_gain_pct >= 2.20:
-            stop = max(stop, e * 1.0125)  # Tier 2: lock at least +1.25%
+            stop = max(stop, e * 1.0125)
         if peak_gain_pct >= 3.80:
-            stop = max(stop, e * 1.0240)  # Tier 3: lock at least +2.40%
+            stop = max(stop, e * 1.0240)
 
         trail_scale = 0.88 if peak_gain_pct >= 2.5 else 1.0
         eff_trail = max(_fin(p.get("atr_trail"), 2.35), 2.1) * _fin(sent.get("trail_mult"), 1.0) * trail_scale
@@ -2386,7 +2394,6 @@ class TradingEngine:
             version, p = self.active_strategy()
             v2 = is_v2(p)
             sent = self.get_sentiment_context()
-            # Update live prices in last_signals and compute instant tick delta
             for mk, px in live_px.items():
                 sig = self.last_signals.get(mk)
                 if isinstance(sig, dict):
@@ -2411,7 +2418,6 @@ class TradingEngine:
             if self._get("halted") == "1":
                 return
 
-            # Direct exit & trailing stop management on every live tick
             for t in self.open_trades():
                 mk = t["market"]
                 px = live_px.get(mk)
@@ -2440,7 +2446,6 @@ class TradingEngine:
                 ):
                     self._close(t, px, "stop")
 
-            # Instant F1 momentum entry on hot movers with coin/regime memory & volume confirmation
             if self.auto_trade and not self._check_degradation_locked():
                 open_list = self.open_trades()
                 open_m = {t["market"] for t in open_list}
@@ -2448,10 +2453,8 @@ class TradingEngine:
                 now_ts = time.time()
                 coin_stats, regime_stats = self._closed_loop_learning_locked()
                 f1_reg = regime_stats.get("F1_TICK", {"pnl": 0.0, "trades": 0})
-                # Raise bar automatically if F1_TICK recently lost money
                 min_tick_req = 1.95 if (f1_reg["trades"] >= 4 and f1_reg["pnl"] < -0.5) else 1.55
 
-                # Prioritize coins with positive track record and strongest tick momentum
                 ranked_ticks = sorted(
                     live_px.items(),
                     key=lambda kv: (
@@ -2718,7 +2721,6 @@ class TradingEngine:
 
                 btc_1h_pct = _fin((signals.get("BTC-EUR") or {}).get("_mom_1h_pct"), 0.0)
 
-                # Rank entry candidates: winners, positive news catalysts & relative strength first
                 def _entry_rank(item):
                     mk, sig = item
                     cs = coin_stats.get(mk, {"pnl": 0.0})
@@ -2757,7 +2759,6 @@ class TradingEngine:
                             s["_catalyst_role"] = opp["role"]
                             s["_catalyst_upside"] = opp["net_upside_pct"]
                             s["_catalyst_news"] = opp["news_score"]
-                            # Promote BOLLINGER_DIP / NEWS_SCOUT / RS_TREND, or upgrade generic RANGE/REBOUND to BOLLINGER_DIP
                             if not s.get("_entry") or opp["role"] == "BOLLINGER_DIP":
                                 s["_entry"] = True
                                 s["signal"] = "KOOP"
@@ -2788,7 +2789,6 @@ class TradingEngine:
                         s["signal"] = "WACHT"
                         s["reason"] = f"Munt-geheugen pauze ({cs['pnl']:+.2f} EUR, {cs.get('stops', 0)} stops)"
                         continue
-                    # In Extreme Fear or heavily range-bound markets, block weak TREND entries if TREND is bleeding
                     if (
                         s.get("regime") == "TREND"
                         and (sent["fng_score"] <= 20 or range_heavy)
