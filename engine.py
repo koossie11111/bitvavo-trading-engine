@@ -2797,14 +2797,40 @@ class TradingEngine:
                         s["signal"] = "WACHT"
                         s["reason"] = f"Watchlist/spike-fade bescherming op {m}"
                         continue
-                    if _HAS_QUANT_SUITE and s.get("regime") in ("RANGE", "REBOUND", "BOLLINGER_DIP"):
-                        mr_ok, mr_reason = passes_mean_reversion_filter(
-                            zscore=_fin(s.get("zscore"), 0.0),
-                            rsi=_fin(s.get("rsi"), 50.0),
-                            adx=_fin(s.get("adx"), 25.0),
-                            volume_ratio=_fin(s.get("vol_ratio"), 1.0),
-                            regime=str(s.get("regime")),
-                        )
+                   if _HAS_QUANT_SUITE and s.get("regime") in ("RANGE", "REBOUND", "BOLLINGER_DIP"):
+                        try:
+                            _mr_params = set(inspect.signature(passes_mean_reversion_filter).parameters.keys())
+                        except Exception:
+                            _mr_params = set()
+
+                        z_val = _fin(s.get("zscore"), 0.0)
+                        if abs(z_val) < 1e-9:
+                            bbm_f = _fin(s.get("bbm"), 0.0)
+                            bbl_f = _fin(s.get("bbl"), 0.0)
+                            half_band = abs(bbm_f - bbl_f)
+                            px_f = _fin(s.get("price"), 0.0)
+                            if half_band > 0 and px_f > 0:
+                                z_val = max(-4.0, min(4.0, (px_f - bbm_f) / (half_band / 2.0)))
+
+                        mr_kwargs = {
+                            "zscore": z_val,
+                            "rsi": _fin(s.get("rsi"), 50.0),
+                            "adx": _fin(s.get("adx"), 25.0),
+                            "volume_ratio": _fin(s.get("vol_ratio"), 1.0),
+                            "regime": str(s.get("regime")),
+                        }
+                        if _mr_params:
+                            filtered_kwargs = {k: v for k, v in mr_kwargs.items() if k in _mr_params}
+                            if "z_score" in _mr_params and "zscore" not in filtered_kwargs:
+                                filtered_kwargs["z_score"] = z_val
+                            mr_ok, mr_reason = passes_mean_reversion_filter(**filtered_kwargs)
+                        else:
+                            mr_ok, mr_reason = passes_mean_reversion_filter(
+                                z_val,
+                                _fin(s.get("rsi"), 50.0),
+                                _fin(s.get("adx"), 25.0),
+                                _fin(s.get("vol_ratio"), 1.0),
+                            )
                         if not mr_ok:
                             s["_entry"] = False
                             s["signal"] = "WACHT"
