@@ -2797,7 +2797,7 @@ class TradingEngine:
                         s["signal"] = "WACHT"
                         s["reason"] = f"Watchlist/spike-fade bescherming op {m}"
                         continue
-                   if _HAS_QUANT_SUITE and s.get("regime") in ("RANGE", "REBOUND", "BOLLINGER_DIP"):
+                    if _HAS_QUANT_SUITE and s.get("regime") in ("RANGE", "REBOUND", "BOLLINGER_DIP"):
                         try:
                             _mr_params = set(inspect.signature(passes_mean_reversion_filter).parameters.keys())
                         except Exception:
@@ -2830,6 +2830,7 @@ class TradingEngine:
                                 _fin(s.get("rsi"), 50.0),
                                 _fin(s.get("adx"), 25.0),
                                 _fin(s.get("vol_ratio"), 1.0),
+                            )
                             )
                         if not mr_ok:
                             s["_entry"] = False
