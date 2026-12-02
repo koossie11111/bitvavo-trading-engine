@@ -1231,8 +1231,7 @@
     </tr>`).join("") || `<tr><td colspan="8" class="muted">Geen kandidaten.</td></tr>`;
 
     document.getElementById("improvement-text").textContent = d.improvement_report || "Geen diagnose beschikbaar.";
-    document.getElementById("system-log").textContent = (d.logs || []).join("
-") || "Geen logs.";
+    document.getElementById("system-log").textContent = (d.logs || []).join("\n") || "Geen logs.";
   }
 
   async function refreshAll() {
