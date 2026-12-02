@@ -998,6 +998,11 @@ class TradingEngine:
                 )
             if not c.execute("SELECT 1 FROM state WHERE key='cash'").fetchone():
                 c.execute("INSERT INTO state VALUES('cash',?)", (str(self.start_capital),))
+            saved_sc = c.execute("SELECT value FROM state WHERE key='start_capital'").fetchone()
+            if saved_sc and saved_sc["value"] is not None:
+                self.start_capital = max(self.start_capital, float(saved_sc["value"]))
+            else:
+                c.execute("INSERT INTO state VALUES('start_capital',?)", (str(self.start_capital),))
             self._init_tournament_state_locked(c)
 
     def _init_tournament_state_locked(self, c):
@@ -1151,7 +1156,7 @@ class TradingEngine:
                 matched_market = f"{sym}-EUR"
                 break
         if matched_market == "BTC-EUR":
-            upper_tokens = set(re.findall(r"[A-Z0-9]{3,6}", title))
+            upper_tokens = set(re.findall(r" [A-Z0-9]{3,6} ", title))
             for m in valid_markets:
                 sym = m.split("-")[0]
                 if len(sym) >= 3 and sym in upper_tokens:
@@ -1577,6 +1582,30 @@ class TradingEngine:
     def equity(self, prices=None):
         prices = prices or {}
         return self.cash() + sum(t["qty"] * prices.get(t["market"], t["entry_price"]) for t in self.open_trades())
+
+    def deposit_eur(self, amount=400.0, note="Handmatige bijstorting"):
+        """Verhoogt het beschikbare EUR-saldo met `amount` zonder bestaande trades te wissen."""
+        amt = round(_fin(amount, 0.0), 2)
+        if amt <= 0:
+            raise ValueError("Bijstortbedrag moet groter zijn dan 0.")
+        with self.lock, self._conn() as c:
+            cur_cash = float(self._get("cash", self.start_capital))
+            new_cash = round(cur_cash + amt, 2)
+            self.start_capital = round(float(self.start_capital) + amt, 2)
+            c.execute("INSERT OR REPLACE INTO state VALUES('cash',?)", (str(new_cash),))
+            c.execute("INSERT OR REPLACE INTO state VALUES('start_capital',?)", (str(self.start_capital),))
+            cur_day_eq = c.execute("SELECT value FROM state WHERE key='day_equity'").fetchone()
+            if cur_day_eq and cur_day_eq["value"] is not None:
+                new_day_eq = round(float(cur_day_eq["value"]) + amt, 6)
+                c.execute("INSERT OR REPLACE INTO state VALUES('day_equity',?)", (str(new_day_eq),))
+        self._say(f"Bijstorting verwerkt: +€{amt:.2f} ({note}) -> nieuw cash-saldo €{new_cash:.2f}")
+        return {
+            "ok": True,
+            "added_eur": amt,
+            "cash": new_cash,
+            "start_capital": self.start_capital,
+            "note": note,
+        }
 
     def _sync_day_equity(self, eq):
         today = today_str()
