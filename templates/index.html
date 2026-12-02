@@ -1182,26 +1182,37 @@
 
     renderSignals();
 
-    const bots = d.tournament_bots || [];
+    const bots = Array.isArray(d.tournament_bots) ? d.tournament_bots
+      : (Array.isArray(d.tournament?.bots) ? d.tournament.bots
+      : (Array.isArray(d.bots) ? d.bots : []));
     document.getElementById("tournament-tbody").innerHTML = bots.map(b => `<tr>
-      <td><strong>${esc(b.name)}</strong></td>
-      <td>${esc(b.archetype)}</td>
+      <td><strong>${esc(b.name || b.bot || "-")}</strong></td>
+      <td>${esc(b.archetype || b.type || "-")}</td>
       <td class="num">${fmtEur(b.equity)}</td>
       <td class="num ${cls(b.day_pct)}">${signed(b.day_pct)}%</td>
-      <td>${b.trades} (${b.wins})</td>
-      <td>${b.open_positions}</td>
-      <td><span class="pill ok">${b.cake_days || 0}</span></td>
+      <td>${b.trades ?? 0} (${b.wins ?? 0})</td>
+      <td>${b.open_positions ?? 0}</td>
+      <td><span class="pill ok">${b.cake_days ?? 0}</span></td>
     </tr>`).join("") || `<tr><td colspan="7" class="muted">Geen toernooi-data.</td></tr>`;
 
-    const spheres = news.spheres || {};
-    document.getElementById("spheres-tbody").innerHTML = Object.entries(spheres).map(([name, info]) => {
-      const stInfo = info.study || {};
+    const rawSpheres = news.spheres ?? d.spheres ?? {};
+    const sphereRows = Array.isArray(rawSpheres)
+      ? rawSpheres.map((info, idx) => [info?.name || info?.sphere || info?.label || `Sfeer ${idx}`, info || {}])
+      : Object.entries(rawSpheres || {});
+    document.getElementById("spheres-tbody").innerHTML = sphereRows.map(([name, info]) => {
+      const sObj = info || {};
+      const stInfo = sObj.study || {};
+      const sLabel = sObj.name || sObj.sphere || sObj.label || name;
+      const act6h = sObj.active_count_6h ?? sObj.count_6h ?? sObj.active ?? 0;
+      const sent6h = sObj.sentiment_6h ?? sObj.sentiment ?? 0;
+      const hit1h = stInfo.hit_rate_1h ?? sObj.hit_rate_1h;
+      const avg1h = stInfo.avg_ret_1h ?? sObj.avg_ret_1h;
       return `<tr>
-        <td><strong>${esc(name)}</strong></td>
-        <td>${info.active_count_6h || 0}</td>
-        <td class="${cls(info.sentiment_6h)}">${signed(info.sentiment_6h)}</td>
-        <td>${stInfo.hit_rate_1h != null ? stInfo.hit_rate_1h + "%" : "-"}</td>
-        <td class="${cls(stInfo.avg_ret_1h)}">${stInfo.avg_ret_1h != null ? signed(stInfo.avg_ret_1h) + "%" : "-"}</td>
+        <td><strong>${esc(sLabel)}</strong></td>
+        <td>${act6h}</td>
+        <td class="${cls(sent6h)}">${signed(sent6h)}</td>
+        <td>${hit1h != null ? hit1h + "%" : "-"}</td>
+        <td class="${cls(avg1h)}">${avg1h != null ? signed(avg1h) + "%" : "-"}</td>
       </tr>`;
     }).join("") || `<tr><td colspan="5" class="muted">Geen invloedssferen.</td></tr>`;
 
@@ -1230,8 +1241,17 @@
       <td>${c.gate_passed ? `<span class="pill ok">GESLAAGD</span>` : `<span class="pill bad">AFGEWEZEN</span>`}</td>
     </tr>`).join("") || `<tr><td colspan="8" class="muted">Geen kandidaten.</td></tr>`;
 
-    document.getElementById("improvement-text").textContent = d.improvement_report || "Geen diagnose beschikbaar.";
-    document.getElementById("system-log").textContent = (d.logs || []).join("\n") || "Geen logs.";
+    const rep = d.improvement_report;
+    const repText = typeof rep === "string"
+      ? (rep || "Geen diagnose beschikbaar.")
+      : (rep && typeof rep === "object" ? JSON.stringify(rep, null, 2) : "Geen diagnose beschikbaar.");
+    document.getElementById("improvement-text").textContent = repText;
+
+    const rawLogs = Array.isArray(d.logs) ? d.logs
+      : (Array.isArray(d.engine_logs) ? d.engine_logs
+      : (Array.isArray(d.recent_logs) ? d.recent_logs
+      : (Array.isArray(fr.logs) ? fr.logs : [])));
+    document.getElementById("system-log").textContent = rawLogs.join("\n") || "Geen logs.";
   }
 
   async function refreshAll() {
