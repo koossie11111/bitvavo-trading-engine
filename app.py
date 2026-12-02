@@ -129,6 +129,11 @@ class MarketPayload(BaseModel):
     market: str
 
 
+class DepositPayload(BaseModel):
+    amount: float = 400.0
+    note: str = "Handmatige bijstorting via dashboard"
+
+
 class VersionPayload(BaseModel):
     version: int
 
@@ -215,6 +220,14 @@ def api_status():
     if not EXPOSE_NTFY_TOPIC:
         data.pop("ntfy_topic", None)
     return SafeJSONResponse(data)
+
+
+@app.post("/api/deposit", dependencies=[Depends(require_token)])
+def api_deposit(payload: DepositPayload):
+    try:
+        return SafeJSONResponse(engine.deposit_eur(amount=payload.amount, note=payload.note))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.get("/api/improvement-brief", dependencies=[Depends(require_token_reads)])
