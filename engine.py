@@ -364,48 +364,45 @@ TOURNAMENT_BOTS = {
             "atr_stop": 2.2,
             "atr_trail": 1.9,
             "be_trigger_pct": 1.25,
-            "be_lock_pct": 0.65,
-        },
-    },
-    "safe_shield": {
-        "name": "Strakke Stop",
-        "kind": "tech",
-        "params": {
-            **DEFAULT_PARAMS_V2,
-            "adx_trend": 25.0,
-            "vol_mult_trend": 1.2,
-            "atr_stop": 1.95,
-            "atr_trail": 1.75,
-            "be_trigger_pct": 1.15,
-            "be_lock_pct": 0.65,
-            "rsi_exit": 74.0,
-        },
-    },
-    "news_guard": {
-        "name": "Nieuws-Schild",
-        "kind": "news_guard",
-        "params": {
-            **DEFAULT_PARAMS_V2,
-            "atr_stop": 2.1,
-            "atr_trail": 1.85,
-            "be_trigger_pct": 1.25,
-        },
-    },
-    "news_surfer": {
-        "name": "Nieuws-Surfer",
-        "kind": "news_surfer",
-        "params": {
-            **DEFAULT_PARAMS_V2,
-            "adx_trend": 21.0,
-            "rsi_trend_min": 36.0,
-            "rsi_trend_max": 68.0,
-            "atr_stop": 2.4,
-            "atr_trail": 2.1,
-            "be_trigger_pct": 1.35,
-            "rsi_exit": 78.0,
-        },
-    },
-}
+            def add_v2_indicators(df):
+    df = df.copy()
+    df["ema20"] = ema(df["close"], 20)
+    df["ema50"] = ema(df["close"], 50)
+    df["rsi"] = rsi(df["close"], 14)
+    df["rsi_fast"] = rsi(df["close"], 2)
+    rng_hl = (df["high"] - df["low"]).replace(0, np.nan)
+    df["ibs"] = ((df["close"] - df["low"]) / rng_hl).clip(0.0, 1.0).fillna(0.5)
+    rsi_min20 = df["rsi"].rolling(20).min()
+    rsi_max20 = df["rsi"].rolling(20).max()
+    rsi_span = (rsi_max20 - rsi_min20).replace(0, np.nan)
+    df["rsi_norm"] = ((df["rsi"] - rsi_min20) / rsi_span).clip(0.0, 1.0).fillna(0.5)
+    df["prev_high"] = df["high"].shift(1)
+    df["atr"] = atr(df, 14)
+    df["atr_pct"] = df["atr"] / df["close"] * 100
+    df["atr_avg"] = df["atr_pct"].rolling(20).mean()
+    df["vol_spike"] = (df["atr_pct"] > 1.6 * df["atr_avg"]) & (df["close"] > df["open"])
+    df["bbm"] = df["close"].rolling(20).mean()
+    sd = df["close"].rolling(20).std(ddof=0)
+    df["bbu"], df["bbl"] = df["bbm"] + 2 * sd, df["bbm"] - 2 * sd
+    df["vsma"] = df["volume"].rolling(20).mean()
+    df["adx"] = adx(df, 14)
+    computed_z = None
+    if _HAS_QUANT_SUITE:
+        try:
+            computed_z = compute_zscore(df["close"], 20)
+        except TypeError:
+            try:
+                computed_z = compute_zscore(df["close"])
+            except Exception:
+                computed_z = None
+        except Exception:
+            computed_z = None
+    if computed_z is not None and isinstance(computed_z, (pd.Series, np.ndarray, list)):
+        df["zscore"] = computed_z
+    else:
+        df["zscore"] = (df["close"] - df["bbm"]) / sd.replace(0, np.nan)
+    return df
+
 
 PARAM_BOUNDS_V2 = {
     "adx_trend": (18.0, 38.0, float),
