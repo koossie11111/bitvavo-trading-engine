@@ -364,7 +364,10 @@ TOURNAMENT_BOTS = {
             "atr_stop": 2.2,
             "atr_trail": 1.9,
             "be_trigger_pct": 1.25,
-            def add_v2_indicators(df):
+            },
+        },
+def add_v2_indicators(df):
+
     df = df.copy()
     df["ema20"] = ema(df["close"], 20)
     df["ema50"] = ema(df["close"], 50)
