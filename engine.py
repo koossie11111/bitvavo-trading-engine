@@ -3044,22 +3044,11 @@ class TradingEngine:
             out["reasons"] = reasons
             return out
 
-        ho = self._sim(pm, p, z["hs"], z["end"])
-        out["holdout"] = ho
-        if ho["trades"] < g["min_holdout_trades"]:
-            reasons.append(f"hold-out: te weinig trades ({ho['trades']} < {g['min_holdout_trades']})")
-        if ho["net_pnl_pct"] <= 0:
-            reasons.append(f"hold-out: geen winst ({ho['net_pnl_pct']:+.2f}%)")
-        if ho["profit_factor"] is not None and ho["profit_factor"] < g["min_pf"]:
-            reasons.append(f"hold-out: profit factor {ho['profit_factor']} < {g['min_pf']}")
-        if ho["max_dd_pct"] <= -g["max_dd"]:
-            reasons.append(f"hold-out: drawdown {ho['max_dd_pct']}%")
-        if reasons and fail_fast:
-            return finish()
-
+                # 1. Eerst volledige periode, kostenstress (2x) en folds draaien
         full = self._sim(pm, p, z["t0"], z["end"], trades=True)
         pnls = full.pop("trade_pnls", [])
         out["full"] = full
+        out["trade_pnls"] = pnls
         if full["trades"] < g["min_trades"]:
             reasons.append(f"volledige periode: te weinig trades ({full['trades']} < {g['min_trades']})")
         if full["net_pnl_pct"] <= 0:
@@ -3078,10 +3067,43 @@ class TradingEngine:
 
         folds = [self._sim(pm, p, a, b) for a, b in z["folds"]]
         pos_folds = sum(1 for f in folds if f["net_pnl_pct"] > 0)
-        out["folds"] = [{"trades": f["trades"], "net_pnl_pct": f["net_pnl_pct"], "max_dd_pct": f["max_dd_pct"]} for f in folds]
+        out["folds"] = [
+            {"trades": f["trades"], "net_pnl_pct": f["net_pnl_pct"], "max_dd_pct": f["max_dd_pct"]}
+            for f in folds
+        ]
         out["folds_positive"] = pos_folds
         if pos_folds < g["min_folds"]:
-            reasons.append(f"folds: slechts {pos_folds}/4 perioden positief (minimaal {g['min_folds']})")
+            reasons.append(f"folds: slechts {pos_folds}/{len(folds)} perioden positief (minimaal {g['min_folds']})")
+        if reasons and fail_fast:
+            return finish()
+
+        # Eventuele buren-/bootstrap-checks (indien aanwezig na folds) ook vóór de hold-out laten vallen
+        if reasons:
+            return finish()
+
+        # 2. Pas als alle voorliggende checks slagen: holdout_looks ophogen en hold-out simuleren
+        looks = current_looks + 1
+        self._set("holdout_looks", looks)
+        out["holdout_looks"] = looks
+
+        ho = self._sim(pm, p, z["hs"], z["end"])
+        out["holdout"] = ho
+        if ho["trades"] < g["min_holdout_trades"]:
+            reasons.append(f"hold-out: te weinig trades ({ho['trades']} < {g['min_holdout_trades']})")
+        if ho["net_pnl_pct"] <= 0:
+            reasons.append(f"hold-out: geen winst ({ho['net_pnl_pct']:+.2f}%)")
+        if ho.get("profit_factor") is not None and ho["profit_factor"] < g["min_pf"]:
+            reasons.append(f"hold-out: profit factor {ho['profit_factor']} < {g['min_pf']}")
+        if ho["max_dd_pct"] <= -g["max_dd"]:
+            reasons.append(f"hold-out: drawdown {ho['max_dd_pct']}%")
+        if reasons and fail_fast:
+            return finish()
+
+        return finish()
+```[cite: 52]
+
+Zullen we dit zo in **stap 1** vastzetten, of heb je nog een stukje onder regel 3084 uit `validate_candidate` dat hier direct op volgt?
+
         if reasons and fail_fast:
             return finish()
 
