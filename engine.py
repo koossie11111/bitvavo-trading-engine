@@ -498,37 +498,6 @@ def add_indicators(df, p):
     return df
 
 
-def add_v2_indicators(df):
-    df = df.copy()
-    df["ema20"] = ema(df["close"], 20)
-    df["ema50"] = ema(df["close"], 50)
-    df["rsi"] = rsi(df["close"], 14)
-    df["atr"] = atr(df, 14)
-    df["atr_pct"] = df["atr"] / df["close"] * 100
-    df["atr_avg"] = df["atr_pct"].rolling(20).mean()
-    df["bbm"] = df["close"].rolling(20).mean()
-    sd = df["close"].rolling(20).std(ddof=0)
-    df["bbu"], df["bbl"] = df["bbm"] + 2 * sd, df["bbm"] - 2 * sd
-    df["vsma"] = df["volume"].rolling(20).mean()
-    df["adx"] = adx(df, 14)
-    computed_z = None
-    if _HAS_QUANT_SUITE:
-        try:
-            computed_z = compute_zscore(df["close"], 20)
-        except TypeError:
-            try:
-                computed_z = compute_zscore(df["close"])
-            except Exception:
-                computed_z = None
-        except Exception:
-            computed_z = None
-    if computed_z is not None and isinstance(computed_z, (pd.Series, np.ndarray, list)):
-        df["zscore"] = computed_z
-    else:
-        df["zscore"] = (df["close"] - df["bbm"]) / sd.replace(0, np.nan)
-    return df
-
-
 def add_4h_indicators(df):
     df = df.copy()
     df["ema50"] = ema(df["close"], 50)
@@ -695,7 +664,7 @@ def classify_fast(adx_v, uptrend, breaker, close, ema20, rsi_v, vol, vsma, bbl, 
 # ---------------------------------------------------------------- portefeuille-simulatie
 PM_COLS = [
     "ts", "open", "high", "low", "close", "volume", "adx", "atr", "atr_pct", "atr_avg",
-    "rsi", "ema20", "bbm", "bbl", "vsma", "h4c", "h4e50", "btc_drop", "breadth",
+    "rsi", "ema20", "bbm", "bbl", "vsma", "h4c", "h4e50", "btc_drop", "breadth", "prev_high",
 ]
 _MK = len(PM_COLS)
 
@@ -710,6 +679,7 @@ def build_portfolio_matrix(data):
     for i, m in enumerate(markets):
         sub = data[m][PM_COLS].copy()
         sub["btc_drop"] = sub["btc_drop"].fillna(0.0)
+        sub["prev_high"] = sub["prev_high"].fillna(sub["high"])
         sub = sub.dropna(subset=["adx", "atr_avg", "vsma", "bbl", "h4c", "h4e50"])
         if sub.empty:
             continue
@@ -763,8 +733,11 @@ def simulate_portfolio_v2(pm, p, capital, size_pct, max_positions, min_order=6.0
                     }
 
             pos = positions.get(m)
+            prev_h = row[19] if len(row) > 20 else h
             if pos is not None:
                 e = pos["entry"]
+                pos["bars"] = pos.get("bars", 0) + 1
+                max_bars = int(p.get("max_hold_bars", 96))
                 if l <= pos["stop"]:
                     px = min(pos["stop"], o)
                     proceeds = pos["qty"] * px * sell_mult
@@ -783,18 +756,25 @@ def simulate_portfolio_v2(pm, p, capital, size_pct, max_positions, min_order=6.0
                         be_trig = min(be_trig, 1.0)
                     if h >= e * (1 + be_trig / 100.0):
                         pos["stop"] = max(pos["stop"], e * (1 + be_lock))
-                    pos["bars"] = pos.get("bars", 0) + 1
                     trail = pos["hi"] - p["atr_trail"] * row[7]
                     if trail > pos["stop"]:
                         pos["stop"] = trail
                     locked = c >= e * (1 + be_lock)
-                    stale = pos["bars"] >= 96 and not locked
-                    if row[10] >= p["rsi_exit"] or stale or (pos["regime"] == "RANGE" and c >= row[12] and locked):
+                    prev_high_exit = (
+                        pos["regime"] in ("RANGE", "REBOUND", "BOLLINGER_DIP")
+                        and prev_h > 0
+                        and h > prev_h
+                        and c > e * (1.0 + 0.002)
+                    )
+                    time_exit_n = pos["bars"] >= max_bars or (
+                        pos["bars"] >= max(16, max_bars // 3) and c <= e and pos["regime"] in ("RANGE", "REBOUND")
+                    )
+                    if row[10] >= p["rsi_exit"] or time_exit_n or prev_high_exit or (pos["regime"] == "RANGE" and c >= row[12] and locked):
                         proceeds = pos["qty"] * c * sell_mult
                         pnl = proceeds - pos["cost"]
                         cash += proceeds
                         pnls.append(pnl)
-                        if stale and pnl < 0:
+                        if time_exit_n and pnl < 0:
                             cooldown_until[m] = ts + cooldown_ms
                         del positions[m]
 
@@ -2203,6 +2183,11 @@ class TradingEngine:
         )
         bbu_v = _fin(c.bbu, close_v)
         zscore_v = _fin(getattr(c, "zscore", None), 0.0)
+        ibs_v = _fin(getattr(c, "ibs", None), 0.5)
+        rsi_fast_v = _fin(getattr(c, "rsi_fast", None), rsi_v)
+        rsi_norm_v = _fin(getattr(c, "rsi_norm", None), 0.5)
+        prev_high_v = _fin(getattr(c, "prev_high", None), 0.0)
+        vol_spike_v = bool(getattr(c, "vol_spike", False))
         bb_span = bbu_v - bbl_v
         bb_pos_pct = max(0.0, min(1.0, (price - bbl_v) / bb_span)) if bb_span > 0 else 0.5
         vol_ratio_v = round(vol_v / vsma_v, 2) if vsma_v > 0 else 0.0
@@ -2213,6 +2198,9 @@ class TradingEngine:
         return {
             "price": price,
             "rsi": round(rsi_v, 1),
+            "rsi_fast": round(rsi_fast_v, 1),
+            "rsi_norm": round(rsi_norm_v, 2),
+            "ibs": round(ibs_v, 2),
             "adx": round(adx_v, 1),
             "atr": round(atr_v, 4),
             "atr_pct": round(atr_pct_v, 2),
@@ -2228,6 +2216,8 @@ class TradingEngine:
             "_atr": atr_v,
             "_entry": ok,
             "_bbm": bbm_v,
+            "_prev_high": prev_high_v,
+            "_vol_spike": vol_spike_v,
             "_mom_1h_pct": mom_1h_pct,
             "_bb_pos_pct": bb_pos_pct,
             "_mid_upside_pct": upside_to_mid,
@@ -2245,6 +2235,7 @@ class TradingEngine:
             atr_v = e * 0.01
         rsi_v = _fin(s.get("rsi"), 50.0)
         bbm_v = _fin(s.get("_bbm"), 0.0)
+        prev_high_v = _fin(s.get("_prev_high"), 0.0)
         tick_pct = _fin(s.get("tick_pct"), 0.0)
 
         hi = max(_fin(t.get("highest_price"), e), price)
@@ -2268,6 +2259,7 @@ class TradingEngine:
         trail_stop = hi - eff_trail * atr_v
         if math.isfinite(trail_stop):
             stop = max(stop, trail_stop)
+
         opened_raw = t.get("opened_at")
         age_hours = 0.0
         if opened_raw:
@@ -2278,7 +2270,15 @@ class TradingEngine:
                 age_hours = max(0.0, (datetime.now(timezone.utc) - opened_dt).total_seconds() / 3600.0)
             except Exception:
                 age_hours = 0.0
-        stale_trade = age_hours >= self.max_hold_hours and peak_gain_pct < be_lock
+        n_candles_equiv = int(age_hours * 4.0)
+        max_n_candles = int(float(p.get("max_hold_bars", self.max_hold_hours * 4.0)))
+        stale_trade = (age_hours >= self.max_hold_hours or n_candles_equiv >= max_n_candles) and peak_gain_pct < be_lock
+        prev_high_exit = (
+            t.get("regime") in ("RANGE", "REBOUND", "BOLLINGER_DIP")
+            and prev_high_v > 0
+            and price > prev_high_v
+            and gain_pct >= max(0.25, be_lock * 0.4)
+        )
 
         with self.lock, self._conn() as c:
             c.execute("UPDATE trades SET highest_price=?, stop_price=? WHERE id=?", (hi, stop, t["id"]))
@@ -2286,6 +2286,8 @@ class TradingEngine:
             self._close(t, price, "trailing_stop" if stop > e else "stop")
         elif stale_trade:
             self._close(t, price, "stale_trade_exit")
+        elif prev_high_exit:
+            self._close(t, price, "prev_high_exit")
         elif rsi_v >= eff_rsi_exit and gain_pct >= max(be_lock, 0.80):
             self._close(t, price, "rsi_take_profit")
         elif gain_pct >= 1.85 and rsi_v >= (eff_rsi_exit - 4.0) and tick_pct <= -0.35:
