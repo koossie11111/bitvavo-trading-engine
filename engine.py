@@ -284,6 +284,7 @@ DEFAULT_PARAMS_V2 = {
     "be_trigger_pct": 1.35,
     "be_lock_pct": 0.75,
     "rsi_exit": 78.0,
+    "max_hold_bars": 72,
 }
 
 IDEA_ARCHETYPES = {
@@ -422,6 +423,7 @@ PARAM_BOUNDS_V2 = {
     "be_trigger_pct": (0.9, 3.2, float),
     "be_lock_pct": (0.6, 1.2, float),
     "rsi_exit": (66.0, 90.0, float),
+    "max_hold_bars": (24, 144, int),
 }
 
 DEFAULT_PARAMS = {
@@ -659,6 +661,92 @@ def classify_fast(adx_v, uptrend, breaker, close, ema20, rsi_v, vol, vsma, bbl, 
         ok = close <= bbl and rsi_v <= r_rsi and bool(vsma) and vol >= p["vol_mult_range"] * vsma
         return "RANGE", bool(ok)
     return "PAUSE", False
+
+
+def _regime_run_info(d15, p, breadth_pct=None):
+    """Bepaalt regime-duur (aantal opeenvolgende 15m-bars) en recente regime-overgang."""
+    if d15 is None or len(d15) < 4:
+        return 1, "STABLE"
+    t_adx, _, r_adx, _ = _thresholds(p, breadth_pct)
+    tail = d15.iloc[-33:-1] if len(d15) >= 33 else d15.iloc[:-1]
+    labels = []
+    for row in tail.itertuples():
+        adx_i = _fin(getattr(row, "adx", None), 0.0)
+        c_i = _fin(getattr(row, "close", None), 0.0)
+        e50_i = _fin(getattr(row, "ema50", None), c_i)
+        if c_i <= e50_i:
+            labels.append("PAUSE")
+        elif adx_i >= t_adx:
+            labels.append("TREND")
+        elif adx_i < r_adx:
+            labels.append("RANGE")
+        else:
+            labels.append("PAUSE")
+    if not labels:
+        return 1, "STABLE"
+    cur = labels[-1]
+    bars = 1
+    prev_reg = None
+    for lb in reversed(labels[:-1]):
+        if lb == cur:
+            bars += 1
+        else:
+            prev_reg = lb
+            break
+    transition = f"{prev_reg}->{cur}" if (prev_reg and bars <= 3) else f"{cur} ({bars}b)"
+    return bars, transition
+
+
+def estimate_setup_probability(regime, adx_v, rsi_v, rsi_norm_v, ibs_v, vol_ratio_v,
+                               uptrend, breadth_pct=None, fng_score=None, regime_bars=1):
+    """Lichte, deterministische kansinschatting (0-100%) op een winstgevende opvolging."""
+    score = 50.0
+    if uptrend:
+        score += 6.0
+    else:
+        score -= 8.0
+
+    if regime == "TREND":
+        score += min(10.0, max(-4.0, (adx_v - 22.0) * 0.65))
+        if 42.0 <= rsi_v <= 64.0:
+            score += 5.0
+        elif rsi_v > 72.0:
+            score -= 6.0
+        if 2 <= regime_bars <= 10:
+            score += 4.0
+        elif regime_bars > 18:
+            score -= 4.0
+    elif regime in ("RANGE", "REBOUND", "BOLLINGER_DIP"):
+        if rsi_v <= 34.0:
+            score += 7.0
+        if rsi_norm_v <= 0.25:
+            score += 5.0
+        if ibs_v <= 0.35:
+            score += 4.0
+        if regime_bars >= 16:
+            score -= 4.5
+
+    if vol_ratio_v >= 1.5:
+        score += 6.0
+    elif vol_ratio_v >= 1.1:
+        score += 2.5
+    elif vol_ratio_v < 0.85:
+        score -= 5.0
+
+    if breadth_pct is not None:
+        if breadth_pct >= 55.0:
+            score += 4.5
+        elif breadth_pct < 25.0:
+            score -= 5.5
+
+    if fng_score is not None:
+        fg = int(fng_score)
+        if fg <= 22 and regime in ("RANGE", "REBOUND", "BOLLINGER_DIP"):
+            score += 3.5
+        elif fg >= 80:
+            score -= 4.5
+
+    return round(max(15.0, min(88.0, score)), 1)
 
 
 # ---------------------------------------------------------------- portefeuille-simulatie
@@ -2195,6 +2283,27 @@ class TradingEngine:
         upside_to_upper = ((bbu_v - price) / price * 100.0) if price > 0 else 0.0
         expected_upside_pct = max(upside_to_upper, 1.6 if vol_ratio_v >= 1.8 else 0.8)
 
+        regime_bars, regime_transition = _regime_run_info(d15, p, breadth_pct=breadth_pct)
+        if ok and regime == "TREND" and regime_bars <= 1 and vol_ratio_v < max(1.25, float(p["vol_mult_trend"])):
+            ok = False
+            reason = f"Verse TREND-overgang ({regime_transition}) wacht op extra volume"
+        elif ok and regime in ("RANGE", "REBOUND") and regime_bars >= 16 and ibs_v > 0.45 and rsi_fast_v > 30.0:
+            ok = False
+            reason = f"Langdurige RANGE ({regime_bars}b): wacht op diepere IBS/RSI2-dip"
+
+        win_prob = estimate_setup_probability(
+            regime=regime,
+            adx_v=adx_v,
+            rsi_v=rsi_v,
+            rsi_norm_v=rsi_norm_v,
+            ibs_v=ibs_v,
+            vol_ratio_v=vol_ratio_v,
+            uptrend=up,
+            breadth_pct=breadth_pct,
+            fng_score=fng_score,
+            regime_bars=regime_bars,
+        )
+
         return {
             "price": price,
             "rsi": round(rsi_v, 1),
@@ -2209,6 +2318,9 @@ class TradingEngine:
             "ema50_4h": h4["ema50_4h"],
             "ema200_4h": h4["ema200_4h"],
             "regime": regime,
+            "regime_bars": regime_bars,
+            "regime_transition": regime_transition,
+            "win_prob": win_prob,
             "reason": reason,
             "signal": "KOOP" if ok else ("PAUSE" if regime == "PAUSE" else "WACHT"),
             "bbm": round(bbm_v, 6),
@@ -2734,6 +2846,7 @@ class TradingEngine:
                         round(cs["pnl"], 2),
                         float(coin_boost.get(mk, 0.0) or 0.0),
                         reg_bonus,
+                        round(_fin(sig.get("win_prob"), 50.0) / 20.0, 2),
                         rs_bonus,
                         _fin(sig.get("vol_ratio"), 0.0),
                     )
@@ -2855,6 +2968,11 @@ class TradingEngine:
                             s["reason"] = f"Z-score/MR-filter: {mr_reason}"
                             continue
 
+                    if sent["breadth_pct"] < 30.0 and _fin(s.get("win_prob"), 50.0) < 52.0 and float(coin_boost.get(m, 0.0) or 0.0) < 1.5:
+                        s["_entry"] = False
+                        s["signal"] = "WACHT"
+                        s["reason"] = f"Kansinschatting {s.get('win_prob', 0):.0f}% < 52% bij zwakke breedte ({sent['breadth_pct']}%)"
+                        continue
                     if s.get("regime") == "REBOUND" and (sent["breadth_pct"] < 35.0 or sent["fng_score"] <= 20):
                         if _fin(s.get("vol_ratio"), 0.0) < 1.35 or _fin(s.get("_bb_pos_pct"), 0.5) > 0.15:
                             s["_entry"] = False
@@ -3199,13 +3317,27 @@ class TradingEngine:
 
     # ------------------------------------------------------------------ Idea Factory
     @staticmethod
-    def _mutate(base, overrides, rng, intensity=0.35):
+    def _mutate(base, overrides, rng, intensity=0.42, scale=0.10, partner=None):
         c = dict(base)
         c.update(overrides)
         for k, (lo, hi, typ) in PARAM_BOUNDS_V2.items():
+            if partner and k in partner and rng.random() < 0.25:
+                c[k] = 0.5 * (float(c[k]) + float(partner[k]))
             if rng.random() < intensity:
-                c[k] = round(min(hi, max(lo, rng.gauss(float(c[k]), (hi - lo) * 0.08))), 2)
+                step = (hi - lo) * scale
+                val = min(hi, max(lo, rng.gauss(float(c[k]), step)))
+                c[k] = int(round(val)) if typ is int else round(val, 2)
         return sanitize_params({**c, "engine": V2_ENGINE})
+
+    @staticmethod
+    def _param_distance(p1, p2):
+        dist = 0.0
+        cnt = 0
+        for k, (lo, hi, _) in PARAM_BOUNDS_V2.items():
+            span = max(1e-6, float(hi - lo))
+            dist += abs(float(p1.get(k, lo)) - float(p2.get(k, lo))) / span
+            cnt += 1
+        return dist / max(1, cnt)
 
     def run_idea_factory(self, iterations=None, promote_best=True):
         with self.lock:
@@ -3220,7 +3352,7 @@ class TradingEngine:
             seed = int(time.time())
             rng = random.Random(seed)
 
-            results, bts, seen = [], {}, set()
+            results, bts, seen, accepted_params = [], {}, set(), []
             sent_now = self.get_sentiment_context()
             if sent_now["fng_score"] <= 25 or sent_now["range_count"] > sent_now["trend_count"]:
                 arch_keys = [
@@ -3240,11 +3372,24 @@ class TradingEngine:
                 if i < len(arch_keys):
                     candidate = sanitize_params({**base_p, **arch["overrides"], "engine": V2_ENGINE})
                 else:
-                    candidate = self._mutate(base_p, arch["overrides"], rng)
+                    # Afwisseling tussen brede exploratie (eerste helft) en fijne verfijning rond toppers (tweede helft)
+                    explore = i < (iters // 2)
+                    partner = results[rng.randrange(min(5, len(results)))]["params"] if (results and not explore) else None
+                    candidate = self._mutate(
+                        base_p,
+                        arch["overrides"],
+                        rng,
+                        intensity=0.50 if explore else 0.30,
+                        scale=0.14 if explore else 0.06,
+                        partner=partner,
+                    )
                 key = json.dumps(candidate, sort_keys=True)
                 if key in seen:
                     continue
+                if i >= len(arch_keys) and any(self._param_distance(candidate, prev) < 0.025 for prev in accepted_params[-30:]):
+                    continue
                 seen.add(key)
+                accepted_params.append(candidate)
                 bt = self.backtest_params(candidate, bundle=bundle)
                 oos, ins, rec = bt["out_of_sample"], bt["in_sample"], bt["recent_window"]
                 rid = f"IF-{len(results) + 1:03d}"
