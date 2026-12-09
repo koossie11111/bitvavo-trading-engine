@@ -3075,7 +3075,58 @@ class TradingEngine:
         if pos_folds < g["min_folds"]:
             reasons.append(f"folds: slechts {pos_folds}/{len(folds)} perioden positief (minimaal {g['min_folds']})")
         if reasons and fail_fast:
+            return finish()        
+        if g["neighbors"] > 0:
+            seed = int(hashlib.sha1(json.dumps(p, sort_keys=True).encode()).hexdigest()[:8], 16)
+            rng = random.Random(seed)
+            res = [self._sim(pm, self._perturb_params(p, rng), z["t0"], z["end"])["net_pnl_pct"] for _ in range(g["neighbors"])]
+            frac = sum(1 for x in res if x > 0) / len(res)
+            med = float(np.median(res))
+            out["neighbors"] = {"n": len(res), "positive_frac": round(frac, 2), "median_pnl_pct": round(med, 2)}
+            if frac < g["neighbor_min_frac"] or med < 0:
+                reasons.append(f"parameter-buren: {frac:.0%} winstgevend, mediaan {med:+.2f}% (fragiele parameters)")
+            if reasons and fail_fast:
+                return finish()
+
+        if len(pnls) >= 10:
+            arr = np.asarray(pnls, dtype=float)
+            rng_np = np.random.default_rng(12345)
+            idx = rng_np.integers(0, len(arr), size=(1000, len(arr)))
+            ci = float(np.percentile(arr[idx].mean(axis=1), g["bootstrap_pctl"]))
+            out["bootstrap"] = {"pctl": g["bootstrap_pctl"], "mean_eur_per_trade_low": round(_fin(ci), 4), "n": len(arr)}
+            if g["require_bootstrap"] and ci <= 0:
+                reasons.append(f"bootstrap: p{g['bootstrap_pctl']:.0f} van gemiddelde trade {ci:+.4f} EUR is niet > 0 (edge niet aantoonbaar)")
+        else:
+            out["bootstrap"] = {"pctl": g["bootstrap_pctl"], "mean_eur_per_trade_low": None, "n": len(pnls)}
+        if reasons and fail_fast:
             return finish()
+
+        # Centrale poort: pas verder naar de hold-out als alle voorliggende checks geen afwijkingen gaven
+        if reasons:
+            return finish()
+
+        # Pas als alle voorliggende checks slagen: holdout_looks ophogen en hold-out simuleren
+        prev_looks = int(float(self._get("holdout_looks", "0") or 0))
+        looks = prev_looks + 1
+        self._set("holdout_looks", looks)
+        out["holdout_looks"] = looks
+
+        ho = self._sim(pm, p, z["hs"], z["end"])
+        out["holdout"] = ho
+        if ho["trades"] < g["min_holdout_trades"]:
+            reasons.append(f"hold-out: te weinig trades ({ho['trades']} < {g['min_holdout_trades']})")
+        if ho["net_pnl_pct"] <= 0:
+            reasons.append(f"hold-out: geen winst ({ho['net_pnl_pct']:+.2f}%)")
+        if ho.get("profit_factor") is not None and ho["profit_factor"] < g["min_pf"]:
+            reasons.append(f"hold-out: profit factor {ho['profit_factor']} < {g['min_pf']}")
+        if ho["max_dd_pct"] <= -g["max_dd"]:
+            reasons.append(f"hold-out: drawdown {ho['max_dd_pct']}%")
+        if reasons and fail_fast:
+            return finish()
+
+        return finish()
+
+            
 
     
     def get_validation_state(self):
