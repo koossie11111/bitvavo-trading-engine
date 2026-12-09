@@ -365,7 +365,9 @@ TOURNAMENT_BOTS = {
             "atr_trail": 1.9,
             "be_trigger_pct": 1.25,
             },
-        },
+            },
+}
+
 def add_v2_indicators(df):
 
     df = df.copy()
