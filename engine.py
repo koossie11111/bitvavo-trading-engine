@@ -3077,8 +3077,7 @@ class TradingEngine:
         if reasons and fail_fast:
             return finish()
 
-        oke, grrag ook gelijk aangeven welke regels er vervangen moeten worden
-
+    
     def get_validation_state(self):
         return {
             "holdout_start_ts": int(float(self._get("holdout_start_ts", "0") or 0)),
