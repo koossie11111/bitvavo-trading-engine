@@ -1402,6 +1402,7 @@ class TradingEngine:
 
         return {
             "spheres": sphere_summary,
+            "active_6h_total": len(active_rows),
             "items": recent_rows,
             "active_by_sphere": active_by_sphere,
             "coin_boost": coin_boost,
@@ -1851,9 +1852,17 @@ class TradingEngine:
 
     def get_tournament_standings(self):
         try:
+            rows = json.loads(self._get("tournament_standings", "[]") or "[]")
+            if rows:
+                return rows
+        except Exception:
+            rows = []
+        try:
+            with self.lock, self._conn() as c:
+                self._init_tournament_state_locked(c)
             return json.loads(self._get("tournament_standings", "[]") or "[]")
         except Exception:
-            return []
+            return rows or []
 
     # ------------------------------------------------------------------ orders / administratie
     @staticmethod
@@ -3472,12 +3481,16 @@ class TradingEngine:
             raw = json.loads(self._get("idea_factory_state", "{}") or "{}")
         except Exception:
             raw = {}
+        top_5 = raw.get("top_5", []) or []
+        best_cand = raw.get("best_candidate") or (top_5[0] if top_5 else None)
         return {
+            "running": bool(getattr(self, "_factory_running", False)),
             "last_run": raw.get("last_run"),
             "run_count": raw.get("run_count", 0),
             "total_tested": raw.get("total_tested", 0),
             "archetypes": [v["label"] for v in IDEA_ARCHETYPES.values()],
-            "top_5": raw.get("top_5", []),
+            "best_candidate": best_cand,
+            "top_5": top_5,
             "promoted_version": raw.get("promoted_version"),
             "promoted_versions": raw.get("promoted_versions", []),
         }
