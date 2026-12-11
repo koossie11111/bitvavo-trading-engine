@@ -2905,10 +2905,19 @@ class TradingEngine:
                         s["_entry"] = False
                         s["signal"] = "WACHT"
                         s["reason"] = block
+                max_buys_per_scan = 3
+                buys_this_scan = 0
 
                 for m, s in sorted(signals.items(), key=_entry_rank, reverse=True):
                     if open_count >= self.max_positions:
+                    if buys_this_scan >= max_buys_per_scan:
                         break
+                    if sent["fng_score"] <= 20 and _fin(s.get("win_prob"), 50.0) < 55.0 and float(coin_boost.get(m, 0.0) or 0.0) < 1.5:
+                        s["_entry"] = False
+                        s["signal"] = "WACHT"
+                        s["reason"] = f"Extreme Fear poort: win_prob {s.get('win_prob', 0):.0f}% < 55%"
+                        continue
+
                     if m in open_m or m in self.excluded or not s.get("_entry"):
                         continue
                     cs = coin_stats.get(m, {"pnl": 0.0, "stops": 0, "wins": 0})
@@ -3006,6 +3015,7 @@ class TradingEngine:
                     elif self._open(m, s["price"], s["_atr"], version, p, eq, s.get("regime"), sent=sent, news_note=news_note, size_mult=size_mult):
                         open_m.add(m)
                         open_count += 1
+                        buys_this_scan += 1
             current_open = [t["market"] for t in self.open_trades()]
             self._prune_stale_alerts_locked(current_open)
             clean_signals = {m: {k: v for k, v in s.items() if not k.startswith("_")} for m, s in signals.items()}
