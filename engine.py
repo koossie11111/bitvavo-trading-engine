@@ -1966,7 +1966,7 @@ class TradingEngine:
 
     def _should_route_to_friday_proposal(self, sent=None):
             """Laat PAPER zelfstandig kopen; routeert alleen naar F.R.I.D.A.Y.-voorstel als de limiet bijna bereikt is."""
-            if getattr(self, "mode", "paper") != "live":
+        if getattr(self, "mode", "paper") != "live":
                 open_cnt = len(self.open_trades())
                 return open_cnt >= self.max_positions
             sent = sent or self.get_sentiment_context()
@@ -1975,7 +1975,8 @@ class TradingEngine:
             open_cnt = len(self.open_trades())
             return (fng <= 20) or (breadth < 25.0) or (open_cnt >= max(1, self.max_positions - 1))
 
-
+    def _submit_friday_proposal_if_available(self, market, side="buy", regime="AUTO_SETUP", rationale="", notional_eur=None):
+                desk = getattr(self, "friday_desk", None)
 
         if desk is None or not hasattr(desk, "queue_trade_proposal"):
             return False
