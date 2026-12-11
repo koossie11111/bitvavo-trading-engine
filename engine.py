@@ -2373,8 +2373,8 @@ class TradingEngine:
         be_lock = max(_fin(p.get("be_lock_pct"), 0.75), 0.75)
         if peak_gain_pct >= be_trig:
             stop = max(stop, e * (1.0 + be_lock / 100.0))
-        if peak_gain_pct >= 2.20:
-            stop = max(stop, e * 1.0125)
+        if peak_gain_pct >= 1.25:
+            stop = max(stop, e * 1.0055)
         if peak_gain_pct >= 3.80:
             stop = max(stop, e * 1.0240)
 
