@@ -2908,7 +2908,7 @@ class TradingEngine:
                 max_buys_per_scan = 3
                 buys_this_scan = 0
 
-                                for m, s in sorted(signals.items(), key=_entry_rank, reverse=True):
+                for m, s in sorted(signals.items(), key=_entry_rank, reverse=True):
                     if open_count >= self.max_positions:
                         break
                     if buys_this_scan >= max_buys_per_scan:
