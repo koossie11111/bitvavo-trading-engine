@@ -2398,11 +2398,13 @@ class TradingEngine:
         n_candles_equiv = int(age_hours * 4.0)
         max_n_candles = int(float(p.get("max_hold_bars", self.max_hold_hours * 4.0)))
         stale_trade = (age_hours >= self.max_hold_hours or n_candles_equiv >= max_n_candles) and peak_gain_pct < be_lock
+        expected_upside_v = _fin(s.get("_expected_upside_pct"), 2.0)
         prev_high_exit = (
-            t.get("regime") in ("RANGE", "REBOUND", "BOLLINGER_DIP")
+            t.get("regime") == "RANGE"
+            and expected_upside_v < 2.0
             and prev_high_v > 0
             and price > prev_high_v
-            and gain_pct >= max(0.25, be_lock * 0.4)
+            and gain_pct >= max(0.85, be_lock)
         )
 
         with self.lock, self._conn() as c:
