@@ -1964,16 +1964,17 @@ class TradingEngine:
     def _eff_rsi_exit(p, sent):
         return min(90.0, max(66.0, _fin(p.get("rsi_exit"), 77.0) + _fin((sent or {}).get("rsi_exit_shift"), 0.0)))
 
-     def _should_route_to_friday_proposal(self, sent=None):
-        """Laat PAPER zelfstandig kopen; routeert alleen naar F.R.I.D.A.Y.-voorstel als de limiet bijna bereikt is."""
-        if getattr(self, "mode", "paper") != "live":
+    def _should_route_to_friday_proposal(self, sent=None):
+            """Laat PAPER zelfstandig kopen; routeert alleen naar F.R.I.D.A.Y.-voorstel als de limiet bijna bereikt is."""
+            if getattr(self, "mode", "paper") != "live":
+                open_cnt = len(self.open_trades())
+                return open_cnt >= self.max_positions
+            sent = sent or self.get_sentiment_context()
+            fng = int(sent.get("fng_score") or 50)
+            breadth = float(sent.get("breadth_pct") or 0.0)
             open_cnt = len(self.open_trades())
-            return open_cnt >= self.max_positions
-        sent = sent or self.get_sentiment_context()
-        fng = int(sent.get("fng_score") or 50)
-        breadth = float(sent.get("breadth_pct") or 0.0)
-        open_cnt = len(self.open_trades())
-        return (fng <= 20) or (breadth < 25.0) or (open_cnt >= max(1, self.max_positions - 1))
+            return (fng <= 20) or (breadth < 25.0) or (open_cnt >= max(1, self.max_positions - 1))
+
 
 
         if desk is None or not hasattr(desk, "queue_trade_proposal"):
