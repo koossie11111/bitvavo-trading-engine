@@ -1976,10 +1976,10 @@ class TradingEngine:
         return (fng <= 20) or (breadth < 25.0) or (open_cnt >= max(1, self.max_positions - 1))
 
     def _submit_friday_proposal_if_available(self, market, side="buy", regime="AUTO_SETUP", rationale="", notional_eur=None):
-                desk = getattr(self, "friday_desk", None)
-
+        desk = getattr(self, "friday_desk", None)
         if desk is None or not hasattr(desk, "queue_trade_proposal"):
             return False
+
         try:
             res = desk.queue_trade_proposal(
                 market=market,
