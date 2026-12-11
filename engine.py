@@ -2908,8 +2908,9 @@ class TradingEngine:
                 max_buys_per_scan = 3
                 buys_this_scan = 0
 
-                for m, s in sorted(signals.items(), key=_entry_rank, reverse=True):
+                                for m, s in sorted(signals.items(), key=_entry_rank, reverse=True):
                     if open_count >= self.max_positions:
+                        break
                     if buys_this_scan >= max_buys_per_scan:
                         break
                     if sent["fng_score"] <= 20 and _fin(s.get("win_prob"), 50.0) < 55.0 and float(coin_boost.get(m, 0.0) or 0.0) < 1.5:
