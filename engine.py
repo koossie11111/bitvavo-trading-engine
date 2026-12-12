@@ -2403,9 +2403,20 @@ class TradingEngine:
             except Exception:
                 age_hours = 0.0
         n_candles_equiv = int(age_hours * 4.0)
-        max_n_candles = int(float(p.get("max_hold_bars", self.max_hold_hours * 4.0)))
-       
-        with self.lock, self._conn() as c:
+        stale_trade = (
+            (age_hours >= self.max_hold_hours or n_candles_equiv >= max_n_candles) and peak_gain_pct < be_lock
+        ) or (
+            age_hours >= (self.max_hold_hours * 0.75) and peak_gain_pct < 0.35 and gain_pct <= -1.25
+        )
+        expected_upside_v = _fin(s.get("_expected_upside_pct"), 2.0)
+        prev_high_exit = (
+            t.get("regime") == "RANGE"
+            and expected_upside_v < 2.0
+            and prev_high_v > 0
+            and price > prev_high_v
+            and gain_pct >= max(0.85, be_lock)
+        )
+
             c.execute("UPDATE trades SET highest_price=?, stop_price=? WHERE id=?", (hi, stop, t["id"]))
         if stop > 0 and price <= stop:
             self._close(t, price, "trailing_stop" if stop > e else "stop")
