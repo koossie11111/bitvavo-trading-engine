@@ -2006,23 +2006,12 @@ class TradingEngine:
         if not self.allow_stablecoins and is_stablecoin(market):
             return "Stablecoin: geen handel"
         last_exit = self._coin_exit_times.get(market, 0.0)
-        if _HAS_QUANT_SUITE and last_exit > 0:
-            last_exit_iso = datetime.fromtimestamp(last_exit, tz=timezone.utc).isoformat()
-            cd_min = max(1.0, self.reentry_cooldown_sec / 60.0)
-            try:
-                cooled, cd_reason = is_coin_cooled_down(
-                    market,
-                    last_exit_iso,
-                    cooldown_minutes=cd_min,
-                )
-            except TypeError:
-                cooled = (time.time() - last_exit) >= self.reentry_cooldown_sec
-                cd_reason = f"{int(cd_min)}m cooldown"
+        if last_exit > 0 and self.reentry_cooldown_sec:
+            elapsed = time.time() - last_exit
+            if elapsed < self.reentry_cooldown_sec:
+                rem_min = max(1, int(math.ceil((self.reentry_cooldown_sec - elapsed) / 60.0)))
+                return f"Herinstap-rust ({rem_min}m resterend)"
 
-            if not cooled:
-                return f"Herinstap-rust ({cd_reason})"
-        elif self.reentry_cooldown_sec and (time.time() - last_exit) < self.reentry_cooldown_sec:
-            return "Herinstap-rust na recente verkoop"
         cap = self._eff_rsi_exit(p, sent) - 5.0
         if rsi_v is not None and _fin(rsi_v, 0.0) >= cap:
             return f"RSI {_fin(rsi_v, 0.0):.1f} te dicht bij verkoopgrens ({cap + 5.0:.0f})"
