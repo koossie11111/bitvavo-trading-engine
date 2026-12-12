@@ -3770,7 +3770,7 @@ class TradingEngine:
         ordered = [m for m in preferred if m in found] + [m for m in found if m not in preferred]
         return ordered[:4] or preferred[:2]
 
-        def _generate_single_ai_candidate(self, client, models, cur, seed_params, sent, news_ctx, factory_ctx, recent, focus_hint, bundle, base_bt):
+    def _generate_single_ai_candidate(self, client, models, cur, seed_params, sent, news_ctx, factory_ctx, recent, focus_hint, bundle, base_bt):
         report_data = self.build_improvement_report()["report"]
         closed_summary = report_data["closed_trades_summary"]
         action_items = report_data["actionable_improvements"]
