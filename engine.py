@@ -2416,8 +2416,9 @@ class TradingEngine:
             and price > prev_high_v
             and gain_pct >= max(0.85, be_lock)
         )
-
+        with self.lock, self._conn() as c:
             c.execute("UPDATE trades SET highest_price=?, stop_price=? WHERE id=?", (hi, stop, t["id"]))
+
         if stop > 0 and price <= stop:
             self._close(t, price, "trailing_stop" if stop > e else "stop")
         elif stale_trade:
