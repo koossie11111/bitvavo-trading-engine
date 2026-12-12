@@ -2384,8 +2384,9 @@ class TradingEngine:
         if peak_gain_pct >= 3.80:
             stop = max(stop, e * 1.0240)
 
-        trail_scale = 0.88 if peak_gain_pct >= 2.5 else 1.0
-        eff_trail = max(_fin(p.get("atr_trail"), 2.35), 2.1) * _fin(sent.get("trail_mult"), 1.0) * trail_scale
+        trail_scale = 0.92 if peak_gain_pct >= 2.5 else 1.0
+        trail_floor = 2.45 if t.get("regime") in ("RANGE", "REBOUND", "BOLLINGER_DIP") else 2.25
+        eff_trail = max(_fin(p.get("atr_trail"), 2.35), trail_floor) * _fin(sent.get("trail_mult"), 1.0) * trail_scale
         eff_rsi_exit = self._eff_rsi_exit(p, sent)
         trail_stop = hi - eff_trail * atr_v
         if math.isfinite(trail_stop):
@@ -2403,16 +2404,7 @@ class TradingEngine:
                 age_hours = 0.0
         n_candles_equiv = int(age_hours * 4.0)
         max_n_candles = int(float(p.get("max_hold_bars", self.max_hold_hours * 4.0)))
-        stale_trade = (age_hours >= self.max_hold_hours or n_candles_equiv >= max_n_candles) and peak_gain_pct < be_lock
-        expected_upside_v = _fin(s.get("_expected_upside_pct"), 2.0)
-        prev_high_exit = (
-            t.get("regime") == "RANGE"
-            and expected_upside_v < 2.0
-            and prev_high_v > 0
-            and price > prev_high_v
-            and gain_pct >= max(0.85, be_lock)
-        )
-
+       
         with self.lock, self._conn() as c:
             c.execute("UPDATE trades SET highest_price=?, stop_price=? WHERE id=?", (hi, stop, t["id"]))
         if stop > 0 and price <= stop:
