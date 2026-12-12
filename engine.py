@@ -3770,19 +3770,27 @@ class TradingEngine:
         ordered = [m for m in preferred if m in found] + [m for m in found if m not in preferred]
         return ordered[:4] or preferred[:2]
 
-    def _generate_single_ai_candidate(self, client, models, cur, seed_params, sent, news_ctx, factory_ctx, recent, focus_hint, bundle, base_bt):
+        def _generate_single_ai_candidate(self, client, models, cur, seed_params, sent, news_ctx, factory_ctx, recent, focus_hint, bundle, base_bt):
+        report_data = self.build_improvement_report()["report"]
+        closed_summary = report_data["closed_trades_summary"]
+        action_items = report_data["actionable_improvements"]
         prompt = (
-            "You are a quantitative research agent for a multi-regime (ADX trend/range) 15-minute crypto strategy with a 4H trend filter, breakeven lock, ATR trailing stop, market sentiment and news sphere analytics. Keep engine unchanged. "
-            f"Focus instruction: {focus_hint}. "
-            f"Active params: {json.dumps(cur)}. Leader params: {json.dumps(seed_params)}. "
-            f"Sentiment: {json.dumps({'fng_score': sent['fng_score'], 'fng_label': sent['fng_label'], 'breadth_pct': sent['breadth_pct']})}. "
-            f"News spheres study: {json.dumps(news_ctx.get('spheres', []))}. "
-            f"Idea factory top: {json.dumps([{k: v for k, v in r.items() if k != 'gate'} for r in factory_ctx.get('top_5', [])[:3]])}. "
-            f"Allowed ranges: {json.dumps({k: [v[0], v[1]] for k, v in PARAM_BOUNDS_V2.items()})}. "
-            f"Live improvement telemetry: {json.dumps(self.build_improvement_report()['report']['closed_trades_summary'])}. "
-            f"Catalyst role learning telemetry: {json.dumps(self.funnel_tracker.snapshot() if self.funnel_tracker else {})}. "
-            f"Recent trades: {json.dumps(recent)}. "
-            'Reply with JSON only: {"params": {...all keys...}, "rationale": "korte Nederlandse uitleg"}.'
+            "You are a multi-lens quantitative & risk research agent (inspired by TradingAgents: Risk Analyst + Quant Researcher) "
+            "for a multi-regime (ADX trend/range) 15-minute crypto strategy with a 4H trend filter, breakeven lock, ATR trailing stop, "
+            "market sentiment and news sphere analytics. Keep engine unchanged.\n"
+            "Step 1 (Risk Diagnosis): Identify what causes losses right now (e.g., hard stops vs trailing stops, weak regimes, choppy range entries) "
+            "and what early filter or stop/exit adjustment prevents those losses while surviving 2x fee/slippage stress.\n"
+            "Step 2 (Quant Parameter Design): Propose a coherent parameter set within allowed ranges.\n"
+            f"Focus instruction: {focus_hint}.\n"
+            f"Active params (baseline): {json.dumps(cur)}. Leader params: {json.dumps(seed_params)}.\n"
+            f"Market sentiment: {json.dumps({'fng_score': sent['fng_score'], 'fng_label': sent['fng_label'], 'breadth_pct': sent['breadth_pct'], 'trend_count': sent['trend_count'], 'range_count': sent['range_count']})}.\n"
+            f"Closed trades summary: {json.dumps(closed_summary)}.\n"
+            f"Actionable improvements: {json.dumps(action_items)}.\n"
+            f"Idea factory top 3: {json.dumps([{k: v for k, v in r.items() if k != 'gate'} for r in factory_ctx.get('top_5', [])[:3]])}.\n"
+            f"Catalyst role telemetry: {json.dumps(self.funnel_tracker.snapshot() if self.funnel_tracker else {})}.\n"
+            f"Recent 15 closed trades: {json.dumps(recent)}.\n"
+            f"Allowed ranges: {json.dumps({k: [v[0], v[1]] for k, v in PARAM_BOUNDS_V2.items()})}.\n"
+            'Reply with JSON only: {"risk_diagnosis": "korte analyse van grootste verliesbron", "params": {...all keys...}, "rationale": "korte Nederlandse uitleg gekoppeld aan de cijfers"}.'
         )
         resp, used_model, last_err = None, None, None
         for model_name in models:
@@ -3811,14 +3819,31 @@ class TradingEngine:
         if bt["robust"]:
             gate = self.validate_candidate(params, bundle=bundle, fail_fast=True)
         else:
-            gate = {"passed": False, "reasons": ["zoekfase: niet robuust (validatie-trades, winst of drawdown onvoldoende)"], "validated_ts": time.time(), "validated_at": now_iso()}
+            oos = bt["out_of_sample"]
+            ins = bt["in_sample"]
+            rec = bt["recent_window"]
+            why = (
+                f"OOS {oos['net_pnl_pct']:+.2f}% ({oos['trades']}t, DD {oos['max_dd_pct']}%), "
+                f"IS DD {ins['max_dd_pct']}%, Recent {rec['net_pnl_pct']:+.2f}%"
+            )
+            gate = {
+                "passed": False,
+                "reasons": [f"zoekfase niet robuust: {why}"],
+                "validated_ts": time.time(),
+                "validated_at": now_iso(),
+            }
         status = "candidate" if gate["passed"] else "rejected"
+        diag = str(parsed.get("risk_diagnosis", "")).strip()
+        rat = str(parsed.get("rationale", "")).strip()
+        full_rationale = f"[{diag}] {rat}" if diag else rat
         version = self._insert_strategy(
             params, status, used_model, bt["score"], {"candidate": bt, "baseline": base_bt, "gate": gate},
-            str(parsed.get("rationale", ""))[:400], f"AI-{focus_hint.split(':')[0].strip()}",
+            full_rationale[:480], f"AI-{focus_hint.split(':')[0].strip()}",
         )
-        self._say(f"AI kandidaat v{version} ({used_model}) {status}: zoek-OOS {bt['out_of_sample']['net_pnl_pct']}%"
-                  + ("" if gate["passed"] else f" | {gate['reasons'][0]}"))
+        self._say(
+            f"AI kandidaat v{version} ({used_model}) {status}: zoek-OOS {bt['out_of_sample']['net_pnl_pct']:+.2f}%"
+            + ("" if gate["passed"] else f" | {gate['reasons'][0]}")
+        )
         return {"version": version, "status": status, "candidate": bt, "baseline": base_bt, "gate": {"passed": gate["passed"], "reasons": gate["reasons"][:4]}}
 
     def propose_ai_improvement(self, batch_count=None):
@@ -3852,9 +3877,9 @@ class TradingEngine:
             client = genai.Client(api_key=key)
             models = self._pick_models(client)
             hints = [
-                "Defensief in zwakke marktbreedte: strengere trend- en volume-eisen, snellere break-even",
-                "Range-dip & winstbescherming: sterkere range-dips en gecontroleerde trailing exit",
-                "Gebalanceerde trend + exit: voorkom vroege stops en houd winsten langer vast",
+                "Stop-reductie & ruisfilter: voorkom vroege harde stops met ruimere atr_stop/atr_trail en strengere volume/ADX-selectie",
+                "Extreme Fear Mean-Reversion: focus op kwalitatieve RANGE/BB-dips richting Bollinger-midden met realistische rsi_range_max en snelle break-even",
+                "Kosten-efficiënte Trend & Exit: hogere winst per winnende trade (rsi_exit / trailing) zodat 2x fees worden verslagen",
             ]
             created = []
             for idx in range(count):
@@ -3871,7 +3896,7 @@ class TradingEngine:
         except Exception as e:
             self._say(f"AI-voorstel fout: {e}")
             raise
-
+            
     # ------------------------------------------------------------------ status
     def _closed_stats(self):
         with self._conn() as c:
