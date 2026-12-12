@@ -1071,6 +1071,8 @@ class TradingEngine:
         self._last_alert_keys = {}
         self._scheduler_started = False
         self._stop_event = threading.Event()
+        self._scan_thread = None
+        self.friday_desk = None
         self.catalyst_scanner = CatalystScanner() if _HAS_CATALYST and CatalystScanner else None
         self.funnel_tracker = FunnelTracker() if _HAS_CATALYST and FunnelTracker else None
         self._init_db()
@@ -1080,8 +1082,14 @@ class TradingEngine:
             self._coin_stop_times = {}
 
     def _conn(self):
-        c = sqlite3.connect(self.db_path, timeout=30)
+        c = sqlite3.connect(self.db_path, timeout=30, check_same_thread=False)
         c.row_factory = sqlite3.Row
+        try:
+            c.execute("PRAGMA journal_mode=WAL")
+            c.execute("PRAGMA synchronous=NORMAL")
+            c.execute("PRAGMA busy_timeout=30000")
+        except sqlite3.Error:
+            pass
         return c
 
     def _init_db(self):
@@ -1138,6 +1146,14 @@ class TradingEngine:
                 )
             if not c.execute("SELECT 1 FROM state WHERE key='cash'").fetchone():
                 c.execute("INSERT INTO state VALUES('cash',?)", (str(self.start_capital),))
+            saved_cap = c.execute("SELECT value FROM state WHERE key='start_capital'").fetchone()
+            if saved_cap and saved_cap["value"] is not None:
+                try:
+                    sc_val = float(saved_cap["value"])
+                    if sc_val > 0:
+                        self.start_capital = sc_val
+                except (TypeError, ValueError):
+                    pass
             saved_sc = c.execute("SELECT value FROM state WHERE key='start_capital'").fetchone()
             if saved_sc and saved_sc["value"] is not None:
                 self.start_capital = max(self.start_capital, float(saved_sc["value"]))
@@ -1981,46 +1997,54 @@ class TradingEngine:
         return True, ""
 
     def _open(self, market, price, atr_v, version, p, equity, regime=None, sent=None, news_note="", size_mult=1.0):
+        market = str(market).upper().strip()
+        if not math.isfinite(float(price or 0.0)) or float(price) <= 0:
+            return None
         sent = sent or self.get_sentiment_context()
         ok_exec, exec_reason = self._execution_quality_ok(market, price)
         if not ok_exec:
             self._say(f"Instap {market} overgeslagen ({regime or ''}): {exec_reason}")
             return None
-        eff_mult = max(0.5, min(1.35, float(size_mult or 1.0)))
-        notional = max((equity * self.position_pct / 100) * eff_mult, self.min_order)
-        est_cost = notional * (1.0 + FEE)
-        if est_cost > self.cash() or notional < self.min_order:
-            return None
-        qty, entry, cost = notional / price, price, est_cost
-        if self.mode == "live":
-            try:
-                res = self._client().placeOrder(market, "buy", "market", {"amountQuote": f"{notional:.2f}"})
-            except Exception as e:
-                self._say(f"Live order fout {market}: {e}")
+        with self.lock:
+            open_list = self.open_trades()
+            if len(open_list) >= self.max_positions or any(t["market"] == market for t in open_list):
                 return None
-            if not isinstance(res, dict) or "error" in res:
-                self._say(f"Live order fout {market}: {res.get('error') if isinstance(res, dict) else res}")
+            eff_mult = max(0.5, min(1.35, float(size_mult or 1.0)))
+            notional = max((equity * self.position_pct / 100.0) * eff_mult, self.min_order)
+            est_cost = notional * (1.0 + FEE)
+            cur_cash = self.cash()
+            if est_cost > cur_cash or notional < self.min_order:
                 return None
-            fi = self._fill_info(res, market)
-            if fi:
-                qty, entry, cost = fi["qty"], fi["price"], fi["spent"]
-            else:
-                self._say(f"Waarschuwing {market}: geen fill-info in orderantwoord, kosten geschat")
-        with self.lock, self._conn() as c:
-            stop_mult = _v2_initial_stop_mult(p, regime)
-            stop = entry - stop_mult * atr_v
-            take = None if is_v2(p) else entry + p["atr_take"] * atr_v
-            c.execute(
-                "INSERT INTO trades(market,side,mode,qty,entry_price,stop,stop_price,highest_price,take,status,"
-                "strategy_version,opened_at,regime,fng_score,fng_label,breadth_pct,cost_eur) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    market, "buy", self.mode, qty, entry, stop, stop, entry, take, "open",
-                    version, now_iso(), regime, sent.get("fng_score"), sent.get("fng_label"),
-                    sent.get("breadth_pct"), cost,
-                ),
-            )
-        self._set("cash", self.cash() - cost)
+            qty, entry, cost = notional / price, price, est_cost
+            if self.mode == "live":
+                try:
+                    res = self._client().placeOrder(market, "buy", "market", {"amountQuote": f"{notional:.2f}"})
+                except Exception as e:
+                    self._say(f"Live order fout {market}: {e}")
+                    return None
+                if not isinstance(res, dict) or "error" in res:
+                    self._say(f"Live order fout {market}: {res.get('error') if isinstance(res, dict) else res}")
+                    return None
+                fi = self._fill_info(res, market)
+                if fi and fi["qty"] > 0 and fi["price"] > 0:
+                    qty, entry, cost = fi["qty"], fi["price"], fi["spent"]
+                else:
+                    self._say(f"Waarschuwing {market}: geen geldige fill-info in orderantwoord, kosten geschat")
+            with self._conn() as c:
+                stop_mult = _v2_initial_stop_mult(p, regime)
+                stop = entry - stop_mult * atr_v
+                take = None if is_v2(p) else entry + p["atr_take"] * atr_v
+                c.execute(
+                    "INSERT INTO trades(market,side,mode,qty,entry_price,stop,stop_price,highest_price,take,status,"
+                    "strategy_version,opened_at,regime,fng_score,fng_label,breadth_pct,cost_eur) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        market, "buy", self.mode, qty, entry, stop, stop, entry, take, "open",
+                        version, now_iso(), regime, sent.get("fng_score"), sent.get("fng_label"),
+                        sent.get("breadth_pct"), cost,
+                    ),
+                )
+                c.execute("INSERT OR REPLACE INTO state VALUES('cash',?)", (str(round(max(0.0, cur_cash - cost), 8)),))
         extra = f" · {news_note}" if news_note else ""
         msg = (
             f"KOOP {market} @ {entry:.4f} (€{notional:.2f}) {regime or ''} "
@@ -2033,6 +2057,11 @@ class TradingEngine:
     @staticmethod
     def _eff_rsi_exit(p, sent):
         return min(90.0, max(66.0, _fin(p.get("rsi_exit"), 77.0) + _fin((sent or {}).get("rsi_exit_shift"), 0.0)))
+
+    def attach_friday_desk(self, desk):
+        """Koppelt een FridayDesk-instantie bidirectioneel aan de engine."""
+        self.friday_desk = desk
+        return desk
 
     def _should_route_to_friday_proposal(self, sent=None):
         """Laat PAPER zelfstandig kopen; routeert alleen naar F.R.I.D.A.Y.-voorstel als de limiet bijna bereikt is."""
@@ -2088,52 +2117,58 @@ class TradingEngine:
         return ""
 
     def _close(self, t, price, reason):
-        qty = float(t["qty"])
-        exit_px = price
-        proceeds = qty * price * (1.0 - FEE)
-        if t["mode"] == "live":
-            base = t["market"].split("-")[0]
-            amount = qty
-            try:
-                bal = self._client().balance({"symbol": base})
-                if isinstance(bal, list) and bal:
-                    avail = float(bal[0].get("available", 0) or 0)
-                    if avail < amount:
-                        amount = avail
-            except Exception:
-                pass
-            if amount <= 0:
-                self._say(f"Live verkoop {t['market']} overgeslagen: geen beschikbaar saldo")
-                return
-            try:
-                res = self._client().placeOrder(t["market"], "sell", "market", {"amount": f"{amount:.8f}"})
-            except Exception as e:
-                self._say(f"Live verkoop fout {t['market']}: {e}")
-                return
-            if not isinstance(res, dict) or "error" in res:
-                self._say(f"Live verkoop fout {t['market']}: {res.get('error') if isinstance(res, dict) else res}")
-                return
-            fi = self._fill_info(res, t["market"])
-            if fi:
-                exit_px, proceeds = fi["price"], fi["received"]
-            else:
-                proceeds = amount * price * (1.0 - FEE)
-        pnl = proceeds - self._trade_cost(t)
-        with self.lock, self._conn() as c:
-            c.execute(
-                "UPDATE trades SET status='closed',exit_price=?,pnl_eur=?,closed_at=?,reason=? WHERE id=?",
-                (exit_px, pnl, now_iso(), reason, t["id"]),
-            )
-        self._coin_exit_times[t["market"]] = time.time()
-        if self.funnel_tracker is not None:
-            role_tag = str(t.get("regime") or "BOLLINGER_DIP")
-            if role_tag in ("NEWS_SCOUT", "RS_TREND", "BOLLINGER_DIP"):
-                self.funnel_tracker.record_close(role_tag, pnl)
-        if reason in ("stop", "trailing_stop") and pnl < 0:
-            self._coin_stop_times[t["market"]] = time.time()
-            self._set("coin_stop_times", json.dumps(self._coin_stop_times))
-        self._set("cash", self.cash() + proceeds)
         with self.lock:
+            with self._conn() as c:
+                fresh_row = c.execute("SELECT * FROM trades WHERE id=? AND status='open'", (t["id"],)).fetchone()
+            if not fresh_row:
+                return
+            t = dict(fresh_row)
+            qty = float(t["qty"])
+            exit_px = price
+            proceeds = qty * price * (1.0 - FEE)
+            if t["mode"] == "live":
+                base = t["market"].split("-")[0]
+                amount = qty
+                try:
+                    bal = self._client().balance({"symbol": base})
+                    if isinstance(bal, list) and bal:
+                        avail = float(bal[0].get("available", 0) or 0)
+                        if avail < amount:
+                            amount = avail
+                except Exception:
+                    pass
+                if amount <= 0:
+                    self._say(f"Live verkoop {t['market']} overgeslagen: geen beschikbaar saldo")
+                    return
+                try:
+                    res = self._client().placeOrder(t["market"], "sell", "market", {"amount": f"{amount:.8f}"})
+                except Exception as e:
+                    self._say(f"Live verkoop fout {t['market']}: {e}")
+                    return
+                if not isinstance(res, dict) or "error" in res:
+                    self._say(f"Live verkoop fout {t['market']}: {res.get('error') if isinstance(res, dict) else res}")
+                    return
+                fi = self._fill_info(res, t["market"])
+                if fi and fi["price"] > 0:
+                    exit_px, proceeds = fi["price"], fi["received"]
+                else:
+                    proceeds = amount * price * (1.0 - FEE)
+            pnl = proceeds - self._trade_cost(t)
+            new_cash = round(self.cash() + proceeds, 8)
+            with self._conn() as c:
+                c.execute(
+                    "UPDATE trades SET status='closed',exit_price=?,pnl_eur=?,closed_at=?,reason=? WHERE id=? AND status='open'",
+                    (exit_px, pnl, now_iso(), reason, t["id"]),
+                )
+                c.execute("INSERT OR REPLACE INTO state VALUES('cash',?)", (str(new_cash),))
+            self._coin_exit_times[t["market"]] = time.time()
+            if self.funnel_tracker is not None:
+                role_tag = str(t.get("regime") or "BOLLINGER_DIP")
+                if role_tag in ("NEWS_SCOUT", "RS_TREND", "BOLLINGER_DIP"):
+                    self.funnel_tracker.record_close(role_tag, pnl)
+            if reason in ("stop", "trailing_stop") and pnl < 0:
+                self._coin_stop_times[t["market"]] = time.time()
+                self._set("coin_stop_times", json.dumps(self._coin_stop_times))
             self.alerts = [a for a in self.alerts if a.get("market") != t["market"]]
         msg = f"VERKOOP {t['market']} @ {exit_px:.4f} P&L €{pnl:+.2f} ({reason})"
         self._say(msg)
@@ -2442,13 +2477,20 @@ class TradingEngine:
         bars_held = int(age_hours * 4.0)
         max_n_candles = int(float(p.get("max_hold_bars", self.max_hold_hours * 4.0)))
 
+        low_px = _fin(s.get("low"), price)
+        high_px = _fin(s.get("high"), price)
+        if low_px <= 0 or low_px > price:
+            low_px = price
+        if high_px <= 0 or high_px < price:
+            high_px = price
+
         hi, stop, exit_reason, eff_rsi_exit = _v2_evaluate_position_step(
             entry=e,
             high_seen=_fin(t.get("highest_price"), e),
             stop=_fin(t.get("stop_price") or t.get("stop"), 0.0),
             price=price,
-            low_px=price,
-            high_px=price,
+            low_px=low_px,
+            high_px=high_px,
             atr_v=atr_v,
             rsi_v=rsi_v,
             bbm_v=bbm_v,
@@ -2686,22 +2728,24 @@ class TradingEngine:
     # ------------------------------------------------------------------ scheduler / scan
     def start_background_scan(self, source="manual"):
         with self.lock:
-            if self.is_scanning:
+            if self.is_scanning and self._scan_thread is not None and self._scan_thread.is_alive():
                 return False
             self.is_scanning = True
             self.scan_progress = "Starten..."
 
-        def _runner():
-            try:
-                self.scan(source=source)
-            except Exception as e:
-                self._say(f"Scan mislukt: {e}")
-            finally:
-                with self.lock:
-                    self.is_scanning = False
-                    self.scan_progress = ""
+            def _runner():
+                try:
+                    self.scan(source=source)
+                except Exception as e:
+                    self._say(f"Scan mislukt: {e}")
+                finally:
+                    with self.lock:
+                        self.is_scanning = False
+                        self.scan_progress = ""
 
-        threading.Thread(target=_runner, daemon=True).start()
+            t = threading.Thread(target=_runner, name=f"scan-{source}", daemon=True)
+            self._scan_thread = t
+            t.start()
         return True
 
     def start_scheduler(self):
@@ -2999,9 +3043,13 @@ class TradingEngine:
                         s["reason"] = f"TREND geremd bij F&G {sent['fng_score']} & {sent['range_count']}R/{sent['trend_count']}T"
                         continue
                     if sent["breadth_pct"] < 15.0 and s.get("regime") == "TREND" and float(coin_boost.get(m, 0.0) or 0.0) < 1.5 and "momentum" not in str(s.get("reason", "")).lower():
+                        s["_entry"] = False
+                        s["signal"] = "WACHT"
                         s["reason"] = "Zwakte-filter: TREND geblokkeerd bij breedte < 15%"
                         continue
                     if sent["fng_score"] >= 80 and (s.get("rsi") or 0) > (p["rsi_trend_max"] - 3):
+                        s["_entry"] = False
+                        s["signal"] = "WACHT"
                         s["reason"] = "Oververhit (F&G >= 80 & hoge RSI)"
                         continue
                     cat_role = s.get("_catalyst_role") or (
