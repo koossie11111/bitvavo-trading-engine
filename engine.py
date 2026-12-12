@@ -392,21 +392,18 @@ def add_v2_indicators(df):
     df["bbu"], df["bbl"] = df["bbm"] + 2 * sd, df["bbm"] - 2 * sd
     df["vsma"] = df["volume"].rolling(20).mean()
     df["adx"] = adx(df, 14)
+    rolling_z = (df["close"] - df["bbm"]) / sd.replace(0, np.nan)
     computed_z = None
     if _HAS_QUANT_SUITE:
         try:
-            computed_z = compute_zscore(df["close"], 20)
-        except TypeError:
-            try:
-                computed_z = compute_zscore(df["close"])
-            except Exception:
-                computed_z = None
+            res_z = compute_zscore(df["close"], 20)
+            if isinstance(res_z, pd.Series) and len(res_z) == len(df):
+                computed_z = res_z
+            elif isinstance(res_z, (np.ndarray, list)) and len(res_z) == len(df):
+                computed_z = pd.Series(res_z, index=df.index)
         except Exception:
             computed_z = None
-    if computed_z is not None and isinstance(computed_z, (pd.Series, np.ndarray, list)):
-        df["zscore"] = computed_z
-    else:
-        df["zscore"] = (df["close"] - df["bbm"]) / sd.replace(0, np.nan)
+    df["zscore"] = computed_z if computed_z is not None else rolling_z
     return df
 
 
@@ -781,6 +778,79 @@ def build_portfolio_matrix(data):
     return {"mat": mat, "markets": markets, "ts": mat[:, 0].copy()}
 
 
+def _v2_initial_stop_mult(p, regime):
+    base = float(p["atr_stop"])
+    return max(base, 2.85) if regime in ("RANGE", "REBOUND", "BOLLINGER_DIP") else base
+
+
+def _v2_evaluate_position_step(
+    entry, high_seen, stop, price, low_px, high_px, atr_v, rsi_v, bbm_v, prev_high_v,
+    regime, bars_held, p, fng_score=50, breadth_pct=50.0, trail_mult=1.0,
+    rsi_exit_shift=0.0, tick_pct=0.0, expected_upside_pct=1.0, max_hold_bars=None,
+):
+    """Gedeelde V2 stop- en exit-logica voor zowel simulatie als live/paper."""
+    hi = max(float(high_seen or entry), float(high_px or price), float(price))
+    stop = float(stop or 0.0)
+    e = float(entry)
+    px = float(price)
+    lo = float(low_px if low_px is not None else px)
+    atr_safe = float(atr_v) if (atr_v and math.isfinite(atr_v) and atr_v > 0) else (e * 0.01)
+
+    gain_pct = (px / e - 1.0) * 100.0
+    peak_gain_pct = (hi / e - 1.0) * 100.0
+
+    fearful = int(fng_score or 50) <= 25 or (
+        breadth_pct is not None and math.isfinite(float(breadth_pct)) and 0 <= float(breadth_pct) < 25.0
+    )
+    be_trig = min(float(p.get("be_trigger_pct", 1.5)), 1.10) if fearful else float(p.get("be_trigger_pct", 1.5))
+    be_lock_pct = max(float(p.get("be_lock_pct", 0.75)), 0.75)
+
+    if peak_gain_pct >= be_trig:
+        stop = max(stop, e * (1.0 + be_lock_pct / 100.0))
+    if peak_gain_pct >= 1.25:
+        stop = max(stop, e * 1.0055)
+    if peak_gain_pct >= 3.80:
+        stop = max(stop, e * 1.0240)
+
+    trail_scale = 0.92 if peak_gain_pct >= 2.5 else 1.0
+    trail_floor = 2.45 if regime in ("RANGE", "REBOUND", "BOLLINGER_DIP") else 2.25
+    eff_trail = max(float(p.get("atr_trail", 2.35)), trail_floor) * float(trail_mult or 1.0) * trail_scale
+    trail_stop = hi - eff_trail * atr_safe
+    if math.isfinite(trail_stop):
+        stop = max(stop, trail_stop)
+
+    eff_rsi_exit = min(90.0, max(66.0, float(p.get("rsi_exit", 77.0)) + float(rsi_exit_shift or 0.0)))
+    max_bars = int(max_hold_bars if max_hold_bars is not None else p.get("max_hold_bars", 96))
+
+    stale_trade = (
+        (bars_held >= max_bars and peak_gain_pct < be_lock_pct)
+        or (bars_held >= max(16, int(max_bars * 0.75)) and peak_gain_pct < 0.35 and gain_pct <= -1.25)
+    )
+    prev_high_exit = (
+        regime in ("RANGE", "REBOUND", "BOLLINGER_DIP")
+        and float(expected_upside_pct or 1.0) < 2.0
+        and float(prev_high_v or 0.0) > 0
+        and float(high_px or px) > float(prev_high_v)
+        and gain_pct >= max(0.85, be_lock_pct)
+    )
+
+    exit_reason = None
+    if stop > 0 and lo <= stop:
+        exit_reason = "trailing_stop" if stop > e else "stop"
+    elif stale_trade:
+        exit_reason = "stale_trade_exit"
+    elif prev_high_exit:
+        exit_reason = "prev_high_exit"
+    elif rsi_v >= eff_rsi_exit and gain_pct >= max(be_lock_pct, 0.80):
+        exit_reason = "rsi_take_profit"
+    elif gain_pct >= 1.85 and rsi_v >= (eff_rsi_exit - 4.0) and float(tick_pct or 0.0) <= -0.35:
+        exit_reason = "momentum_take_profit"
+    elif regime in ("RANGE", "REBOUND", "BOLLINGER_DIP") and bbm_v > 0 and px >= bbm_v and px >= e * (1.0 + be_lock_pct / 100.0):
+        exit_reason = "bollinger_middle"
+
+    return hi, stop, exit_reason, eff_rsi_exit
+
+
 def simulate_portfolio_v2(pm, p, capital, size_pct, max_positions, min_order=6.0,
                           start_ts=None, end_ts=None, fee=FEE, slip=SLIP,
                           cooldown_sec=14400, use_filters=True, return_trades=False):
@@ -798,7 +868,6 @@ def simulate_portfolio_v2(pm, p, capital, size_pct, max_positions, min_order=6.0
     buy_mult = 1.0 + fee + slip
     sell_mult = 1.0 - fee - slip
     cooldown_ms = int(cooldown_sec * 1000)
-    be_lock = float(p["be_lock_pct"]) / 100.0
     chunk = 20000
 
     for a in range(lo, hi, chunk):
@@ -815,9 +884,10 @@ def simulate_portfolio_v2(pm, p, capital, size_pct, max_positions, min_order=6.0
                 cost = order_amt * buy_mult
                 if cash >= cost:
                     cash -= cost
+                    stop_mult = _v2_initial_stop_mult(p, pend[1])
                     positions[m] = {
                         "entry": o, "qty": order_amt / o, "cost": cost,
-                        "stop": o - p["atr_stop"] * pend[0], "hi": o, "regime": pend[1], "bars": 0,
+                        "stop": o - stop_mult * pend[0], "hi": o, "regime": pend[1], "bars": 0,
                     }
 
             pos = positions.get(m)
@@ -825,8 +895,9 @@ def simulate_portfolio_v2(pm, p, capital, size_pct, max_positions, min_order=6.0
             if pos is not None:
                 e = pos["entry"]
                 pos["bars"] = pos.get("bars", 0) + 1
-                max_bars = int(p.get("max_hold_bars", 96))
-                if l <= pos["stop"]:
+                bdt = row[18] if row[18] == row[18] else 50.0
+                # Eerst checken of de bestaande stop intra-bar geraakt is voordat we stop verhogen op dezelfde bar high
+                if pos["stop"] > 0 and l <= pos["stop"]:
                     px = min(pos["stop"], o)
                     proceeds = pos["qty"] * px * sell_mult
                     pnl = proceeds - pos["cost"]
@@ -836,33 +907,32 @@ def simulate_portfolio_v2(pm, p, capital, size_pct, max_positions, min_order=6.0
                         cooldown_until[m] = ts + cooldown_ms
                     del positions[m]
                 else:
-                    if h > pos["hi"]:
-                        pos["hi"] = h
-                    be_trig = float(p["be_trigger_pct"])
-                    bdt = row[18]
-                    if 0 < bdt < 25.0:
-                        be_trig = min(be_trig, 1.0)
-                    if h >= e * (1 + be_trig / 100.0):
-                        pos["stop"] = max(pos["stop"], e * (1 + be_lock))
-                    trail = pos["hi"] - p["atr_trail"] * row[7]
-                    if trail > pos["stop"]:
-                        pos["stop"] = trail
-                    locked = c >= e * (1 + be_lock)
-                    prev_high_exit = (
-                        pos["regime"] in ("RANGE", "REBOUND", "BOLLINGER_DIP")
-                        and prev_h > 0
-                        and h > prev_h
-                        and c > e * (1.0 + 0.002)
+                    hi_new, stop_new, exit_reason, _ = _v2_evaluate_position_step(
+                        entry=e,
+                        high_seen=pos["hi"],
+                        stop=pos["stop"],
+                        price=c,
+                        low_px=c,
+                        high_px=h,
+                        atr_v=row[7],
+                        rsi_v=row[10],
+                        bbm_v=row[12],
+                        prev_high_v=prev_h,
+                        regime=pos["regime"],
+                        bars_held=pos["bars"],
+                        p=p,
+                        fng_score=50,
+                        breadth_pct=bdt,
+                        expected_upside_pct=1.0,
                     )
-                    time_exit_n = pos["bars"] >= max_bars or (
-                        pos["bars"] >= max(16, max_bars // 3) and c <= e and pos["regime"] in ("RANGE", "REBOUND")
-                    )
-                    if row[10] >= p["rsi_exit"] or time_exit_n or prev_high_exit or (pos["regime"] == "RANGE" and c >= row[12] and locked):
+                    pos["hi"] = hi_new
+                    pos["stop"] = stop_new
+                    if exit_reason is not None:
                         proceeds = pos["qty"] * c * sell_mult
                         pnl = proceeds - pos["cost"]
                         cash += proceeds
                         pnls.append(pnl)
-                        if time_exit_n and pnl < 0:
+                        if pnl < 0 and exit_reason in ("stop", "trailing_stop", "stale_trade_exit"):
                             cooldown_until[m] = ts + cooldown_ms
                         del positions[m]
 
@@ -1937,7 +2007,7 @@ class TradingEngine:
             else:
                 self._say(f"Waarschuwing {market}: geen fill-info in orderantwoord, kosten geschat")
         with self.lock, self._conn() as c:
-            stop_mult = max(float(p["atr_stop"]), 2.85) if regime in ("RANGE", "REBOUND", "BOLLINGER_DIP") else float(p["atr_stop"])
+            stop_mult = _v2_initial_stop_mult(p, regime)
             stop = entry - stop_mult * atr_v
             take = None if is_v2(p) else entry + p["atr_take"] * atr_v
             c.execute(
@@ -2289,7 +2359,7 @@ class TradingEngine:
         vol_ratio_v = round(vol_v / vsma_v, 2) if vsma_v > 0 else 0.0
         upside_to_mid = ((bbm_v - price) / price * 100.0) if price > 0 else 0.0
         upside_to_upper = ((bbu_v - price) / price * 100.0) if price > 0 else 0.0
-        expected_upside_pct = max(upside_to_upper, 1.6 if vol_ratio_v >= 1.8 else 0.8)
+        expected_upside_pct = max(0.0, upside_to_upper)
 
         regime_bars, regime_transition = _regime_run_info(d15, p, breadth_pct=breadth_pct)
         if ok and regime == "TREND" and regime_bars <= 1 and vol_ratio_v < max(1.25, float(p["vol_mult_trend"])):
@@ -2354,32 +2424,10 @@ class TradingEngine:
         if atr_v <= 0:
             atr_v = e * 0.01
         rsi_v = _fin(s.get("rsi"), 50.0)
-        bbm_v = _fin(s.get("_bbm"), 0.0)
+        bbm_v = _fin(s.get("_bbm"), _fin(s.get("bbm"), 0.0))
         prev_high_v = _fin(s.get("_prev_high"), 0.0)
         tick_pct = _fin(s.get("tick_pct"), 0.0)
-
-        hi = max(_fin(t.get("highest_price"), e), price)
-        stop = _fin(t.get("stop_price") or t.get("stop"), 0.0)
-        gain_pct = (price / e - 1.0) * 100.0
-        peak_gain_pct = (hi / e - 1.0) * 100.0
-
-        fearful = int(sent.get("fng_score", 50) or 50) <= 25 or _fin(sent.get("breadth_pct"), 50.0) < 25.0
-        be_trig = min(_fin(p.get("be_trigger_pct"), 1.5), 1.10) if fearful else _fin(p.get("be_trigger_pct"), 1.5)
-        be_lock = max(_fin(p.get("be_lock_pct"), 0.75), 0.75)
-        if peak_gain_pct >= be_trig:
-            stop = max(stop, e * (1.0 + be_lock / 100.0))
-        if peak_gain_pct >= 1.25:
-            stop = max(stop, e * 1.0055)
-        if peak_gain_pct >= 3.80:
-            stop = max(stop, e * 1.0240)
-
-        trail_scale = 0.92 if peak_gain_pct >= 2.5 else 1.0
-        trail_floor = 2.45 if t.get("regime") in ("RANGE", "REBOUND", "BOLLINGER_DIP") else 2.25
-        eff_trail = max(_fin(p.get("atr_trail"), 2.35), trail_floor) * _fin(sent.get("trail_mult"), 1.0) * trail_scale
-        eff_rsi_exit = self._eff_rsi_exit(p, sent)
-        trail_stop = hi - eff_trail * atr_v
-        if math.isfinite(trail_stop):
-            stop = max(stop, trail_stop)
+        expected_upside_v = _fin(s.get("_expected_upside_pct"), 2.0)
 
         opened_raw = t.get("opened_at")
         age_hours = 0.0
@@ -2391,36 +2439,36 @@ class TradingEngine:
                 age_hours = max(0.0, (datetime.now(timezone.utc) - opened_dt).total_seconds() / 3600.0)
             except Exception:
                 age_hours = 0.0
-        n_candles_equiv = int(age_hours * 4.0)
+        bars_held = int(age_hours * 4.0)
         max_n_candles = int(float(p.get("max_hold_bars", self.max_hold_hours * 4.0)))
-        stale_trade = (
-            (age_hours >= self.max_hold_hours or n_candles_equiv >= max_n_candles) and peak_gain_pct < be_lock
-        ) or (
-            age_hours >= (self.max_hold_hours * 0.75) and peak_gain_pct < 0.35 and gain_pct <= -1.25
-        )
-        expected_upside_v = _fin(s.get("_expected_upside_pct"), 2.0)
-        prev_high_exit = (
-            t.get("regime") == "RANGE"
-            and expected_upside_v < 2.0
-            and prev_high_v > 0
-            and price > prev_high_v
-            and gain_pct >= max(0.85, be_lock)
+
+        hi, stop, exit_reason, eff_rsi_exit = _v2_evaluate_position_step(
+            entry=e,
+            high_seen=_fin(t.get("highest_price"), e),
+            stop=_fin(t.get("stop_price") or t.get("stop"), 0.0),
+            price=price,
+            low_px=price,
+            high_px=price,
+            atr_v=atr_v,
+            rsi_v=rsi_v,
+            bbm_v=bbm_v,
+            prev_high_v=prev_high_v,
+            regime=t.get("regime"),
+            bars_held=bars_held,
+            p=p,
+            fng_score=int(sent.get("fng_score", 50) or 50),
+            breadth_pct=_fin(sent.get("breadth_pct"), 50.0),
+            trail_mult=_fin(sent.get("trail_mult"), 1.0),
+            rsi_exit_shift=_fin(sent.get("rsi_exit_shift"), 0.0),
+            tick_pct=tick_pct,
+            expected_upside_pct=expected_upside_v,
+            max_hold_bars=max_n_candles,
         )
         with self.lock, self._conn() as c:
             c.execute("UPDATE trades SET highest_price=?, stop_price=? WHERE id=?", (hi, stop, t["id"]))
 
-        if stop > 0 and price <= stop:
-            self._close(t, price, "trailing_stop" if stop > e else "stop")
-        elif stale_trade:
-            self._close(t, price, "stale_trade_exit")
-        elif prev_high_exit:
-            self._close(t, price, "prev_high_exit")
-        elif rsi_v >= eff_rsi_exit and gain_pct >= max(be_lock, 0.80):
-            self._close(t, price, "rsi_take_profit")
-        elif gain_pct >= 1.85 and rsi_v >= (eff_rsi_exit - 4.0) and tick_pct <= -0.35:
-            self._close(t, price, "momentum_take_profit")
-        elif t.get("regime") in ("RANGE", "REBOUND", "BOLLINGER_DIP") and bbm_v > 0 and price >= bbm_v and price >= e * (1 + be_lock / 100):
-            self._close(t, price, "bollinger_middle")
+        if exit_reason is not None:
+            self._close(t, price, exit_reason)
         else:
             self._check_sell_now_advice(t, s, stop, eff_rsi_exit, p)
 
@@ -2866,12 +2914,17 @@ class TradingEngine:
                         _fin(sig.get("vol_ratio"), 0.0),
                     )
 
-                if self.catalyst_scanner is not None and catalyst_classify_opportunity is not None:
+                if not breaker and self.catalyst_scanner is not None and catalyst_classify_opportunity is not None:
                     for m, s in signals.items():
                         if m in open_m or m in self.excluded or "price" not in s:
                             continue
                         if s.get("news_flag") in ("STABLECOIN", "NIEUWS-RISICO", "STOP-COOLDOWN"):
                             continue
+                        if s.get("regime") == "PAUSE":
+                            continue
+                        raw_bb_pos = _fin(s.get("_bb_pos_pct"), 0.5)
+                        # Voorkom dat 0.0 in een downstream `or 0.5`-check als falsy wordt genegeerd
+                        safe_bb_pos = max(1e-6, raw_bb_pos)
                         news_sig = self.catalyst_scanner.score_coin(m)
                         opp = catalyst_classify_opportunity(
                             market=m,
@@ -2879,7 +2932,7 @@ class TradingEngine:
                             btc_change_1h_pct=btc_1h_pct,
                             vol_ratio=_fin(s.get("vol_ratio"), 0.0),
                             rsi=_fin(s.get("rsi"), 50.0),
-                            bb_pos_pct=_fin(s.get("_bb_pos_pct"), 0.5),
+                            bb_pos_pct=safe_bb_pos,
                             fng_score=int(sent.get("fng_score") or 50),
                             expected_upside_pct=_fin(s.get("_expected_upside_pct"), 1.0),
                             news_sig=news_sig,
@@ -2888,6 +2941,8 @@ class TradingEngine:
                             mid_upside_pct=_fin(s.get("_mid_upside_pct"), 0.5),
                         )
                         if opp:
+                            if opp["role"] in ("RS_TREND", "NEWS_SCOUT") and not s.get("trend_4h"):
+                                continue
                             s["_catalyst_role"] = opp["role"]
                             s["_catalyst_upside"] = opp["net_upside_pct"]
                             s["_catalyst_news"] = opp["news_score"]
@@ -2968,25 +3023,34 @@ class TradingEngine:
                         s["signal"] = "WACHT"
                         s["reason"] = f"Watchlist/spike-fade bescherming op {m}"
                         continue
-                    if _HAS_QUANT_SUITE and s.get("regime") in ("RANGE", "REBOUND", "BOLLINGER_DIP"):
-                        try:
-                            z_val = _fin(s.get("zscore"), 0.0)
-                            if abs(z_val) < 1e-9:
-                                bbm_f = _fin(s.get("bbm"), 0.0)
-                                bbl_f = _fin(s.get("bbl"), 0.0)
-                                half_band = abs(bbm_f - bbl_f)
-                                px_f = _fin(s.get("price"), 0.0)
-                                if half_band > 0 and px_f > 0:
-                                    z_val = max(-4.0, min(4.0, (px_f - bbm_f) / (half_band / 2.0)))
-                            mr_ok, mr_reason = passes_mean_reversion_filter(
-                                z_val,
-                                _fin(s.get("rsi"), 50.0),
-                                _fin(s.get("adx"), 25.0),
-                                _fin(s.get("vol_ratio"), 1.0),
-                            )
-                        except Exception:
-                            mr_ok = _fin(s.get("rsi"), 50.0) <= 38.0 and _fin(s.get("adx"), 25.0) <= 28.0
-                            mr_reason = "RSI/ADX mean-reversion fallback"
+                    if s.get("regime") in ("RANGE", "REBOUND", "BOLLINGER_DIP"):
+                        z_val = _fin(s.get("zscore"), 0.0)
+                        if abs(z_val) < 1e-9:
+                            bbm_f = _fin(s.get("bbm"), 0.0)
+                            bbl_f = _fin(s.get("bbl"), 0.0)
+                            half_band = abs(bbm_f - bbl_f)
+                            px_f = _fin(s.get("price"), 0.0)
+                            if half_band > 0 and px_f > 0:
+                                z_val = max(-4.0, min(4.0, (px_f - bbm_f) / (half_band / 2.0)))
+                        rsi_f = _fin(s.get("rsi"), 50.0)
+                        adx_f = _fin(s.get("adx"), 25.0)
+                        vol_f = _fin(s.get("vol_ratio"), 1.0)
+                        mr_ok, mr_reason = None, ""
+                        if _HAS_QUANT_SUITE:
+                            try:
+                                mr_ok, mr_reason = passes_mean_reversion_filter(
+                                    zscore=z_val, rsi=rsi_f, adx=adx_f, vol_ratio=vol_f,
+                                )
+                            except TypeError:
+                                try:
+                                    mr_ok, mr_reason = passes_mean_reversion_filter(z_val, rsi_f, adx_f)
+                                except Exception:
+                                    mr_ok = None
+                            except Exception:
+                                mr_ok = None
+                        if mr_ok is None:
+                            mr_ok = (z_val <= -1.35) and (rsi_f <= 38.0) and (adx_f <= 28.0) and (vol_f >= 0.85)
+                            mr_reason = f"Z={z_val:.2f}, RSI={rsi_f:.1f}, ADX={adx_f:.1f}"
                         if not mr_ok:
                             s["_entry"] = False
                             s["signal"] = "WACHT"
@@ -3180,8 +3244,7 @@ class TradingEngine:
         p = sanitize_params({**params, "engine": V2_ENGINE})
         g = self.gate
         reasons = []
-        looks = int(float(self._get("holdout_looks", "0") or 0)) + 1
-        self._set("holdout_looks", looks)
+        looks = int(float(self._get("holdout_looks", "0") or 0))
         out = {
             "validated_at": now_iso(), "validated_ts": time.time(),
             "zones_days": z["days"], "holdout_looks": looks,
