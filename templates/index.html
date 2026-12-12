@@ -1268,8 +1268,13 @@
     const rep = d.improvement_report;
     const repText = typeof rep === "string"
       ? (rep || "Geen diagnose beschikbaar.")
-      : (rep && typeof rep === "object" ? JSON.stringify(rep, null, 2) : "Geen diagnose beschikbaar.");
+      : (rep && typeof rep === "object"
+        ? (typeof rep.text === "string" && rep.text.trim()
+          ? rep.text
+          : JSON.stringify(rep.report ?? rep, null, 2))
+        : "Geen diagnose beschikbaar.");
     document.getElementById("improvement-text").textContent = repText;
+
 
     const rawLogs = Array.isArray(d.log) ? d.log
       : (Array.isArray(d.logs) ? d.logs
