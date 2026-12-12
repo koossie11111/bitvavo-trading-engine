@@ -973,10 +973,27 @@
     }
   }
 
-  function copyReport() {
+  async function copyReport() {
     const txt = document.getElementById("improvement-text").textContent || "";
-    navigator.clipboard?.writeText(txt);
-    showToast("Verbeter-log gekopieerd");
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(txt);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = txt;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        if (!ok) throw new Error("Kopiëren mislukt");
+      }
+      showToast("Verbeter-log gekopieerd");
+    } catch (e) {
+      showToast("Kon niet automatisch kopiëren: selecteer de tekst in het vak", true);
+    }
   }
 
   function renderSignals() {
