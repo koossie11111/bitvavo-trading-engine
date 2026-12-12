@@ -2403,6 +2403,7 @@ class TradingEngine:
             except Exception:
                 age_hours = 0.0
         n_candles_equiv = int(age_hours * 4.0)
+        max_n_candles = int(float(p.get("max_hold_bars", self.max_hold_hours * 4.0)))
         stale_trade = (
             (age_hours >= self.max_hold_hours or n_candles_equiv >= max_n_candles) and peak_gain_pct < be_lock
         ) or (
