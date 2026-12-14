@@ -2838,15 +2838,19 @@ class TradingEngine:
                 now_ts = time.time()
                 coin_stats, regime_stats = self._closed_loop_learning_locked()
                 f1_reg = regime_stats.get("F1_TICK", {"pnl": 0.0, "trades": 0})
-                # Blokkeer F1_TICK-chasen tijdens Extreme Fear of wanneer F1_TICK aantoonbaar verliesgevend is
-                if int(sent.get("fng_score") or 50) <= 22 or (f1_reg["trades"] >= 4 and f1_reg["pnl"] <= -1.5):
+                if (
+                    int(sent.get("fng_score") or 50) <= 25
+                    or float(sent.get("breadth_pct") or 0.0) < 35.0
+                    or (f1_reg["trades"] >= 4 and f1_reg["pnl"] <= -0.5)
+                ):
                     return
-                min_tick_req = 2.15 if (f1_reg["trades"] >= 3 and f1_reg["pnl"] < -0.5) else 1.75
+                min_tick_req = 2.40 if (f1_reg["trades"] >= 2 and f1_reg["pnl"] < 0.0) else 2.00
 
                 ranked_ticks = sorted(
                     live_px.items(),
                     key=lambda kv: (
                         coin_stats.get(kv[0], {}).get("pnl", 0.0),
+                        _fin((self.last_signals.get(kv[0]) or {}).get("win_prob"), 50.0),
                         _fin((self.last_signals.get(kv[0]) or {}).get("tick_pct"), 0.0),
                     ),
                     reverse=True,
@@ -2858,16 +2862,18 @@ class TradingEngine:
                         continue
                     if (now_ts - self._coin_stop_times.get(mk, 0.0)) < self.coin_stop_cooldown_sec:
                         continue
-                    cs = coin_stats.get(mk, {"pnl": 0.0, "stops": 0})
-                    if cs["pnl"] <= -0.35 or cs["stops"] >= 2:
+                    cs = coin_stats.get(mk, {"pnl": 0.0, "stops": 0, "wins": 0})
+                    if cs["pnl"] <= -0.15 or cs.get("stops", 0) >= 1:
                         continue
                     tick_pct_chk = _fin((self.last_signals.get(mk) or {}).get("tick_pct"), 0.0)
-                    if mk in self.watch_risk_coins and (cs["pnl"] < -0.15 or tick_pct_chk >= 2.2):
+                    if mk in self.watch_risk_coins or tick_pct_chk >= 3.8:
                         continue
                     sig = self.last_signals.get(mk)
                     if not isinstance(sig, dict):
                         continue
                     if sig.get("news_flag") == "NIEUWS-RISICO" or not sig.get("trend_4h"):
+                        continue
+                    if _fin(sig.get("win_prob"), 50.0) < 55.0:
                         continue
                     ema20_ref = _fin(sig.get("ema20"), 0.0)
                     if ema20_ref > 0 and px <= ema20_ref:
@@ -2880,10 +2886,10 @@ class TradingEngine:
                     vol_r = _fin(sig.get("vol_ratio"), 0.0)
                     atr_v = _fin(sig.get("atr"), px * 0.01)
                     if (
-                        min_tick_req <= tick_pct <= 4.5
-                        and adx_v >= 20.0
-                        and 42.0 <= rsi_v <= 72.0
-                        and vol_r >= 1.35
+                        min_tick_req <= tick_pct <= 3.8
+                        and adx_v >= 22.0
+                        and 45.0 <= rsi_v <= 68.0
+                        and vol_r >= 1.50
                         and sig.get("regime") == "TREND"
                     ):
                         if self._should_route_to_friday_proposal(sent):
@@ -4302,5 +4308,6 @@ class TradingEngine:
             "log": self._recent_logs(),
             "friday_proposals": self.friday_desk.list_proposals("pending") if getattr(self, "friday_desk", None) and hasattr(self.friday_desk, "list_proposals") else [],
             "scan_log": getattr(self, "scan_log", []),
+            "reconciliation": self._reconcile_state_locked(prices),
             "engine": V2_ENGINE if is_v2(params) else "legacy",
         }
