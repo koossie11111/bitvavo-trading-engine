@@ -1,9 +1,11 @@
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 import hashlib
 import hmac
 import math
 import os
 from pathlib import Path
+import threading
 import time
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
@@ -15,6 +17,9 @@ from friday_desk import FridayDesk
 
 engine = TradingEngine()
 desk = FridayDesk(engine)
+if hasattr(engine, "attach_friday_desk"):
+    engine.attach_friday_desk(desk)
+
 TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "index.html"
 
 API_TOKEN = os.getenv("API_TOKEN", "").strip()
@@ -25,9 +30,33 @@ EXPOSE_NTFY_TOPIC = os.getenv("EXPOSE_NTFY_TOPIC", "false").strip().lower() in (
 COOKIE_NAME = "bitvavo_session"
 SESSION_TTL_SEC = 7 * 86400
 
+_DEV_FALLBACK_SECRET = os.urandom(32).hex()
+_RATE_LOCK = threading.Lock()
+_LOGIN_ATTEMPTS: dict[str, deque[float]] = defaultdict(deque)
+_MUTATE_ATTEMPTS: dict[str, deque[float]] = defaultdict(deque)
+
+
+def _client_ip(request: Request) -> str:
+    xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    if xff:
+        return xff
+    return (request.client.host if request.client else "unknown") or "unknown"
+
+
+def _hit_rate_limit(store: dict[str, deque[float]], key: str, limit: int, window_sec: float) -> bool:
+    now = time.monotonic()
+    with _RATE_LOCK:
+        q = store[key]
+        while q and (now - q[0]) > window_sec:
+            q.popleft()
+        if len(q) >= limit:
+            return True
+        q.append(now)
+        return False
+
 
 def _signing_key() -> bytes:
-    seed = SESSION_SECRET or API_TOKEN or DASHBOARD_PASSWORD or "bitvavo-dev-secret"
+    seed = SESSION_SECRET or API_TOKEN or DASHBOARD_PASSWORD or _DEV_FALLBACK_SECRET
     return hashlib.sha256(f"bitvavo-session:{seed}".encode("utf-8")).digest()
 
 
@@ -81,6 +110,9 @@ def _enforce_auth(request: Request, x_api_key: str = ""):
 
 def require_token(request: Request, x_api_key: str = Header(default="")):
     _enforce_auth(request, x_api_key=x_api_key)
+    ip = _client_ip(request)
+    if _hit_rate_limit(_MUTATE_ATTEMPTS, ip, limit=45, window_sec=60.0):
+        raise HTTPException(status_code=429, detail="Te veel verzoeken; probeer het over een minuut opnieuw")
 
 
 def require_token_reads(request: Request, x_api_key: str = Header(default="")):
@@ -182,7 +214,11 @@ def api_auth_status(request: Request, x_api_key: str = Header(default="")):
 
 
 @app.post("/api/login")
-def api_login(payload: LoginPayload, response: Response):
+def api_login(payload: LoginPayload, request: Request, response: Response):
+    ip = _client_ip(request)
+    if _hit_rate_limit(_LOGIN_ATTEMPTS, ip, limit=8, window_sec=300.0):
+        raise HTTPException(status_code=429, detail="Te veel inlogpogingen; wacht even en probeer opnieuw")
+
     pwd = (payload.password or "").strip()
     key = (payload.api_key or "").strip()
 
