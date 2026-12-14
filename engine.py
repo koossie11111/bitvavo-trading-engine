@@ -2034,7 +2034,7 @@ class TradingEngine:
         return c if c > 0 else float(t["qty"]) * float(t["entry_price"]) * (1.0 + FEE)
 
     def _volatility_size_mult(self, sig):
-        """Schaalt positiegrootte omlaag bij hoge log-return sigma / ATR% voor gelijkmatiger EUR-risico."""
+        """Schaalt positiegrootte omlaag bij hoge volatiliteit (sigma / ATR%) en hoge BTC-beta."""
         if not isinstance(sig, dict):
             return 1.0
         sigma = _fin(sig.get("sigma_pct"), 0.0)
@@ -2043,8 +2043,11 @@ class TradingEngine:
         if ref <= 0:
             return 1.0
         # Target 15m vol ~0.85%: hogere volatiliteit krijgt proportioneel kleinere positie
-        ratio = 0.85 / ref
-        return round(max(0.55, min(1.20, ratio)), 3)
+        vol_ratio = 0.85 / ref
+        beta_v = _fin(sig.get("beta_btc"), 1.15)
+        # Bij beta > 1.35 zacht omlaag schalen zodat hoog-beta coins niet overwegen
+        beta_adj = 1.0 / (1.0 + max(0.0, beta_v - 1.35) * 0.35)
+        return round(max(0.50, min(1.20, vol_ratio * beta_adj)), 3)    
 
     def _cvar_risk_mult(self, nominal_order_eur):
         """Schaalt positiegrootte omlaag op basis van gerealiseerde CVaR-95% van recente gesloten trades."""
@@ -2498,20 +2501,27 @@ class TradingEngine:
         bbl_v = _fin(c.bbl, close_v)
         bbm_v = _fin(c.bbm, close_v)
 
-        # Schat beta t.o.v. BTC over recente gesloten 15m-bars
+        # Schat beta t.o.v. BTC over minimaal 96 gesloten 15m-bars (met fallback als kortere reeks beschikbaar is)
         beta_btc = 1.0 if m == "BTC-EUR" else 1.25
-        if m != "BTC-EUR" and btc_ret is not None and len(d15) >= 26:
-            coin_ret = np.log((d15["close"] / d15["close"].shift(1)).replace(0, np.nan)).iloc[-25:-1]
-            n_common = min(len(coin_ret), len(btc_ret))
-            if n_common >= 12:
-                x = np.asarray(btc_ret.iloc[-n_common:], dtype=float)
+        if m != "BTC-EUR" and btc_ret is not None and len(d15) >= 20:
+            win_bars = min(len(d15) - 1, 100)
+            coin_ret = np.log((d15["close"] / d15["close"].shift(1)).replace(0, np.nan)).iloc[-win_bars:-1]
+            btc_slice = btc_ret.iloc[-win_bars:] if len(btc_ret) >= win_bars else btc_ret
+            n_common = min(len(coin_ret), len(btc_slice))
+            min_obs = 48 if n_common >= 60 else 12
+            if n_common >= min_obs:
+                x = np.asarray(btc_slice.iloc[-n_common:], dtype=float)
                 y = np.asarray(coin_ret.iloc[-n_common:], dtype=float)
                 mask = np.isfinite(x) & np.isfinite(y)
-                if mask.sum() >= 10:
+                if mask.sum() >= min_obs:
                     var_m = float(np.var(x[mask], ddof=1))
                     if var_m > 1e-12:
                         cov_im = float(np.cov(y[mask], x[mask], ddof=1)[0, 1])
-                        beta_btc = round(max(0.2, min(2.5, cov_im / var_m)), 2)
+                        raw_beta = cov_im / var_m
+                        # Licht krimpen richting 1.15 bij kleinere steekproef (<96 obs) voor stabiliteit
+                        shrink = min(1.0, float(mask.sum()) / 96.0)
+                        adj_beta = shrink * raw_beta + (1.0 - shrink) * 1.15
+                        beta_btc = round(max(0.2, min(2.5, adj_beta)), 2)
 
         breaker = btc_breaker or (
             f"ATR% {atr_pct_v:.2f} > 2.5x gemiddelde"
