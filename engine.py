@@ -2121,7 +2121,8 @@ class TradingEngine:
             cvar_mult, _ = (1.0, None) if regime == "MANUAL" else self._cvar_risk_mult(base_notional)
             eff_mult = max(0.45, min(1.35, float(size_mult or 1.0) * vol_mult * cvar_mult))
             notional = max(base_notional * eff_mult, self.min_order)
-
+            est_cost = notional * (1.0 + FEE)
+           
             cur_cash = self.cash()
             if est_cost > cur_cash or notional < self.min_order:
                 return None
