@@ -1,9 +1,9 @@
 """Bitvavo trading engine v3.
 
 Multi-regime strategie, RSS-invloedssferen, 5-bot toernooi, Idea Factory en AI-voorstellen,
-nu met: validatiepoort (hold-out, walk-forward folds, kostenstress, parameter-buren, bootstrap),
+nu met: validatiepoort (hold-out, walk-forward folds, kostenstress, parameter-buren, bootstrap & CVaR-95%),
 snelle numpy-portefeuillesimulatie met breadth-filter, champion/challenger-beveiliging bij
-strategiewissels, afwijkingsmonitor en echte fill-administratie voor live orders.
+strategiewissels, volatiliteits- & beta-risicobeheer, afwijkingsmonitor en atomaire SQLite-administratie.
 """
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
 from datetime import datetime, timedelta, timezone
@@ -21,7 +21,11 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    def load_dotenv(*_a, **_kw):
+        return False
 import numpy as np
 import pandas as pd
 
@@ -365,12 +369,12 @@ TOURNAMENT_BOTS = {
             "atr_stop": 2.2,
             "atr_trail": 1.9,
             "be_trigger_pct": 1.25,
-            },
-            },
+        },
+    },
 }
 
-def add_v2_indicators(df):
 
+def add_v2_indicators(df):
     df = df.copy()
     df["ema20"] = ema(df["close"], 20)
     df["ema50"] = ema(df["close"], 50)
@@ -386,6 +390,9 @@ def add_v2_indicators(df):
     df["atr"] = atr(df, 14)
     df["atr_pct"] = df["atr"] / df["close"] * 100
     df["atr_avg"] = df["atr_pct"].rolling(20).mean()
+    # Kwantitatieve log-return volatiliteit (sigma over 20 bars, in %)
+    log_ret = np.log((df["close"] / df["close"].shift(1)).replace(0, np.nan))
+    df["sigma_pct"] = log_ret.rolling(20).std(ddof=1) * 100.0
     df["vol_spike"] = (df["atr_pct"] > 1.6 * df["atr_avg"]) & (df["close"] > df["open"])
     df["bbm"] = df["close"].rolling(20).mean()
     sd = df["close"].rolling(20).std(ddof=0)
@@ -532,6 +539,18 @@ def is_v2(p):
     return p.get("engine") == V2_ENGINE
 
 
+def compute_cvar(pnls, alpha=0.05):
+    """Conditional Value at Risk (Expected Shortfall): gemiddelde PnL in de slechtste alpha-staart."""
+    arr = np.asarray([float(x) for x in (pnls or []) if math.isfinite(float(x))], dtype=float)
+    if arr.size == 0:
+        return None
+    q = float(np.quantile(arr, alpha))
+    tail = arr[arr <= q]
+    if tail.size == 0:
+        return round(q, 4)
+    return round(float(tail.mean()), 4)
+
+
 # ---------------------------------------------------------------- nieuws-classificatie
 def _token_variants(tok):
     v = {tok}
@@ -611,7 +630,7 @@ def classify(adx_v, uptrend, breaker, close, ema20, rsi_v, vol, vsma, bbl, p, br
     if strong_mom and rsi_v <= 84.0:
         return "TREND", f"Sterk actueel momentum ({mom_pct:+.1f}%)", True
 
-    # Smart Rebound setup: stricter oversold confirmation right at/below lower Bollinger + volume surge
+    # Smart Rebound setup: oversold confirmation right at/below lower Bollinger + volume surge
     px_now = float(live_price) if (live_price is not None and live_price > 0) else float(close)
     weak_mkt = breadth_pct is not None and float(breadth_pct) < 35.0
     bouncing = px_now > close and close <= (bbl * (1.001 if weak_mkt else 1.004))
@@ -891,12 +910,11 @@ def simulate_portfolio_v2(pm, p, capital, size_pct, max_positions, min_order=6.0
                     }
 
             pos = positions.get(m)
-            prev_h = row[19] if len(row) > 20 else h
+            prev_h = row[19] if len(row) >= _MK else h
             if pos is not None:
                 e = pos["entry"]
                 pos["bars"] = pos.get("bars", 0) + 1
                 bdt = row[18] if row[18] == row[18] else 50.0
-                # Eerst checken of de bestaande stop intra-bar geraakt is voordat we stop verhogen op dezelfde bar high
                 if pos["stop"] > 0 and l <= pos["stop"]:
                     px = min(pos["stop"], o)
                     proceeds = pos["qty"] * px * sell_mult
@@ -976,6 +994,7 @@ def simulate_portfolio_v2(pm, p, capital, size_pct, max_positions, min_order=6.0
         "profit_factor": round(gw / gl, 2) if gl > 0 else None,
         "net_pnl_eur": round(_fin(tot), 2),
         "net_pnl_pct": round(_fin(tot / capital * 100), 2) if capital else 0.0,
+        "cvar_95_eur": compute_cvar(pnls, alpha=0.05),
         "open_at_end": open_at_end,
     }
     if return_trades:
@@ -1030,6 +1049,7 @@ class TradingEngine:
         self.max_spread_pct = max(0.1, float(os.getenv("MAX_SPREAD_PCT", str(MAX_SPREAD_PCT))))
         self.min_tick_price = max(0.0, float(os.getenv("MIN_TICK_PRICE_EUR", str(MIN_TICK_PRICE_EUR))))
         self.watch_risk_coins = set(_csv("WATCH_RISK_COINS", ",".join(sorted(WATCH_RISK_COINS))))
+        self.max_portfolio_beta = max(3.0, float(os.getenv("MAX_PORTFOLIO_BETA", "12.0")))
 
         self.gate = {
             "min_trades": int(os.getenv("GATE_MIN_TRADES", "30")),
@@ -1091,6 +1111,24 @@ class TradingEngine:
         except sqlite3.Error:
             pass
         return c
+
+    def _exec_write(self, fn):
+        """Voert een schrijffunctie `fn(conn)` atomair uit onder `self.lock` met `BEGIN IMMEDIATE`."""
+        with self.lock:
+            c = self._conn()
+            try:
+                c.execute("BEGIN IMMEDIATE")
+                res = fn(c)
+                c.commit()
+                return res
+            except Exception:
+                try:
+                    c.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                c.close()
 
     def _init_db(self):
         with self.lock, self._conn() as c:
@@ -1211,8 +1249,7 @@ class TradingEngine:
         return r["value"] if r else default
 
     def _set(self, key, value):
-        with self.lock, self._conn() as c:
-            c.execute("INSERT OR REPLACE INTO state VALUES(?,?)", (key, str(value)))
+        self._exec_write(lambda c: c.execute("INSERT OR REPLACE INTO state VALUES(?,?)", (key, str(value))))
 
     def _recent_logs(self, n=35):
         with self._conn() as c:
@@ -1273,8 +1310,9 @@ class TradingEngine:
     def _say(self, msg):
         line = f"{now_iso()} {msg}"
         print(f"[engine] {line}", flush=True)
-        self.log.append(line)
-        self.log = self.log[-60:]
+        with self.lock:
+            self.log.append(line)
+            self.log = self.log[-60:]
         try:
             with self.lock, self._conn() as c:
                 c.execute("INSERT INTO logs(ts,msg) VALUES(?,?)", (now_iso(), msg))
@@ -1522,7 +1560,8 @@ class TradingEngine:
                 if not fng:
                     fng = {"score": 50, "label": "Neutral", "delta": 0}
 
-        valid = [s for s in self.last_signals.values() if isinstance(s, dict) and "price" in s]
+        with self.lock:
+            valid = [s for s in self.last_signals.values() if isinstance(s, dict) and "price" in s]
         total = len(valid)
         uptrend_cnt = sum(1 for s in valid if s.get("trend_4h"))
         trend_cnt = sum(1 for s in valid if s.get("regime") == "TREND")
@@ -1745,8 +1784,10 @@ class TradingEngine:
         amt = round(_fin(amount, 0.0), 2)
         if amt <= 0:
             raise ValueError("Bijstortbedrag moet groter zijn dan 0.")
-        with self.lock, self._conn() as c:
-            cur_cash = float(self._get("cash", self.start_capital))
+
+        def _commit_deposit(c):
+            cur_row = c.execute("SELECT value FROM state WHERE key='cash'").fetchone()
+            cur_cash = float(cur_row["value"]) if cur_row and cur_row["value"] is not None else float(self.start_capital)
             new_cash = round(cur_cash + amt, 2)
             self.start_capital = round(float(self.start_capital) + amt, 2)
             c.execute("INSERT OR REPLACE INTO state VALUES('cash',?)", (str(new_cash),))
@@ -1764,6 +1805,9 @@ class TradingEngine:
                         b["cash"] = round(float(b.get("cash", 0.0)) + per_bot, 4)
                         b["day_equity"] = round(float(b.get("day_equity", 0.0)) + per_bot, 4)
                     c.execute("INSERT OR REPLACE INTO state VALUES('tournament_bots',?)", (json.dumps(bots),))
+            return new_cash
+
+        new_cash = self._exec_write(_commit_deposit)
         self._say(f"Bijstorting verwerkt: +€{amt:.2f} ({note}) -> nieuw cash-saldo €{new_cash:.2f}")
         return {
             "ok": True,
@@ -1978,6 +2022,28 @@ class TradingEngine:
         c = float(t.get("cost_eur") or 0.0)
         return c if c > 0 else float(t["qty"]) * float(t["entry_price"]) * (1.0 + FEE)
 
+    def _volatility_size_mult(self, sig):
+        """Schaalt positiegrootte omlaag bij hoge log-return sigma / ATR% voor gelijkmatiger EUR-risico."""
+        if not isinstance(sig, dict):
+            return 1.0
+        sigma = _fin(sig.get("sigma_pct"), 0.0)
+        atr_pct = _fin(sig.get("atr_pct"), 0.0)
+        ref = sigma if sigma > 0 else atr_pct
+        if ref <= 0:
+            return 1.0
+        # Target 15m vol ~0.85%: hogere volatiliteit krijgt proportioneel kleinere positie
+        ratio = 0.85 / ref
+        return round(max(0.55, min(1.20, ratio)), 3)
+
+    def _portfolio_beta_headroom(self, open_list, candidate_beta=1.2):
+        """Bewakt totale BTC-beta-blootstelling van open posities zodat altcoins niet allemaal tegelijk de BTC-klap vangen."""
+        tot_beta = 0.0
+        for t in open_list:
+            sig = self.last_signals.get(t["market"]) or {}
+            b_val = _fin(sig.get("beta_btc"), 1.0 if t["market"] == "BTC-EUR" else 1.25)
+            tot_beta += max(0.3, min(2.5, b_val))
+        return (tot_beta + max(0.3, min(2.5, float(candidate_beta or 1.2)))) <= self.max_portfolio_beta
+
     def _execution_quality_ok(self, market, price):
         if price <= 0 or (self.min_tick_price > 0 and price < self.min_tick_price and market not in self.default_markets):
             return False, f"Koers €{price:.8f} onder tick-drempel"
@@ -2009,7 +2075,13 @@ class TradingEngine:
             open_list = self.open_trades()
             if len(open_list) >= self.max_positions or any(t["market"] == market for t in open_list):
                 return None
-            eff_mult = max(0.5, min(1.35, float(size_mult or 1.0)))
+            sig = self.last_signals.get(market) or {}
+            cand_beta = _fin(sig.get("beta_btc"), 1.0 if market == "BTC-EUR" else 1.25)
+            if regime != "MANUAL" and not self._portfolio_beta_headroom(open_list, cand_beta):
+                self._say(f"Instap {market} overgeslagen ({regime or ''}): portefeuille-beta plafond ({self.max_portfolio_beta:.1f}) bereikt")
+                return None
+            vol_mult = self._volatility_size_mult(sig)
+            eff_mult = max(0.5, min(1.35, float(size_mult or 1.0) * vol_mult))
             notional = max((equity * self.position_pct / 100.0) * eff_mult, self.min_order)
             est_cost = notional * (1.0 + FEE)
             cur_cash = self.cash()
@@ -2030,10 +2102,16 @@ class TradingEngine:
                     qty, entry, cost = fi["qty"], fi["price"], fi["spent"]
                 else:
                     self._say(f"Waarschuwing {market}: geen geldige fill-info in orderantwoord, kosten geschat")
-            with self._conn() as c:
-                stop_mult = _v2_initial_stop_mult(p, regime)
-                stop = entry - stop_mult * atr_v
-                take = None if is_v2(p) else entry + p["atr_take"] * atr_v
+
+            stop_mult = _v2_initial_stop_mult(p, regime)
+            stop = entry - stop_mult * atr_v
+            take = None if is_v2(p) else entry + p["atr_take"] * atr_v
+
+            def _commit_open(c):
+                cur_row = c.execute("SELECT value FROM state WHERE key='cash'").fetchone()
+                db_cash = float(cur_row["value"]) if cur_row and cur_row["value"] is not None else float(self.start_capital)
+                if cost > db_cash:
+                    return False
                 c.execute(
                     "INSERT INTO trades(market,side,mode,qty,entry_price,stop,stop_price,highest_price,take,status,"
                     "strategy_version,opened_at,regime,fng_score,fng_label,breadth_pct,cost_eur) "
@@ -2044,7 +2122,12 @@ class TradingEngine:
                         sent.get("breadth_pct"), cost,
                     ),
                 )
-                c.execute("INSERT OR REPLACE INTO state VALUES('cash',?)", (str(round(max(0.0, cur_cash - cost), 8)),))
+                c.execute("INSERT OR REPLACE INTO state VALUES('cash',?)", (str(round(max(0.0, db_cash - cost), 8)),))
+                return True
+
+            if not self._exec_write(_commit_open):
+                return None
+
         extra = f" · {news_note}" if news_note else ""
         msg = (
             f"KOOP {market} @ {entry:.4f} (€{notional:.2f}) {regime or ''} "
@@ -2154,13 +2237,22 @@ class TradingEngine:
                 else:
                     proceeds = amount * price * (1.0 - FEE)
             pnl = proceeds - self._trade_cost(t)
-            new_cash = round(self.cash() + proceeds, 8)
-            with self._conn() as c:
-                c.execute(
+
+            def _commit_close(c):
+                cur_row = c.execute("SELECT value FROM state WHERE key='cash'").fetchone()
+                cur_cash = float(cur_row["value"]) if cur_row and cur_row["value"] is not None else float(self.start_capital)
+                new_cash = round(cur_cash + proceeds, 8)
+                upd = c.execute(
                     "UPDATE trades SET status='closed',exit_price=?,pnl_eur=?,closed_at=?,reason=? WHERE id=? AND status='open'",
                     (exit_px, pnl, now_iso(), reason, t["id"]),
                 )
-                c.execute("INSERT OR REPLACE INTO state VALUES('cash',?)", (str(new_cash),))
+                if upd.rowcount == 1:
+                    c.execute("INSERT OR REPLACE INTO state VALUES('cash',?)", (str(new_cash),))
+                return upd.rowcount == 1
+
+            if not self._exec_write(_commit_close):
+                return
+
             self._coin_exit_times[t["market"]] = time.time()
             if self.funnel_tracker is not None:
                 role_tag = str(t.get("regime") or "BOLLINGER_DIP")
@@ -2333,18 +2425,21 @@ class TradingEngine:
             "_bear": bool(ema_f < ema_s),
         }
 
-    def _btc_breaker(self):
-        df = self.candles("BTC-EUR", 10, "15m")
+    def _btc_context(self):
+        df = self.candles("BTC-EUR", 40, "15m")
         if len(df) < 6:
-            return ""
+            return "", None
         c_now = _fin(df["close"].iloc[-2], 0.0)
         c_prev = _fin(df["close"].iloc[-6], 0.0)
-        if c_now <= 0 or c_prev <= 0:
-            return ""
-        drop = (c_now / c_prev - 1) * 100
-        return f"BTC {drop:.1f}% in 1 uur" if drop < -1.5 else ""
+        breaker = ""
+        if c_now > 0 and c_prev > 0:
+            drop = (c_now / c_prev - 1) * 100
+            if drop < -1.5:
+                breaker = f"BTC {drop:.1f}% in 1 uur"
+        btc_ret = np.log((df["close"] / df["close"].shift(1)).replace(0, np.nan)).iloc[-25:-1]
+        return breaker, btc_ret
 
-    def _analyze_v2(self, m, p, btc_breaker, breadth_pct=None, fng_score=None):
+    def _analyze_v2(self, m, p, btc_breaker, breadth_pct=None, fng_score=None, btc_ret=None):
         d15 = add_v2_indicators(self.candles(m, 100, "15m"))
         if len(d15) < 2:
             raise ValueError(f"Te weinig 15m-candles voor {m}")
@@ -2362,10 +2457,26 @@ class TradingEngine:
             atr_v = price * 0.01
         atr_pct_v = _fin(c.atr_pct, 0.0)
         atr_avg_v = _fin(c.atr_avg, 0.0)
+        sigma_pct_v = _fin(getattr(c, "sigma_pct", None), atr_pct_v)
         vol_v = _fin(c.volume, 0.0)
         vsma_v = _fin(c.vsma, 0.0)
         bbl_v = _fin(c.bbl, close_v)
         bbm_v = _fin(c.bbm, close_v)
+
+        # Schat beta t.o.v. BTC over recente gesloten 15m-bars
+        beta_btc = 1.0 if m == "BTC-EUR" else 1.25
+        if m != "BTC-EUR" and btc_ret is not None and len(d15) >= 26:
+            coin_ret = np.log((d15["close"] / d15["close"].shift(1)).replace(0, np.nan)).iloc[-25:-1]
+            n_common = min(len(coin_ret), len(btc_ret))
+            if n_common >= 12:
+                x = np.asarray(btc_ret.iloc[-n_common:], dtype=float)
+                y = np.asarray(coin_ret.iloc[-n_common:], dtype=float)
+                mask = np.isfinite(x) & np.isfinite(y)
+                if mask.sum() >= 10:
+                    var_m = float(np.var(x[mask], ddof=1))
+                    if var_m > 1e-12:
+                        cov_im = float(np.cov(y[mask], x[mask], ddof=1)[0, 1])
+                        beta_btc = round(max(0.2, min(2.5, cov_im / var_m)), 2)
 
         breaker = btc_breaker or (
             f"ATR% {atr_pct_v:.2f} > 2.5x gemiddelde"
@@ -2419,6 +2530,7 @@ class TradingEngine:
 
         return {
             "price": price,
+            "ema20": round(ema20_v, 6),
             "rsi": round(rsi_v, 1),
             "rsi_fast": round(rsi_fast_v, 1),
             "rsi_norm": round(rsi_norm_v, 2),
@@ -2426,6 +2538,8 @@ class TradingEngine:
             "adx": round(adx_v, 1),
             "atr": round(atr_v, 4),
             "atr_pct": round(atr_pct_v, 2),
+            "sigma_pct": round(sigma_pct_v, 2),
+            "beta_btc": beta_btc,
             "vol_ratio": vol_ratio_v if vsma_v > 0 else None,
             "trend_4h": up,
             "ema50_4h": h4["ema50_4h"],
@@ -2514,8 +2628,12 @@ class TradingEngine:
         else:
             self._check_sell_now_advice(t, s, stop, eff_rsi_exit, p)
 
-    def _analyze_one(self, m, p, breaker, v2, breadth_pct=None, fng_score=None):
-        return self._analyze_v2(m, p, breaker, breadth_pct=breadth_pct, fng_score=fng_score) if v2 else self._analyze_legacy(m, p)
+    def _analyze_one(self, m, p, breaker, v2, breadth_pct=None, fng_score=None, btc_ret=None):
+        return (
+            self._analyze_v2(m, p, breaker, breadth_pct=breadth_pct, fng_score=fng_score, btc_ret=btc_ret)
+            if v2
+            else self._analyze_legacy(m, p)
+        )
 
     def _closed_loop_learning_locked(self):
         """Leert direct van recente gesloten trades per munt en per regime."""
@@ -2592,7 +2710,7 @@ class TradingEngine:
         return {"entries_paused": False}
 
     def _fast_tick_once(self):
-        """Formule 1 pit-crew tick: actuele koersen, stops, exits en snelle momentum-reactie op seconden."""
+        """Formule 1 pit-crew tick: actuele koersen, stops, exits en gefilterde momentum-reactie op seconden."""
         try:
             t_raw = self._http(f"{API}/ticker/price", retries=0, timeout=2.5, essential=True)
         except Exception:
@@ -2674,7 +2792,10 @@ class TradingEngine:
                 now_ts = time.time()
                 coin_stats, regime_stats = self._closed_loop_learning_locked()
                 f1_reg = regime_stats.get("F1_TICK", {"pnl": 0.0, "trades": 0})
-                min_tick_req = 1.95 if (f1_reg["trades"] >= 4 and f1_reg["pnl"] < -0.5) else 1.55
+                # Blokkeer F1_TICK-chasen tijdens Extreme Fear of wanneer F1_TICK aantoonbaar verliesgevend is
+                if int(sent.get("fng_score") or 50) <= 22 or (f1_reg["trades"] >= 4 and f1_reg["pnl"] <= -1.5):
+                    return
+                min_tick_req = 2.15 if (f1_reg["trades"] >= 3 and f1_reg["pnl"] < -0.5) else 1.75
 
                 ranked_ticks = sorted(
                     live_px.items(),
@@ -2692,7 +2813,7 @@ class TradingEngine:
                     if (now_ts - self._coin_stop_times.get(mk, 0.0)) < self.coin_stop_cooldown_sec:
                         continue
                     cs = coin_stats.get(mk, {"pnl": 0.0, "stops": 0})
-                    if cs["pnl"] <= -0.40 or cs["stops"] >= 2:
+                    if cs["pnl"] <= -0.35 or cs["stops"] >= 2:
                         continue
                     tick_pct_chk = _fin((self.last_signals.get(mk) or {}).get("tick_pct"), 0.0)
                     if mk in self.watch_risk_coins and (cs["pnl"] < -0.15 or tick_pct_chk >= 2.2):
@@ -2700,7 +2821,10 @@ class TradingEngine:
                     sig = self.last_signals.get(mk)
                     if not isinstance(sig, dict):
                         continue
-                    if sig.get("news_flag") == "NIEUWS-RISICO":
+                    if sig.get("news_flag") == "NIEUWS-RISICO" or not sig.get("trend_4h"):
+                        continue
+                    ema20_ref = _fin(sig.get("ema20"), 0.0)
+                    if ema20_ref > 0 and px <= ema20_ref:
                         continue
                     if self._entry_block_reason(mk, sig.get("rsi"), p, sent):
                         continue
@@ -2710,11 +2834,11 @@ class TradingEngine:
                     vol_r = _fin(sig.get("vol_ratio"), 0.0)
                     atr_v = _fin(sig.get("atr"), px * 0.01)
                     if (
-                        tick_pct >= min_tick_req
-                        and adx_v >= 17.0
-                        and rsi_v <= 82.0
-                        and vol_r >= 1.15
-                        and sig.get("regime") != "PAUSE"
+                        min_tick_req <= tick_pct <= 4.5
+                        and adx_v >= 20.0
+                        and 42.0 <= rsi_v <= 72.0
+                        and vol_r >= 1.35
+                        and sig.get("regime") == "TREND"
                     ):
                         if self._should_route_to_friday_proposal(sent):
                             self._submit_friday_proposal_if_available(
@@ -2789,10 +2913,10 @@ class TradingEngine:
             prev_breadth = prev_sent.get("breadth_pct")
             prev_fng = prev_sent.get("fng_score")
         v2 = is_v2(p)
-        breaker = ""
+        breaker, btc_ret = "", None
         if v2:
             try:
-                breaker = self._btc_breaker()
+                breaker, btc_ret = self._btc_context()
             except Exception as e:
                 self.scan_log.append(f"BTC-check mislukt: {e}")
             if breaker:
@@ -2819,7 +2943,7 @@ class TradingEngine:
             batch_results = {m: {"error": "timeout"} for m in batch}
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 futures = {
-                    pool.submit(self._analyze_one, m, p, breaker, v2, prev_breadth, prev_fng): m
+                    pool.submit(self._analyze_one, m, p, breaker, v2, prev_breadth, prev_fng, btc_ret): m
                     for m in batch
                 }
                 try:
@@ -2967,7 +3091,6 @@ class TradingEngine:
                         if s.get("regime") == "PAUSE":
                             continue
                         raw_bb_pos = _fin(s.get("_bb_pos_pct"), 0.5)
-                        # Voorkom dat 0.0 in een downstream `or 0.5`-check als falsy wordt genegeerd
                         safe_bb_pos = max(1e-6, raw_bb_pos)
                         news_sig = self.catalyst_scanner.score_coin(m)
                         opp = catalyst_classify_opportunity(
@@ -3244,7 +3367,9 @@ class TradingEngine:
         z = self._zones(pm)
         d = z["days"]
 
-        val = self._sim(pm, p, z["t_v"], z["hs"])
+        val = self._sim(pm, p, z["t_v"], z["hs"], trades=True)
+        val_pnls = val.pop("trade_pnls", [])
+        val_cvar = compute_cvar(val_pnls, alpha=0.05)
         val_m = self._monthly(val["net_pnl_pct"], d["val"])
         val_ok = val["trades"] >= 6 and val["net_pnl_pct"] > 0 and val["max_dd_pct"] > -10.0
         skipped = not val_ok
@@ -3254,7 +3379,9 @@ class TradingEngine:
             ins_m = self._monthly(ins["net_pnl_pct"], d["is"])
             rec_m = self._monthly(rec["net_pnl_pct"], d["rec"])
             dd_ref = min(val["max_dd_pct"], ins["max_dd_pct"])
-            score = 0.5 * val_m + 0.3 * ins_m + 0.2 * rec_m + 0.5 * dd_ref
+            # Staartrisico-penalty op CVaR-95% (uitgedrukt in % van startkapitaal)
+            cvar_penalty = min(0.0, (float(val_cvar or 0.0) / max(1.0, self.start_capital)) * 100.0) * 1.5
+            score = 0.5 * val_m + 0.3 * ins_m + 0.2 * rec_m + 0.5 * dd_ref + cvar_penalty
             score -= 1.5 if ins["trades"] < 10 else 0.0
             robust = ins["max_dd_pct"] > -12.0 and rec["net_pnl_pct"] >= -2.0
         else:
@@ -3267,6 +3394,7 @@ class TradingEngine:
             "out_of_sample": val,
             "recent_window": rec,
             "portfolio_oos": val,
+            "cvar_95_eur": val_cvar,
             "score": round(_fin(score), 3),
             "robust": bool(robust),
             "skipped_is": skipped,
@@ -3303,17 +3431,23 @@ class TradingEngine:
             out["reasons"] = reasons
             return out
 
-                # 1. Eerst volledige periode, kostenstress (2x) en folds draaien
+        # 1. Volledige periode, CVaR-95% staartrisico, 2x kostenstress & walk-forward folds
         full = self._sim(pm, p, z["t0"], z["end"], trades=True)
         pnls = full.pop("trade_pnls", [])
+        cvar_95 = compute_cvar(pnls, alpha=0.05)
+        full["cvar_95_eur"] = cvar_95
         out["full"] = full
+        out["cvar_95_eur"] = cvar_95
         out["trade_pnls"] = pnls
         if full["trades"] < g["min_trades"]:
             reasons.append(f"volledige periode: te weinig trades ({full['trades']} < {g['min_trades']})")
         if full["net_pnl_pct"] <= 0:
-            reasons.append(f"volledige periode: geen winst ({full['net_pnl_pct']:+.2f}%)")
+            reasons.append(f"volledige periode: geen winst ({full['net_pnl_pct']:+.2f}% vs baseline 0.00%)")
         if full["max_dd_pct"] <= -g["max_dd"]:
             reasons.append(f"volledige periode: drawdown {full['max_dd_pct']}%")
+        max_cvar_loss = -max(0.50, self.start_capital * 0.025)
+        if cvar_95 is not None and cvar_95 < max_cvar_loss:
+            reasons.append(f"staartrisico CVaR-95%: {cvar_95:+.2f} EUR per slechtste trade (limiet {max_cvar_loss:+.2f} EUR)")
         if reasons and fail_fast:
             return finish()
 
@@ -3334,7 +3468,8 @@ class TradingEngine:
         if pos_folds < g["min_folds"]:
             reasons.append(f"folds: slechts {pos_folds}/{len(folds)} perioden positief (minimaal {g['min_folds']})")
         if reasons and fail_fast:
-            return finish()        
+            return finish()
+
         if g["neighbors"] > 0:
             seed = int(hashlib.sha1(json.dumps(p, sort_keys=True).encode()).hexdigest()[:8], 16)
             rng = random.Random(seed)
@@ -3360,11 +3495,9 @@ class TradingEngine:
         if reasons and fail_fast:
             return finish()
 
-        # Centrale poort: pas verder naar de hold-out als alle voorliggende checks geen afwijkingen gaven
         if reasons:
             return finish()
 
-        # Pas als alle voorliggende checks slagen: holdout_looks ophogen en hold-out simuleren
         prev_looks = int(float(self._get("holdout_looks", "0") or 0))
         looks = prev_looks + 1
         self._set("holdout_looks", looks)
@@ -3385,9 +3518,6 @@ class TradingEngine:
 
         return finish()
 
-            
-
-    
     def get_validation_state(self):
         return {
             "holdout_start_ts": int(float(self._get("holdout_start_ts", "0") or 0)),
@@ -3509,7 +3639,6 @@ class TradingEngine:
                 if i < len(arch_keys):
                     candidate = sanitize_params({**base_p, **arch["overrides"], "engine": V2_ENGINE})
                 else:
-                    # Afwisseling tussen brede exploratie (eerste helft) en fijne verfijning rond toppers (tweede helft)
                     explore = i < (iters // 2)
                     partner = results[rng.randrange(min(5, len(results)))]["params"] if (results and not explore) else None
                     candidate = self._mutate(
@@ -3702,6 +3831,7 @@ class TradingEngine:
             if best_if
             else "nog niet gedraaid"
         )
+        cvar_live = compute_cvar([float(t.get("pnl_eur") or 0.0) for t in closed], alpha=0.05)
         report_dict = {
             "generated_at": now_iso(),
             "mode": self.mode,
@@ -3716,6 +3846,7 @@ class TradingEngine:
             },
             "closed_trades_summary": {
                 "sample_size": len(closed),
+                "cvar_95_eur": cvar_live,
                 "by_exit_reason": by_reason,
                 "by_regime": by_regime,
                 "best_coins": best_coins,
@@ -3736,7 +3867,7 @@ class TradingEngine:
             f"Mode: {self.mode} | Actieve strategie: v{ver} ({p.get('engine')})",
             f"Markt: F&G {sent['fng_score']} ({sent['fng_label']}) | Breedte {sent['breadth_pct']}% | Regimes {sent['trend_count']}T / {sent['range_count']}R",
             f"Nieuws-risico's: {', '.join(news.get('coin_risk') or ['geen'])} | Macro risk-off: {news.get('macro_risk_off')}",
-            f"Gesloten trades ({len(closed)}): per exit = {json.dumps(by_reason)} | per regime = {json.dumps(by_regime)}",
+            f"Gesloten trades ({len(closed)}, CVaR-95% {cvar_live:+.2f} EUR): per exit = {json.dumps(by_reason)} | per regime = {json.dumps(by_regime)}" if cvar_live is not None else f"Gesloten trades ({len(closed)}): per exit = {json.dumps(by_reason)} | per regime = {json.dumps(by_regime)}",
             f"Munten beste/slechtste: {json.dumps({'best': best_coins, 'worst': worst_coins})}",
             f"Top filterredenen: {json.dumps(top_filters)}",
             f"Idea Factory totaal getest: {factory.get('total_tested', 0)} | Beste: {best_label}",
@@ -3883,7 +4014,7 @@ class TradingEngine:
             "You are a multi-lens quantitative & risk research agent (inspired by TradingAgents: Risk Analyst + Quant Researcher) "
             "for a multi-regime (ADX trend/range) 15-minute crypto strategy with a 4H trend filter, breakeven lock, ATR trailing stop, "
             "market sentiment and news sphere analytics. Keep engine unchanged.\n"
-            "Step 1 (Risk Diagnosis): Identify what causes losses right now (e.g., hard stops vs trailing stops, weak regimes, choppy range entries) "
+            "Step 1 (Risk Diagnosis): Identify what causes losses right now (e.g., hard stops vs trailing stops, weak regimes, choppy range entries, CVaR tail losses) "
             "and what early filter or stop/exit adjustment prevents those losses while surviving 2x fee/slippage stress.\n"
             "Step 2 (Quant Parameter Design): Propose a coherent parameter set within allowed ranges.\n"
             f"Focus instruction: {focus_hint}.\n"
@@ -4001,7 +4132,7 @@ class TradingEngine:
         except Exception as e:
             self._say(f"AI-voorstel fout: {e}")
             raise
-            
+
     # ------------------------------------------------------------------ status
     def _closed_stats(self):
         with self._conn() as c:
