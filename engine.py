@@ -2046,6 +2046,28 @@ class TradingEngine:
         ratio = 0.85 / ref
         return round(max(0.55, min(1.20, ratio)), 3)
 
+    def _cvar_risk_mult(self, nominal_order_eur):
+        """Schaalt positiegrootte omlaag op basis van gerealiseerde CVaR-95% van recente gesloten trades."""
+        try:
+            with self._conn() as c:
+                rows = c.execute(
+                    "SELECT pnl_eur FROM trades WHERE status='closed' AND pnl_eur IS NOT NULL ORDER BY id DESC LIMIT 30"
+                ).fetchall()
+            if len(rows) < 10:
+                return 1.0, None
+            cvar_95 = compute_cvar([float(r["pnl_eur"]) for r in rows], alpha=0.05)
+            if cvar_95 is None or cvar_95 >= 0:
+                return 1.0, cvar_95
+            # Richtlijn: max 1.35% van de ordergrootte als verwacht staartverlies (CVaR-95%)
+            budget = max(0.35, float(nominal_order_eur) * 0.0135)
+            loss = abs(float(cvar_95))
+            if loss <= budget:
+                return 1.0, cvar_95
+            mult = max(0.50, min(1.0, budget / loss))
+            return round(mult, 3), cvar_95
+        except Exception:
+            return 1.0, None
+
     def _portfolio_beta_headroom(self, open_list, candidate_beta=1.2):
         """Bewakt totale BTC-beta-blootstelling van open posities zodat altcoins niet allemaal tegelijk de BTC-klap vangen."""
         tot_beta = 0.0
@@ -2091,10 +2113,12 @@ class TradingEngine:
             if regime != "MANUAL" and not self._portfolio_beta_headroom(open_list, cand_beta):
                 self._say(f"Instap {market} overgeslagen ({regime or ''}): portefeuille-beta plafond ({self.max_portfolio_beta:.1f}) bereikt")
                 return None
+            base_notional = max(equity * self.position_pct / 100.0, self.min_order)
             vol_mult = self._volatility_size_mult(sig)
-            eff_mult = max(0.5, min(1.35, float(size_mult or 1.0) * vol_mult))
-            notional = max((equity * self.position_pct / 100.0) * eff_mult, self.min_order)
-            est_cost = notional * (1.0 + FEE)
+            cvar_mult, _ = (1.0, None) if regime == "MANUAL" else self._cvar_risk_mult(base_notional)
+            eff_mult = max(0.45, min(1.35, float(size_mult or 1.0) * vol_mult * cvar_mult))
+            notional = max(base_notional * eff_mult, self.min_order)
+
             cur_cash = self.cash()
             if est_cost > cur_cash or notional < self.min_order:
                 return None
