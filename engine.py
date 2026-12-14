@@ -1007,10 +1007,11 @@ def simulate_portfolio_v2(pm, p, capital, size_pct, max_positions, min_order=6.0
         "cvar_95_eur": compute_cvar(pnls, alpha=0.05),
         "open_at_end": open_at_end,
     }
+    if return_exits:
+        out["exit_reasons"] = exit_counts
     if return_trades:
         out["trade_pnls"] = [float(x) for x in pnls]
     return out
-
 
 class TradingEngine:
     def __init__(self, db_path=DB_PATH):
