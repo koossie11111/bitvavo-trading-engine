@@ -3902,7 +3902,7 @@ class TradingEngine:
         self._mark_degrade_baseline()
         self._set("entries_paused", "0")
 
-        def _pick_switch_target(self, version, use_best_candidate):
+    def _pick_switch_target(self, version, use_best_candidate):
         with self._conn() as c:
             if use_best_candidate or version is None:
                 rows = c.execute("SELECT version, score, backtest FROM strategies WHERE status='candidate'").fetchall()
