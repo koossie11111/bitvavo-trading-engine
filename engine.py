@@ -1789,6 +1789,66 @@ class TradingEngine:
     def equity(self, prices=None):
         prices = prices or {}
         return self.cash() + sum(t["qty"] * prices.get(t["market"], t["entry_price"]) for t in self.open_trades())
+    def _reconcile_state_locked(self, prices=None):
+        prices = prices or {}
+        open_list = self.open_trades()
+        open_cost = sum(self._trade_cost(t) for t in open_list)
+        db_cash = self.cash()
+        with self._conn() as c:
+            closed_pnl = float(
+                c.execute("SELECT COALESCE(SUM(pnl_eur), 0.0) AS s FROM trades WHERE status='closed'").fetchone()["s"] or 0.0
+            )
+            dup_markets = [
+                r["market"]
+                for r in c.execute(
+                    "SELECT market, COUNT(*) AS n FROM trades WHERE status='open' GROUP BY market HAVING n > 1"
+                ).fetchall()
+            ]
+        expected_cash_approx = round(self.start_capital + closed_pnl - open_cost, 2)
+        cash_drift = round(db_cash - expected_cash_approx, 2)
+        issues = []
+        if db_cash < -0.01:
+            issues.append(f"negatief cash-saldo ({db_cash:.2f} EUR)")
+        if dup_markets:
+            issues.append(f"dubbele open trades op {', '.join(dup_markets)}")
+        if abs(cash_drift) > max(2.0, self.start_capital * 0.02):
+            issues.append(f"cash-afwijking {cash_drift:+.2f} EUR t.o.v. startkapitaal+PNL-open_kosten")
+
+        exchange_checks = {}
+        if self.mode == "live" and os.getenv("BITVAVO_API_KEY"):
+            try:
+                balances = self._client().balance({})
+                if isinstance(balances, list):
+                    bal_map = {str(b.get("symbol", "")).upper(): b for b in balances}
+                    eur_row = bal_map.get("EUR") or {}
+                    ex_eur = _fin(eur_row.get("available"), 0.0) + _fin(eur_row.get("inOrder"), 0.0)
+                    exchange_checks["exchange_eur"] = round(ex_eur, 2)
+                    exchange_checks["eur_diff"] = round(ex_eur - db_cash, 2)
+                    if abs(ex_eur - db_cash) > 2.0:
+                        issues.append(f"Bitvavo EUR ({ex_eur:.2f}) wijkt af van DB cash ({db_cash:.2f})")
+                    for t in open_list:
+                        sym = str(t["market"]).split("-")[0]
+                        b_item = bal_map.get(sym) or {}
+                        ex_qty = _fin(b_item.get("available"), 0.0) + _fin(b_item.get("inOrder"), 0.0)
+                        db_qty = _fin(t.get("qty"), 0.0)
+                        if db_qty > 0 and abs(ex_qty - db_qty) / db_qty > 0.05:
+                            issues.append(f"{t['market']}: exchange qty {ex_qty:.6f} vs DB {db_qty:.6f}")
+            except Exception as e:
+                exchange_checks["error"] = str(e)
+
+        if issues:
+            self.notify("reconcile", "SYSTEM", "RECONCILIATIE-AFWIJKING", "; ".join(issues), cooldown_sec=1800)
+
+        return {
+            "ok": len(issues) == 0,
+            "mode": self.mode,
+            "db_cash": round(db_cash, 2),
+            "open_cost_eur": round(open_cost, 2),
+            "expected_cash_approx": expected_cash_approx,
+            "cash_drift_eur": cash_drift,
+            "issues": issues,
+            **exchange_checks,
+        }
 
     def deposit_eur(self, amount=400.0, note="Handmatige bijstorting"):
         """Verhoogt het beschikbare EUR-saldo met `amount` zonder bestaande trades te wissen."""
