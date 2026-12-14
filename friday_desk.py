@@ -322,7 +322,7 @@ class FridayDesk:
             )
             return {"proposal_id": int(proposal_id), "status": "executed", "result": res}
 
-    def run_desk_brief(self, trigger_scan: bool = False, sync_signals: bool = True) -> Dict[str, Any]:
+    def run_desk_brief(self, trigger_scan: bool = False, sync_signals: bool = False) -> Dict[str, Any]:
         if trigger_scan and hasattr(self.engine, "start_background_scan"):
             self.engine.start_background_scan(source="friday_desk")
 
@@ -377,7 +377,7 @@ class FridayDesk:
 
         if any(k in low for k in ("scan", "zoek setups", "markten")):
             started = self.engine.start_background_scan(source="friday_cmd") if hasattr(self.engine, "start_background_scan") else False
-            brief = self.run_desk_brief(trigger_scan=False)
+            brief = self.run_desk_brief(trigger_scan=False, sync_signals=False)
             reply = (
                 f"F.R.I.D.A.Y. scan {'gestart' if started else 'draait al of staat klaar'}. "
                 f"Markt: F&G {brief['sentiment']['fng']}, breedte {brief['sentiment']['breadth_pct']}%, "
