@@ -422,10 +422,10 @@ PARAM_BOUNDS_V2 = {
     "vol_mult_trend": (0.8, 2.8, float),
     "rsi_range_max": (18.0, 44.0, float),
     "vol_mult_range": (0.7, 2.6, float),
-    "atr_stop": (1.4, 4.5, float),
-    "atr_trail": (1.3, 4.2, float),
+    "atr_stop": (2.25, 4.5, float),
+    "atr_trail": (2.25, 4.2, float),
     "be_trigger_pct": (0.9, 3.2, float),
-    "be_lock_pct": (0.6, 1.2, float),
+    "be_lock_pct": (0.75, 1.2, float),
     "rsi_exit": (66.0, 90.0, float),
     "max_hold_bars": (24, 144, int),
 }
@@ -799,7 +799,7 @@ def build_portfolio_matrix(data):
 
 def _v2_initial_stop_mult(p, regime):
     base = float(p["atr_stop"])
-    return max(base, 2.85) if regime in ("RANGE", "REBOUND", "BOLLINGER_DIP") else base
+    return max(base, 2.85) if regime in ("RANGE", "REBOUND", "BOLLINGER_DIP") else max(base, 2.25)
 
 
 def _v2_evaluate_position_step(
@@ -847,7 +847,7 @@ def _v2_evaluate_position_step(
     )
     prev_high_exit = (
         regime in ("RANGE", "REBOUND", "BOLLINGER_DIP")
-        and float(expected_upside_pct or 1.0) < 2.0
+        and float(expected_upside_pct or 0.0) < 2.0
         and float(prev_high_v or 0.0) > 0
         and float(high_px or px) > float(prev_high_v)
         and gain_pct >= max(0.85, be_lock_pct)
@@ -872,7 +872,8 @@ def _v2_evaluate_position_step(
 
 def simulate_portfolio_v2(pm, p, capital, size_pct, max_positions, min_order=6.0,
                           start_ts=None, end_ts=None, fee=FEE, slip=SLIP,
-                          cooldown_sec=14400, use_filters=True, return_trades=False):
+                          cooldown_sec=14400, use_filters=True, return_trades=False,
+                          fng_score=50, use_bar_low_for_step=False, return_exits=False):
     if not pm:
         return _empty_metrics()
     mat, markets, ts_arr = pm["mat"], pm["markets"], pm["ts"]
@@ -883,6 +884,7 @@ def simulate_portfolio_v2(pm, p, capital, size_pct, max_positions, min_order=6.0
     peak, mdd = float(capital), 0.0
     positions, pending, cooldown_until, last_close = {}, {}, {}, {}
     pnls = []
+    exit_counts: dict[str, int] = {}
     order_amt = max(float(min_order), capital * size_pct / 100.0)
     buy_mult = 1.0 + fee + slip
     sell_mult = 1.0 - fee - slip
@@ -895,6 +897,8 @@ def simulate_portfolio_v2(pm, p, capital, size_pct, max_positions, min_order=6.0
             ts = int(row[0])
             m = markets[int(row[_MK])]
             o, h, l, c = row[1], row[2], row[3], row[4]
+            prev_c = last_close.get(m, o)
+            tick_pct = ((c / prev_c - 1.0) * 100.0) if (prev_c and prev_c > 0) else 0.0
             last_close[m] = c
 
             pend = pending.pop(m, None)
@@ -921,16 +925,20 @@ def simulate_portfolio_v2(pm, p, capital, size_pct, max_positions, min_order=6.0
                     pnl = proceeds - pos["cost"]
                     cash += proceeds
                     pnls.append(pnl)
+                    ex_reason = "trailing_stop" if pos["stop"] > e else "stop"
+                    exit_counts[ex_reason] = exit_counts.get(ex_reason, 0) + 1
                     if pnl < 0:
                         cooldown_until[m] = ts + cooldown_ms
                     del positions[m]
                 else:
+                    bbu_est = float(row[12]) + 2.0 * abs(float(row[12]) - float(row[13])) if (row[12] == row[12] and row[13] == row[13]) else c
+                    exp_up = max(0.0, (bbu_est - c) / c * 100.0) if c > 0 else 0.0
                     hi_new, stop_new, exit_reason, _ = _v2_evaluate_position_step(
                         entry=e,
                         high_seen=pos["hi"],
                         stop=pos["stop"],
                         price=c,
-                        low_px=c,
+                        low_px=(l if use_bar_low_for_step else c),
                         high_px=h,
                         atr_v=row[7],
                         rsi_v=row[10],
@@ -939,9 +947,10 @@ def simulate_portfolio_v2(pm, p, capital, size_pct, max_positions, min_order=6.0
                         regime=pos["regime"],
                         bars_held=pos["bars"],
                         p=p,
-                        fng_score=50,
+                        fng_score=fng_score,
                         breadth_pct=bdt,
-                        expected_upside_pct=1.0,
+                        tick_pct=tick_pct,
+                        expected_upside_pct=exp_up,
                     )
                     pos["hi"] = hi_new
                     pos["stop"] = stop_new
@@ -950,6 +959,7 @@ def simulate_portfolio_v2(pm, p, capital, size_pct, max_positions, min_order=6.0
                         pnl = proceeds - pos["cost"]
                         cash += proceeds
                         pnls.append(pnl)
+                        exit_counts[exit_reason] = exit_counts.get(exit_reason, 0) + 1
                         if pnl < 0 and exit_reason in ("stop", "trailing_stop", "stale_trade_exit"):
                             cooldown_until[m] = ts + cooldown_ms
                         del positions[m]
@@ -3431,34 +3441,36 @@ class TradingEngine:
             out["reasons"] = reasons
             return out
 
-        # 1. Volledige periode, CVaR-95% staartrisico, 2x kostenstress & walk-forward folds
-        full = self._sim(pm, p, z["t0"], z["end"], trades=True)
-        pnls = full.pop("trade_pnls", [])
+        # 1. Pre-holdout [t0, hs): volledige periode vóór hold-out, CVaR-95%, 2x kostenstress & folds
+        pre_ho = self._sim(pm, p, z["t0"], z["hs"], trades=True)
+        pnls = pre_ho.pop("trade_pnls", [])
         cvar_95 = compute_cvar(pnls, alpha=0.05)
-        full["cvar_95_eur"] = cvar_95
-        out["full"] = full
+        pre_ho["cvar_95_eur"] = cvar_95
+        out["full"] = pre_ho
         out["cvar_95_eur"] = cvar_95
         out["trade_pnls"] = pnls
-        if full["trades"] < g["min_trades"]:
-            reasons.append(f"volledige periode: te weinig trades ({full['trades']} < {g['min_trades']})")
-        if full["net_pnl_pct"] <= 0:
-            reasons.append(f"volledige periode: geen winst ({full['net_pnl_pct']:+.2f}% vs baseline 0.00%)")
-        if full["max_dd_pct"] <= -g["max_dd"]:
-            reasons.append(f"volledige periode: drawdown {full['max_dd_pct']}%")
+        if pre_ho["trades"] < g["min_trades"]:
+            reasons.append(f"pre-holdout: te weinig trades ({pre_ho['trades']} < {g['min_trades']})")
+        if pre_ho["net_pnl_pct"] <= 0:
+            reasons.append(f"pre-holdout: geen winst ({pre_ho['net_pnl_pct']:+.2f}% vs baseline 0.00%)")
+        if pre_ho["max_dd_pct"] <= -g["max_dd"]:
+            reasons.append(f"pre-holdout: drawdown {pre_ho['max_dd_pct']}%")
         max_cvar_loss = -max(0.50, self.start_capital * 0.025)
         if cvar_95 is not None and cvar_95 < max_cvar_loss:
             reasons.append(f"staartrisico CVaR-95%: {cvar_95:+.2f} EUR per slechtste trade (limiet {max_cvar_loss:+.2f} EUR)")
         if reasons and fail_fast:
             return finish()
 
-        stress = self._sim(pm, p, z["t0"], z["end"], mult=2.0)
+        stress = self._sim(pm, p, z["t0"], z["hs"], mult=2.0)
         out["stress_2x"] = stress
         if stress["net_pnl_pct"] <= 0:
-            reasons.append(f"kostenstress (2x fees): geen winst ({stress['net_pnl_pct']:+.2f}%)")
+            reasons.append(f"kostenstress (2x fees) pre-holdout: geen winst ({stress['net_pnl_pct']:+.2f}%)")
         if reasons and fail_fast:
             return finish()
 
-        folds = [self._sim(pm, p, a, b) for a, b in z["folds"]]
+        pre_span = max(1.0, z["hs"] - z["t0"])
+        pre_folds = [(z["t0"] + i * pre_span / 4.0, z["t0"] + (i + 1) * pre_span / 4.0) for i in range(4)]
+        folds = [self._sim(pm, p, a, b) for a, b in pre_folds]
         pos_folds = sum(1 for f in folds if f["net_pnl_pct"] > 0)
         out["folds"] = [
             {"trades": f["trades"], "net_pnl_pct": f["net_pnl_pct"], "max_dd_pct": f["max_dd_pct"]}
@@ -3466,19 +3478,19 @@ class TradingEngine:
         ]
         out["folds_positive"] = pos_folds
         if pos_folds < g["min_folds"]:
-            reasons.append(f"folds: slechts {pos_folds}/{len(folds)} perioden positief (minimaal {g['min_folds']})")
+            reasons.append(f"folds pre-holdout: slechts {pos_folds}/{len(folds)} perioden positief (minimaal {g['min_folds']})")
         if reasons and fail_fast:
             return finish()
 
         if g["neighbors"] > 0:
             seed = int(hashlib.sha1(json.dumps(p, sort_keys=True).encode()).hexdigest()[:8], 16)
             rng = random.Random(seed)
-            res = [self._sim(pm, self._perturb_params(p, rng), z["t0"], z["end"])["net_pnl_pct"] for _ in range(g["neighbors"])]
+            res = [self._sim(pm, self._perturb_params(p, rng), z["t0"], z["hs"])["net_pnl_pct"] for _ in range(g["neighbors"])]
             frac = sum(1 for x in res if x > 0) / len(res)
             med = float(np.median(res))
             out["neighbors"] = {"n": len(res), "positive_frac": round(frac, 2), "median_pnl_pct": round(med, 2)}
             if frac < g["neighbor_min_frac"] or med < 0:
-                reasons.append(f"parameter-buren: {frac:.0%} winstgevend, mediaan {med:+.2f}% (fragiele parameters)")
+                reasons.append(f"parameter-buren pre-holdout: {frac:.0%} winstgevend, mediaan {med:+.2f}% (fragiele parameters)")
             if reasons and fail_fast:
                 return finish()
 
@@ -3489,7 +3501,7 @@ class TradingEngine:
             ci = float(np.percentile(arr[idx].mean(axis=1), g["bootstrap_pctl"]))
             out["bootstrap"] = {"pctl": g["bootstrap_pctl"], "mean_eur_per_trade_low": round(_fin(ci), 4), "n": len(arr)}
             if g["require_bootstrap"] and ci <= 0:
-                reasons.append(f"bootstrap: p{g['bootstrap_pctl']:.0f} van gemiddelde trade {ci:+.4f} EUR is niet > 0 (edge niet aantoonbaar)")
+                reasons.append(f"bootstrap pre-holdout: p{g['bootstrap_pctl']:.0f} van gemiddelde trade {ci:+.4f} EUR is niet > 0 (edge niet aantoonbaar)")
         else:
             out["bootstrap"] = {"pctl": g["bootstrap_pctl"], "mean_eur_per_trade_low": None, "n": len(pnls)}
         if reasons and fail_fast:
@@ -3498,6 +3510,7 @@ class TradingEngine:
         if reasons:
             return finish()
 
+        # 2. Enkele hold-out evaluatie [hs, end)
         prev_looks = int(float(self._get("holdout_looks", "0") or 0))
         looks = prev_looks + 1
         self._set("holdout_looks", looks)
@@ -3889,7 +3902,7 @@ class TradingEngine:
         self._mark_degrade_baseline()
         self._set("entries_paused", "0")
 
-    def _pick_switch_target(self, version, use_best_candidate):
+        def _pick_switch_target(self, version, use_best_candidate):
         with self._conn() as c:
             if use_best_candidate or version is None:
                 rows = c.execute("SELECT version, score, backtest FROM strategies WHERE status='candidate'").fetchall()
@@ -3901,7 +3914,7 @@ class TradingEngine:
                         g = (json.loads(r["backtest"] or "{}") or {}).get("gate") or {}
                     except Exception:
                         g = {}
-                    key = (1 if g.get("passed") else 0, float((g.get("holdout") or {}).get("net_pnl_pct") or -999.0), float(r["score"] or -999.0))
+                    key = (1 if g.get("passed") else 0, float(r["score"] or -999.0))
                     if best_key is None or key > best_key:
                         best_key, best_ver = key, r["version"]
                 return int(best_ver)
@@ -3935,11 +3948,11 @@ class TradingEngine:
         bundle = self._backtest_bundle()
         pm = bundle["pm"]
         z = self._zones(pm)
-        act = self._sim(pm, cur, z["hs"], z["end"])
-        cand = self._sim(pm, params, z["hs"], z["end"])
+        act = self._sim(pm, cur, z["t0"], z["hs"])
+        cand = self._sim(pm, params, z["t0"], z["hs"])
         if cand["net_pnl_pct"] < act["net_pnl_pct"] + self.gate["min_edge_pct"]:
             raise ValueError(
-                f"Kandidaat is op het hold-out niet beter dan de actieve strategie "
+                f"Kandidaat is pre-holdout niet beter dan de actieve strategie "
                 f"({cand['net_pnl_pct']:+.2f}% vs {act['net_pnl_pct']:+.2f}%)"
             )
 
