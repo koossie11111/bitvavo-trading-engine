@@ -3810,20 +3810,21 @@ class TradingEngine:
                         explore = i < (iters // 2)
                         partner = results[rng.randrange(min(5, len(results)))]["params"] if (results and not explore) else None
                         candidate = self._mutate(
-                        base_p,
-                        arch["overrides"],
-                        rng,
-                        intensity=0.50 if explore else 0.30,
-                        scale=0.14 if explore else 0.06,
-                        partner=partner,
-                    )
-                key = json.dumps(candidate, sort_keys=True)
-                if key in seen:
-                    continue
-                if i >= len(arch_keys) and any(self._param_distance(candidate, prev) < 0.025 for prev in accepted_params[-30:]):
-                    continue
-                seen.add(key)
-                accepted_params.append(candidate)
+                            base_p,
+                            arch["overrides"],
+                            rng,
+                            intensity=0.50 if explore else 0.30,
+                            scale=0.14 if explore else 0.06,
+                            partner=partner,
+                        )
+                    key = json.dumps(candidate, sort_keys=True)
+                    if key in seen:
+                        continue
+                    if i >= len(arch_keys) and any(self._param_distance(candidate, prev) < 0.025 for prev in accepted_params[-30:]):
+                        continue
+                    seen.add(key)
+                    accepted_params.append(candidate)
+
                 bt = self.backtest_params(candidate, bundle=bundle)
                 oos, ins, rec = bt["out_of_sample"], bt["in_sample"], bt["recent_window"]
                 rid = f"IF-{len(results) + 1:03d}"
