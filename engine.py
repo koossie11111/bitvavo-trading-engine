@@ -4033,9 +4033,9 @@ class TradingEngine:
             learning_lessons.append(
                 "IF-status: nog geen afgeronde best_if in huidige sessie/run; check of de run afrondt zonder tussentijdse herstart."
             )
-        if isinstance(seed_p, dict) and seed_p.get("size_pct") is not None:
+        if isinstance(p, dict) and p.get("size_pct") is not None:
             learning_lessons.append(
-                f"Seed-parameters (i=0): size_pct={seed_p.get('size_pct')}"
+                f"Actieve/seed basis-size: size_pct={p.get('size_pct')}"
             )
         learning_lessons.append(
             f"v58-gereedheid: {'KLAAR VOOR PROMOTIE' if passed_cands else 'NOG IN LEERLUS (v57 blijft actief)'}"
