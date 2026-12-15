@@ -4017,6 +4017,11 @@ class TradingEngine:
             learning_lessons.append(f"Versie v{ver} blijft actief: 0 kandidaten haalden de validatiepoort (cooldown nog {cooldown_left_h:.1f}u).")
         else:
             learning_lessons.append(f"{len(passed_cands)} kandidaat haalde de poort; wisselcooldown resterend: {cooldown_left_h:.1f}u.")
+        if best_if:
+            learning_lessons.append(
+                f"Beste IF-kandidaat: {best_if.get('archetype')} (OOS {float(best_if.get('oos_pnl_pct') or 0.0):+.2f}%, score {best_if.get('score')})"
+            )
+
         suggestions.insert(0, "Leerstatus: " + " | ".join(learning_lessons))
 
         report_dict = {
