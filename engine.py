@@ -3800,16 +3800,16 @@ class TradingEngine:
                 ]
             else:
                 arch_keys = list(IDEA_ARCHETYPES.keys())
-            for i in range(iters):
+                for i in range(iters):
                     if i == 0 and accepted_params:
                         candidate = dict(accepted_params[0])
                     elif i < len(arch_keys):
                         arch = IDEA_ARCHETYPES[arch_keys[i % len(arch_keys)]]
                         candidate = sanitize_params({**base_p, **arch["overrides"], "engine": V2_ENGINE})
-                else:
-                    explore = i < (iters // 2)
-                    partner = results[rng.randrange(min(5, len(results)))]["params"] if (results and not explore) else None
-                    candidate = self._mutate(
+                    else:
+                        explore = i < (iters // 2)
+                        partner = results[rng.randrange(min(5, len(results)))]["params"] if (results and not explore) else None
+                        candidate = self._mutate(
                         base_p,
                         arch["overrides"],
                         rng,
