@@ -3345,17 +3345,29 @@ class TradingEngine:
                         s["signal"] = "WACHT"
                         s["reason"] = f"Kansinschatting {s.get('win_prob', 0):.0f}% < 52% bij zwakke breedte ({sent['breadth_pct']}%)"
                         continue
-                    if s.get("regime") == "REBOUND" and (sent["breadth_pct"] < 35.0 or sent["fng_score"] <= 20):
-                        if _fin(s.get("vol_ratio"), 0.0) < 1.35 or _fin(s.get("_bb_pos_pct"), 0.5) > 0.15:
+                        
+                    if s.get("regime") in ("REBOUND", "BOLLINGER_DIP", "RANGE") and (sent["breadth_pct"] < 35.0 or sent["fng_score"] <= 20):
+                        vr_chk = _fin(s.get("vol_ratio"), 0.0)
+                        bbp_chk = _fin(s.get("_bb_pos_pct"), 0.5)
+                        rsi_chk = _fin(s.get("rsi"), 50.0)
+                        z_chk = _fin(s.get("zscore"), 0.0)
+                        extreme_fear_dip = sent["fng_score"] <= 15 and sent["breadth_pct"] < 30.0
+                        bad_dip = (
+                            (vr_chk < (1.45 if extreme_fear_dip else 1.25))
+                            or (bbp_chk > (0.08 if extreme_fear_dip else 0.15))
+                            or (extreme_fear_dip and (rsi_chk > 31.0 or z_chk > -1.75))
+                        )
+                        if bad_dip:
                             s["_entry"] = False
                             s["signal"] = "WACHT"
-                            s["reason"] = f"Fear/Rebound-poort strenger bij breedte {sent['breadth_pct']}% & F&G {sent['fng_score']}"
+                            s["reason"] = f"Extreme Fear/Breedte-dipfilter (F&G {sent['fng_score']}, breedte {sent['breadth_pct']}%, RSI {rsi_chk:.1f})"
                             continue
                     size_mult = 1.0
                     if sent["breadth_pct"] < 35.0 or sent["fng_score"] <= 20:
-                        size_mult *= 0.80
+                        size_mult *= 0.70 if (sent["fng_score"] <= 15 and sent["breadth_pct"] < 30.0) else 0.80
                     if _fin(s.get("_mom_1h_pct"), 0.0) > btc_1h_pct and float(coin_boost.get(m, 0.0) or 0.0) > 0:
-                        size_mult *= 1.15
+                        size_mult *= 1.10
+
                     news_note = f"nieuws +{coin_boost[m]:.1f}" if coin_boost.get(m, 0.0) > 0 else ""
                     if self._should_route_to_friday_proposal(sent):
                         self._submit_friday_proposal_if_available(
