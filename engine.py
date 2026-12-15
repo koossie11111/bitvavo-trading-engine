@@ -4037,6 +4037,9 @@ class TradingEngine:
             learning_lessons.append(
                 f"Seed-parameters (i=0): size_pct={seed_p.get('size_pct')}"
             )
+        learning_lessons.append(
+            f"v58-gereedheid: {'KLAAR VOOR PROMOTIE' if passed_cands else 'NOG IN LEERLUS (v57 blijft actief)'}"
+            )
         suggestions.insert(0, "Leerstatus: " + " | ".join(learning_lessons))
         for _ll in learning_lessons:
             suggestions.append(f"Leerles: {_ll}")        
