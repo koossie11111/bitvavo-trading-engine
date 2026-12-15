@@ -3776,6 +3776,17 @@ class TradingEngine:
 
             results, bts, seen, accepted_params = [], {}, set(), []
             sent_now = self.get_sentiment_context()
+            seed_p = dict(base_p)
+            rep_now = self.build_improvement_report().get("report") or {}
+            by_exit_now = (rep_now.get("closed_trades_summary") or {}).get("by_exit_reason") or {}
+            stop_loss_now = float((by_exit_now.get("stop") or {}).get("pnl_eur") or 0.0) + float((by_exit_now.get("trailing_stop") or {}).get("pnl_eur") or 0.0)
+            if stop_loss_now < 0:
+                seed_p["stop_atr_mult"] = round(min(3.5, float(seed_p.get("stop_atr_mult", 1.8) or 1.8) * 1.15), 2)
+                seed_p["min_adx"] = round(min(32.0, float(seed_p.get("min_adx", 18.0) or 18.0) + 2.0), 1)
+            if float(sent_now.get("breadth_pct", 50.0) or 50.0) < 35.0:
+                seed_p["size_pct"] = round(max(4.0, float(seed_p.get("size_pct", 10.0) or 10.0) * 0.85), 2)
+                accepted_params.append((sanitize_params(seed_p), "geleerd_van_fouten_seed"))
+
             if sent_now["fng_score"] <= 25 or sent_now["range_count"] > sent_now["trend_count"]:
                 arch_keys = [
                     "range_bb_mid_exit",
