@@ -3367,6 +3367,19 @@ class TradingEngine:
                         size_mult *= 0.70 if (sent["fng_score"] <= 15 and sent["breadth_pct"] < 30.0) else 0.80
                     if _fin(s.get("_mom_1h_pct"), 0.0) > btc_1h_pct and float(coin_boost.get(m, 0.0) or 0.0) > 0:
                         size_mult *= 1.10
+                    fast_mom_1h = _fin(s.get("_mom_1h_pct"), 0.0)
+                    fast_vr = _fin(s.get("vol_ratio"), 1.0)
+                    fast_rsi = _fin(s.get("rsi"), 50.0)
+                    fast_boost = float(coin_boost.get(m, 0.0) or 0.0)
+                    is_fast_mover = (fast_mom_1h > (btc_1h_pct + 0.8)) and (fast_vr >= 1.30)
+                    if is_fast_mover and (sent["breadth_pct"] < 35.0 or sent["fng_score"] <= 20) and fast_rsi > 62.0:
+                        s["_entry"] = False
+                        s["signal"] = "WACHT"
+                        s["reason"] = f"Snelle beweger al hoog in zwakke markt (1u {fast_mom_1h:+.1f}%, RSI {fast_rsi:.1f})"
+                        continue
+                    if is_fast_mover and sent["breadth_pct"] >= 35.0 and fast_rsi <= 68.0:
+                        size_mult *= 1.12 if fast_boost > 0 else 1.06
+    
                     mdp_gamma = 0.92
                     mdp_wp = _fin(s.get("win_prob"), 52.0) / 100.0
                     mdp_rsi = _fin(s.get("rsi"), 50.0)
