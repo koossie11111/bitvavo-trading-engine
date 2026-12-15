@@ -3367,6 +3367,21 @@ class TradingEngine:
                         size_mult *= 0.70 if (sent["fng_score"] <= 15 and sent["breadth_pct"] < 30.0) else 0.80
                     if _fin(s.get("_mom_1h_pct"), 0.0) > btc_1h_pct and float(coin_boost.get(m, 0.0) or 0.0) > 0:
                         size_mult *= 1.10
+                    mdp_gamma = 0.92
+                    mdp_wp = _fin(s.get("win_prob"), 52.0) / 100.0
+                    mdp_rsi = _fin(s.get("rsi"), 50.0)
+                    mdp_z = _fin(s.get("zscore"), 0.0)
+                    mdp_vr = _fin(s.get("vol_ratio"), 1.0)
+                    mdp_fee_drag_pct = 0.22
+                    mdp_exp_up_pct = max(0.35, min(2.80, (1.10 + max(0.0, mdp_vr - 1.0) * 0.45) * (0.85 if sent["breadth_pct"] < 35.0 else 1.05)))
+                    mdp_exp_dn_pct = max(0.45, min(2.50, (1.15 if sent["fng_score"] > 20 else 1.45) * (1.15 if sent["breadth_pct"] < 30.0 else 0.95)))
+                    mdp_r_buy = (mdp_wp * mdp_exp_up_pct) - ((1.0 - mdp_wp) * mdp_exp_dn_pct) - mdp_fee_drag_pct
+                    mdp_r_wait = mdp_gamma * (0.18 if (sent["breadth_pct"] < 30.0 or mdp_rsi > 66.0 or mdp_z > 1.4) else 0.04)
+                    if mdp_r_wait > mdp_r_buy:
+                        s["_entry"] = False
+                        s["signal"] = "WACHT"
+                        s["reason"] = f"MDP kiest WACHT (E[R_wacht]={mdp_r_wait:+.2f}% > E[R_koop]={mdp_r_buy:+.2f}%)"
+                        continue
 
                     news_note = f"nieuws +{coin_boost[m]:.1f}" if coin_boost.get(m, 0.0) > 0 else ""
                     if self._should_route_to_friday_proposal(sent):
