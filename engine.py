@@ -4033,6 +4033,10 @@ class TradingEngine:
             learning_lessons.append(
                 "IF-status: nog geen afgeronde best_if in huidige sessie/run; check of de run afrondt zonder tussentijdse herstart."
             )
+        if isinstance(seed_p, dict) and seed_p.get("size_pct") is not None:
+            learning_lessons.append(
+                f"Seed-parameters (i=0): size_pct={seed_p.get('size_pct')}"
+            )
         suggestions.insert(0, "Leerstatus: " + " | ".join(learning_lessons))
         for _ll in learning_lessons:
             suggestions.append(f"Leerles: {_ll}")        
