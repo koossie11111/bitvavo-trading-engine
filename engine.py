@@ -4031,6 +4031,8 @@ class TradingEngine:
             )
 
         suggestions.insert(0, "Leerstatus: " + " | ".join(learning_lessons))
+        for _ll in learning_lessons:
+            suggestions.append(f"Leerles: {_ll}")        
         report_dict = {
             "generated_at": now_iso(),
             "mode": self.mode,
