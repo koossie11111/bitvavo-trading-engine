@@ -3785,7 +3785,7 @@ class TradingEngine:
                 seed_p["min_adx"] = round(min(32.0, float(seed_p.get("min_adx", 18.0) or 18.0) + 2.0), 1)
             if float(sent_now.get("breadth_pct", 50.0) or 50.0) < 35.0:
                 seed_p["size_pct"] = round(max(4.0, float(seed_p.get("size_pct", 10.0) or 10.0) * 0.85), 2)
-                accepted_params.append((sanitize_params(seed_p), "geleerd_van_fouten_seed"))
+                accepted_params.append(sanitize_params(seed_p))
 
             if sent_now["fng_score"] <= 25 or sent_now["range_count"] > sent_now["trend_count"]:
                 arch_keys = [
@@ -3801,9 +3801,11 @@ class TradingEngine:
             else:
                 arch_keys = list(IDEA_ARCHETYPES.keys())
             for i in range(iters):
-                arch = IDEA_ARCHETYPES[arch_keys[i % len(arch_keys)]]
-                if i < len(arch_keys):
-                    candidate = sanitize_params({**base_p, **arch["overrides"], "engine": V2_ENGINE})
+                    if i == 0 and accepted_params:
+                        candidate = dict(accepted_params[0])
+                    elif i < len(arch_keys):
+                        arch = IDEA_ARCHETYPES[arch_keys[i % len(arch_keys)]]
+                        candidate = sanitize_params({**base_p, **arch["overrides"], "engine": V2_ENGINE})
                 else:
                     explore = i < (iters // 2)
                     partner = results[rng.randrange(min(5, len(results)))]["params"] if (results and not explore) else None
