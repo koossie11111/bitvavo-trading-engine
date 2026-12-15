@@ -3987,6 +3987,24 @@ class TradingEngine:
             else "nog niet gedraaid"
         )
         cvar_live = compute_cvar([float(t.get("pnl_eur") or 0.0) for t in closed], alpha=0.05)
+        paused_now = self._get("entries_paused") == "1"
+        last_sw_ts = float(self._get("last_switch_ts", "0") or 0)
+        cooldown_left_h = max(0.0, self.switch_cooldown_h - (time.time() - last_sw_ts) / 3600.0) if last_sw_ts else 0.0
+        heavy_coins = self._heavy_loss_coins_locked()
+        passed_cands = [c for c in candidates if c.get("gate_passed")]
+        learning_lessons = []
+        if by_reason.get("stop", {}).get("pnl_eur", 0.0) < 0 or by_reason.get("trailing_stop", {}).get("pnl_eur", 0.0) < 0:
+            learning_lessons.append("Foutpatroon: stops/trailing-stops kostten saldo -> strengere dip-/momentum-poorten en lagere size in zwakke markten.")
+        if heavy_coins:
+            learning_lessons.append("Munt-leerregel actief: verliesmunten krijgen extra rem -> " + ", ".join(f"{k} ({v:+.2f})" for k, v in list(heavy_coins.items())[:3]))
+        if paused_now:
+            learning_lessons.append("Zelfbescherming: nieuwe instappen gepauzeerd door verliesreeks (afwijkingsmonitor).")
+        if not passed_cands:
+            learning_lessons.append(f"Versie v{ver} blijft actief: 0 kandidaten haalden de validatiepoort (cooldown nog {cooldown_left_h:.1f}u).")
+        else:
+            learning_lessons.append(f"{len(passed_cands)} kandidaat haalde de poort; wisselcooldown resterend: {cooldown_left_h:.1f}u.")
+        suggestions.insert(0, "Leerstatus: " + " | ".join(learning_lessons))
+
         report_dict = {
             "generated_at": now_iso(),
             "mode": self.mode,
