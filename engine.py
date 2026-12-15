@@ -4021,9 +4021,12 @@ class TradingEngine:
             learning_lessons.append(
                 f"Beste IF-kandidaat: {best_if.get('archetype')} (OOS {float(best_if.get('oos_pnl_pct') or 0.0):+.2f}%, score {best_if.get('score')})"
             )
+        if by_regime.get("BOLLINGER_DIP", {}).get("pnl_eur", 0.0) < -5.0:
+            learning_lessons.append(
+                "Code-voorstel (engine.py): strengere Extreme Fear dip-poort & lagere size op BOLLINGER_DIP (terugkerend verliespatroon)."
+            )
 
         suggestions.insert(0, "Leerstatus: " + " | ".join(learning_lessons))
-
         report_dict = {
             "generated_at": now_iso(),
             "mode": self.mode,
