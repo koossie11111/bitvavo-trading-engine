@@ -1203,15 +1203,21 @@
       : (Array.isArray(d.tournament?.bots) ? d.tournament.bots
       : (Array.isArray(d.tournament) ? d.tournament
       : (Array.isArray(d.bots) ? d.bots : [])));
-    document.getElementById("tournament-tbody").innerHTML = bots.map(b => `<tr>
-      <td><strong>${esc(b.name || b.bot || b.id || "-")}</strong></td>
-      <td>${esc(b.archetype || b.type || b.role || "-")}</td>
-      <td class="num">${fmtEur(b.equity)}</td>
-      <td class="num ${cls(b.day_pct)}">${signed(b.day_pct)}%</td>
-      <td>${b.trades ?? 0} (${b.wins ?? 0})</td>
-      <td>${b.open_positions ?? 0}</td>
-      <td><span class="pill ok">${b.cake_days ?? 0}</span></td>
-    </tr>`).join("") || `<tr><td colspan="7" class="muted">Geen toernooi-data.</td></tr>`;
+    document.getElementById("tournament-tbody").innerHTML = bots.map(b => {
+      const dayPct = b.day_pnl_pct ?? b.day_pct ?? 0;
+      const tradesCnt = b.closed_trades ?? b.trades ?? 0;
+      const winsCnt = b.wins ?? 0;
+      const openCnt = b.open_count ?? b.open_positions ?? 0;
+      return `<tr>
+        <td><strong>${esc(b.name || b.bot || b.id || "-")}</strong></td>
+        <td>${esc(b.archetype || b.kind || b.type || b.role || "-")}</td>
+        <td class="num">${fmtEur(b.equity)}</td>
+        <td class="num ${cls(dayPct)}">${signed(dayPct)}%</td>
+        <td>${tradesCnt} (${winsCnt})</td>
+        <td>${openCnt}</td>
+        <td><span class="pill ok">${b.cake_days ?? 0}</span></td>
+      </tr>`;
+    }).join("") || `<tr><td colspan="7" class="muted">Geen toernooi-data.</td></tr>`;
 
     const rawSpheres = news.spheres ?? d.spheres ?? {};
     const sphereRows = Array.isArray(rawSpheres)
@@ -1221,10 +1227,10 @@
       const sObj = info || {};
       const stInfo = sObj.study || {};
       const sLabel = sObj.name || sObj.sphere || sObj.label || name;
-      const act6h = sObj.active_count_6h ?? sObj.count_6h ?? sObj.active ?? 0;
+      const act6h = sObj.active_count ?? sObj.active_count_6h ?? sObj.count_6h ?? sObj.active ?? 0;
       const sent6h = sObj.sentiment_6h ?? sObj.sentiment ?? 0;
       const hit1h = stInfo.hit_rate_1h ?? sObj.hit_rate_1h;
-      const avg1h = stInfo.avg_ret_1h ?? sObj.avg_ret_1h;
+      const avg1h = stInfo.avg_ret_1h ?? sObj.avg_move_1h_pct ?? sObj.avg_ret_1h;
       return `<tr>
         <td><strong>${esc(sLabel)}</strong></td>
         <td>${act6h}</td>
@@ -1237,31 +1243,38 @@
     const items = news.items || [];
     document.getElementById("news-tbody").innerHTML = items.slice(0, 40).map(n => `<tr>
       <td><strong>${esc(n.source || "")}</strong><div class="sub">${esc(n.sphere || "")}</div></td>
-      <td>${(n.coins || []).join(", ") || "-"}</td>
+      <td>${(n.coins || []).join(", ") || n.market || "-"}</td>
       <td class="${cls(n.sentiment)}">${signed(n.sentiment)}</td>
       <td>${esc(n.title || "")}</td>
     </tr>`).join("") || `<tr><td colspan="4" class="muted">Geen nieuwsberichten.</td></tr>`;
 
     const fac = d.idea_factory || {};
-    const best = fac.best_candidate;
+    const cands = fac.candidates || fac.top_5 || [];
+    const best = fac.best_candidate || cands[0] || null;
+    const bestOos = best ? (best.oos_return_pct ?? best.oos_pnl_pct ?? 0) : 0;
     const bestLabel = best
-      ? `${best.version != null ? `v${best.version}` : (best.id != null ? `#${best.id}` : (best.archetype || "kandidaat"))} (score ${best.score ?? "-"}, OOS ${signed(best.oos_return_pct)}%)`
+      ? `${best.version != null ? `v${best.version}` : (best.id != null ? `#${best.id}` : (best.archetype || "kandidaat"))} (score ${best.score ?? "-"}, OOS ${signed(bestOos)}%)`
       : "geen";
+    const passedCnt = fac.gate_passed_count ?? cands.filter(x => x.gate_passed || x.gate?.passed).length;
     document.getElementById("factory-summary").textContent = fac.last_run
-      ? `Laatste run: ${fmtTime(fac.last_run)} · ${fac.run_count || 0} getest · ${fac.gate_passed_count || 0} door validatiepoort · Beste kandidaat: ${bestLabel}`
+      ? `Laatste run: ${fmtTime(fac.last_run)} · ${fac.run_count || 0} getest · ${passedCnt} door validatiepoort · Beste kandidaat: ${bestLabel}`
       : "Nog niet gedraaid. Klik op 'Start Idea Factory'.";
-    const cands = fac.candidates || [];
     document.getElementById("factory-tbody").innerHTML = cands.slice(0, 25).map((c, idx) => {
       const candId = c.version != null ? `v${c.version}` : (c.id != null ? `#${c.id}` : `#${idx + 1}`);
+      const oosPct = c.oos_return_pct ?? c.oos_pnl_pct;
+      const winPct = c.win_rate ?? c.oos_win_rate;
+      const ddPct = c.max_dd_pct ?? c.oos_dd_pct;
+      const trCnt = c.trades ?? c.oos_trades;
+      const isPassed = Boolean(c.gate_passed ?? c.gate?.passed);
       return `<tr>
         <td><strong>${esc(candId)}</strong></td>
         <td>${esc(c.archetype || "-")}</td>
         <td class="num">${c.score ?? "-"}</td>
-        <td class="num ${cls(c.oos_return_pct)}">${c.oos_return_pct != null ? signed(c.oos_return_pct) + "%" : "-"}</td>
-        <td>${c.win_rate != null ? c.win_rate + "%" : "-"}</td>
-        <td class="neg">${c.max_dd_pct != null ? Number(c.max_dd_pct).toFixed(1) + "%" : "-"}</td>
-        <td>${c.trades ?? "-"}</td>
-        <td>${c.gate_passed ? `<span class="pill ok">GESLAAGD</span>` : `<span class="pill bad">AFGEWEZEN</span>`}</td>
+        <td class="num ${cls(oosPct)}">${oosPct != null ? signed(oosPct) + "%" : "-"}</td>
+        <td>${winPct != null ? winPct + "%" : "-"}</td>
+        <td class="neg">${ddPct != null ? Number(ddPct).toFixed(1) + "%" : "-"}</td>
+        <td>${trCnt ?? "-"}</td>
+        <td>${isPassed ? `<span class="pill ok">GESLAAGD</span>` : `<span class="pill bad">AFGEWEZEN</span>`}</td>
       </tr>`;
     }).join("") || `<tr><td colspan="8" class="muted">Geen kandidaten.</td></tr>`;
 
