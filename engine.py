@@ -4025,6 +4025,10 @@ class TradingEngine:
             learning_lessons.append(
                 "Code-voorstel (engine.py): strengere Extreme Fear dip-poort & lagere size op BOLLINGER_DIP (terugkerend verliespatroon)."
             )
+        if not passed_cands and best_if:
+            learning_lessons.append(
+                f"Promotie-check v{ver} -> v{ver + 1}: beste kandidaat heeft nog OOS {float(best_if.get('oos_pnl_pct') or 0.0):+.2f}% (vereist: positieve poort + edge)."
+            )
 
         suggestions.insert(0, "Leerstatus: " + " | ".join(learning_lessons))
         report_dict = {
