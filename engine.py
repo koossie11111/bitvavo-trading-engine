@@ -4029,7 +4029,10 @@ class TradingEngine:
             learning_lessons.append(
                 f"Promotie-check v{ver} -> v{ver + 1}: beste kandidaat heeft nog OOS {float(best_if.get('oos_pnl_pct') or 0.0):+.2f}% (vereist: positieve poort + edge)."
             )
-
+        if not best_if:
+            learning_lessons.append(
+                "IF-status: nog geen afgeronde best_if in huidige sessie/run; check of de run afrondt zonder tussentijdse herstart."
+            )
         suggestions.insert(0, "Leerstatus: " + " | ".join(learning_lessons))
         for _ll in learning_lessons:
             suggestions.append(f"Leerles: {_ll}")        
