@@ -3763,8 +3763,85 @@ class TradingEngine:
             rng = random.Random(seed)
 
             results, bts, seen, accepted_params = [], {}, set(), []
-            sent_now = self.get_sentiment_context()
+            sent_now = self.get_sentiment_context()            
             seed_p = dict(base_p)
+            rep_now = self.build_improvement_report().get("report") or {}
+            by_exit_now = (rep_now.get("closed_trades_summary") or {}).get("by_exit_reason") or {}
+            stop_loss_now = float((by_exit_now.get("stop") or {}).get("pnl_eur") or 0.0) + float((by_exit_now.get("trailing_stop") or {}).get("pnl_eur") or 0.0)
+            if stop_loss_now < 0:
+                seed_p["atr_stop"] = round(min(4.5, float(seed_p.get("atr_stop", 2.75) or 2.75) * 1.12), 2)
+                seed_p["atr_trail"] = round(min(4.2, float(seed_p.get("atr_trail", 2.35) or 2.35) * 1.10), 2)
+                seed_p["adx_trend"] = round(min(38.0, float(seed_p.get("adx_trend", 23.0) or 23.0) + 1.5), 1)
+                seed_p["adx_range"] = round(max(12.0, float(seed_p.get("adx_range", 22.0) or 22.0) - 1.5), 1)
+            if float(sent_now.get("breadth_pct", 50.0) or 50.0) < 35.0 or int(sent_now.get("fng_score", 50) or 50) <= 20:
+                seed_p["rsi_range_max"] = round(max(18.0, float(seed_p.get("rsi_range_max", 36.0) or 36.0) - 4.0), 1)
+                seed_p["be_trigger_pct"] = round(max(0.9, float(seed_p.get("be_trigger_pct", 1.35) or 1.35) - 0.20), 2)
+            seed_p = sanitize_params(seed_p)
+
+            if sent_now["fng_score"] <= 25 or sent_now["range_count"] > sent_now["trend_count"]:
+                arch_keys = [
+                    "range_bb_mid_exit",
+                    "bollinger_mean_reversion",
+                    "dip_mean_reversion",
+                    "volatility_squeeze_expansion",
+                    "momentum_trend_only",
+                    "donchian_breakout_filtered",
+                    "volatility_combo_swing",
+                    "tight_risk_lock",
+                ]
+            else:
+                arch_keys = list(IDEA_ARCHETYPES.keys())
+
+            for i in range(iters):
+                arch = IDEA_ARCHETYPES[arch_keys[i % len(arch_keys)]]
+                if i == 0:
+                    candidate = dict(seed_p)
+                elif i < len(arch_keys):
+                    candidate = sanitize_params({**seed_p, **arch["overrides"], "engine": V2_ENGINE})
+                else:
+                    explore = i < (iters // 2)
+                    partner = results[rng.randrange(min(5, len(results)))]["params"] if (results and not explore) else None
+                    candidate = self._mutate(
+                        seed_p,
+                        arch["overrides"],
+                        rng,
+                        intensity=0.50 if explore else 0.30,
+                        scale=0.14 if explore else 0.06,
+                        partner=partner,
+                    )
+                key = json.dumps(candidate, sort_keys=True)
+                if key in seen:
+                    continue
+                if i >= len(arch_keys) and any(self._param_distance(candidate, prev) < 0.025 for prev in accepted_params[-30:]):
+                    continue
+                seen.add(key)
+                accepted_params.append(candidate)
+
+                bt = self.backtest_params(candidate, bundle=bundle)
+                oos, ins, rec = bt["out_of_sample"], bt["in_sample"], bt["recent_window"]
+                rid = f"IF-{len(results) + 1:03d}"
+                bts[rid] = bt
+                results.append({
+                    "id": rid,
+                    "archetype": "Seed-V2" if i == 0 else arch["label"],
+                    "score": bt["score"],
+                    "robust": bt["robust"],
+                    "oos_pnl_pct": oos["net_pnl_pct"],
+                    "oos_win_rate": oos["win_rate"],
+                    "oos_dd_pct": oos["max_dd_pct"],
+                    "oos_trades": oos["trades"],
+                    "pf_oos_pnl_pct": oos["net_pnl_pct"],
+                    "pf_oos_dd_pct": oos["max_dd_pct"],
+                    "pf_oos_trades": oos["trades"],
+                    "recent_pnl_pct": rec["net_pnl_pct"],
+                    "ins_pnl_pct": ins["net_pnl_pct"],
+                    "gate": None,
+                    "params": candidate,
+                })
+
+            results.sort(key=lambda r: (1 if r["robust"] else 0, r["score"]), reverse=True)
+```[cite: 3]
+
             rep_now = self.build_improvement_report().get("report") or {}
             by_exit_now = (rep_now.get("closed_trades_summary") or {}).get("by_exit_reason") or {}
             stop_loss_now = float((by_exit_now.get("stop") or {}).get("pnl_eur") or 0.0) + float((by_exit_now.get("trailing_stop") or {}).get("pnl_eur") or 0.0)
