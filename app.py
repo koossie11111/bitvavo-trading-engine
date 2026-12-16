@@ -387,13 +387,11 @@ def api_strategy_approve(payload: VersionPayload):
         raise HTTPException(status_code=404, detail="Strategieversie niet gevonden")
     return {"approved": True, "version": payload.version}
 
-
-engine._say(f"Idea Factory fout: {e} | {traceback.format_exc().splitlines()[-3:]}")
 def api_factory_run(payload: IdeaFactoryPayload):
     try:
         return engine.run_idea_factory(iterations=payload.iterations, promote_best=payload.promote_best)
     except Exception as e:
-        engine._say(f"Idea Factory fout: {e}")
+        engine._say(f"Idea Factory fout: {e} | {traceback.format_exc().splitlines()[-3:]}")
         raise HTTPException(status_code=400, detail=str(e))
 
 
