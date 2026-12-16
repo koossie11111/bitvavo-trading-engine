@@ -3568,33 +3568,50 @@ class TradingEngine:
         )
 
     def backtest_params(self, params, bundle=None):
-        p = sanitize_params({**params, "engine": V2_ENGINE})
-        bundle = bundle or self._backtest_bundle()
-        pm = bundle["pm"]
-        z = self._zones(pm)
-        d = z["days"]
+        p_in = params if isinstance(params, dict) else {}
+        p = sanitize_params({**p_in, "engine": V2_ENGINE})
+        raw_bundle = bundle if bundle is not None else self._backtest_bundle()
+        b_map = raw_bundle if isinstance(raw_bundle, dict) else {}
+        pm = b_map.get("pm")
+        if not isinstance(pm, dict):
+            pm = {}
+        raw_z = self._zones(pm)
+        z = raw_z if isinstance(raw_z, dict) else {}
+        raw_d = z.get("days")
+        d = raw_d if isinstance(raw_d, dict) else {}
 
-        val = self._sim(pm, p, z["t_v"], z["hs"], trades=True)
-        val_pnls = val.pop("trade_pnls", [])
+        raw_val = self._sim(pm, p, z.get("t_v"), z.get("hs"), trades=True)
+        val = raw_val if isinstance(raw_val, dict) else {}
+        raw_pnls = val.pop("trade_pnls", []) if isinstance(val, dict) else []
+        val_pnls = raw_pnls if isinstance(raw_pnls, (list, tuple)) else []
         val_cvar = compute_cvar(val_pnls, alpha=0.05)
-        val_m = self._monthly(val["net_pnl_pct"], d["val"])
-        val_ok = val["trades"] >= 6 and val["net_pnl_pct"] > 0 and val["max_dd_pct"] > -10.0
+        val_net = _fin(val.get("net_pnl_pct"), 0.0)
+        val_trades = _fin(val.get("trades"), 0.0)
+        val_dd = _fin(val.get("max_dd_pct"), 0.0)
+        val_m = self._monthly(val_net, d.get("val"))
+        val_ok = val_trades >= 6 and val_net > 0 and val_dd > -10.0
         skipped = not val_ok
         if val_ok:
-            ins = self._sim(pm, p, z["t0"], z["t_v"])
-            rec = self._sim(pm, p, z["t_mid"], z["hs"])
-            ins_m = self._monthly(ins["net_pnl_pct"], d["is"])
-            rec_m = self._monthly(rec["net_pnl_pct"], d["rec"])
-            dd_ref = min(val["max_dd_pct"], ins["max_dd_pct"])
+            raw_ins = self._sim(pm, p, z.get("t0"), z.get("t_v"))
+            ins = raw_ins if isinstance(raw_ins, dict) else {}
+            raw_rec = self._sim(pm, p, z.get("t_mid"), z.get("hs"))
+            rec = raw_rec if isinstance(raw_rec, dict) else {}
+            ins_net = _fin(ins.get("net_pnl_pct"), 0.0)
+            ins_dd = _fin(ins.get("max_dd_pct"), 0.0)
+            ins_trades = _fin(ins.get("trades"), 0.0)
+            rec_net = _fin(rec.get("net_pnl_pct"), 0.0)
+            ins_m = self._monthly(ins_net, d.get("is"))
+            rec_m = self._monthly(rec_net, d.get("rec"))
+            dd_ref = min(val_dd, ins_dd)
             # Staartrisico-penalty op CVaR-95% (uitgedrukt in % van startkapitaal)
-            cvar_penalty = min(0.0, (float(val_cvar or 0.0) / max(1.0, self.start_capital)) * 100.0) * 1.5
+            cvar_penalty = min(0.0, (_fin(val_cvar, 0.0) / max(1.0, float(self.start_capital or 1.0))) * 100.0) * 1.5
             score = 0.5 * val_m + 0.3 * ins_m + 0.2 * rec_m + 0.5 * dd_ref + cvar_penalty
-            score -= 1.5 if ins["trades"] < 10 else 0.0
-            robust = ins["max_dd_pct"] > -12.0 and rec["net_pnl_pct"] >= -2.0
+            score -= 1.5 if ins_trades < 10 else 0.0
+            robust = ins_dd > -12.0 and rec_net >= -2.0
         else:
             ins, rec = _empty_metrics(), _empty_metrics()
-            near_miss_bonus = -1.5 if (val["trades"] >= 4 and val["net_pnl_pct"] >= -2.5 and val["max_dd_pct"] > -12.0) else -5.0
-            score = val_m + 0.5 * val["max_dd_pct"] + near_miss_bonus
+            near_miss_bonus = -1.5 if (val_trades >= 4 and val_net >= -2.5 and val_dd > -12.0) else -5.0
+            score = val_m + 0.5 * val_dd + near_miss_bonus
             robust = False
         return {
             "params": p,
@@ -3603,16 +3620,11 @@ class TradingEngine:
             "recent_window": rec,
             "portfolio_oos": val,
             "cvar_95_eur": val_cvar,
-            "score": round(_fin(score), 3),
+            "score": round(_fin(score, 0.0), 3),
             "robust": bool(robust),
-            "skipped_is": skipped,
-            "markets": list(bundle["markets"]),
-            "fee_per_side_pct": FEE * 100,
-            "slippage_per_side_pct": SLIP * 100,
-            "days": d["total"],
-            "zones_days": d,
+            "skipped": bool(skipped),
         }
-
+        
     # ------------------------------------------------------------------ validatiepoort
     @staticmethod
     def _perturb_params(p, rng, rel=0.10):
