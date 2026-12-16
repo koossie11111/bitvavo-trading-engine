@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import threading
 import time
+import traceback
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
