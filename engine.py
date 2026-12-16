@@ -3031,7 +3031,7 @@ class TradingEngine:
                 try:
                     self.scan(source=source)
                 except Exception as e:
-                    self._say(f"Scan mislukt: {e}")
+                    self._say(f"Scan mislukt: {e} | {traceback.format_exc().splitlines()[-3:]}")
                 finally:
                     with self.lock:
                         self.is_scanning = False
