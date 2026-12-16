@@ -3777,23 +3777,21 @@ class TradingEngine:
             if float(sent_now.get("breadth_pct", 50.0) or 50.0) < 35.0 or int(sent_now.get("fng_score", 50) or 50) <= 20:
                 seed_p["rsi_range_max"] = round(max(18.0, float(seed_p.get("rsi_range_max", 36.0) or 36.0) - 4.0), 1)
                 seed_p["be_trigger_pct"] = round(max(0.9, float(seed_p.get("be_trigger_pct", 1.35) or 1.35) - 0.20), 2)
-            seed_p = sanitize_params(seed_p)
+                seed_p = sanitize_params(seed_p)
             if sent_now["fng_score"] <= 25 or sent_now["range_count"] > sent_now["trend_count"]:
                 seed_p["rsi_range_max"] = round(max(18.0, float(seed_p.get("rsi_range_max", 36.0)) - 3.0), 1)
                 seed_p["atr_stop"] = round(min(4.5, float(seed_p.get("atr_stop", 2.75)) * 1.08), 2)
                 seed_p["atr_trail"] = round(min(4.2, float(seed_p.get("atr_trail", 2.35)) * 1.08), 2)
                 seed_p = sanitize_params(seed_p)
-         if sent_now["fng_score"] <= 25 or sent_now["range_count"] > sent_now["trend_count"]:
-             arch_keys = [
-                 "range_bb_mid_exit",
-                 "bollinger_mean_reversion",
-                 "dip_mean_reversion",
-                 "tight_risk_lock",
-             ]
-                
+            if sent_now["fng_score"] <= 25 or sent_now["range_count"] > sent_now["trend_count"]:
+                arch_keys = [
+                    "range_bb_mid_exit",
+                    "bollinger_mean_reversion",
+                    "dip_mean_reversion",
+                    "tight_risk_lock",
+                ]
             else:
                 arch_keys = list(IDEA_ARCHETYPES.keys())
-
             for i in range(iters):
                 arch = IDEA_ARCHETYPES[arch_keys[i % len(arch_keys)]]
                 if i == 0:
