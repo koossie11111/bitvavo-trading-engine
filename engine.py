@@ -3811,7 +3811,7 @@ class TradingEngine:
                         arch["overrides"],
                         rng,
                         intensity=0.50 if explore else 0.30,
-                        scale=0.14 if explore else 0.06,
+                        scale=0.12 if explore else 0.04,
                         partner=partner,
                     )
                 key = json.dumps(candidate, sort_keys=True)
@@ -3878,7 +3878,7 @@ class TradingEngine:
                 key = json.dumps(candidate, sort_keys=True)
                 if key in seen:
                     continue
-                if i >= len(arch_keys) and any(self._param_distance(candidate, prev) < 0.025 for prev in accepted_params[-30:]):
+                if i >= len(arch_keys) and any(self._param_distance(candidate, prev) < 0.015 for prev in accepted_params[-30:]):
                     continue
                 seen.add(key)
                 accepted_params.append(candidate)
