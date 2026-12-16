@@ -3480,21 +3480,26 @@ class TradingEngine:
     def _backtest_bundle(self, bars=None):
         bars = int(bars or self.backtest_bars)
         with self._bt_lock:
-            c = self._bt_cache
-            if c and c["bars"] == bars and time.time() - c["ts"] < 1800:
+            raw_c = self._bt_cache
+            c = raw_c if isinstance(raw_c, dict) else {}
+            if c and c.get("bars") == bars and time.time() - float(c.get("ts") or 0.0) < 1800:
                 return c
-            markets = self._top_liquid_eur_markets(limit=25)
-            btc = self.history("BTC-EUR", "15m", bars)
+            raw_markets = self._top_liquid_eur_markets(limit=25)
+            markets = [m for m in raw_markets if isinstance(m, str)] if isinstance(raw_markets, (list, tuple)) else []
+            raw_btc = self.history("BTC-EUR", "15m", bars)
+            btc = raw_btc if hasattr(raw_btc, "__len__") and not isinstance(raw_btc, (str, bytes, dict)) else []
             if len(btc) < 300:
                 raise RuntimeError("Te weinig BTC-data voor backtest")
             drop = pd.DataFrame({"ts": btc["ts"], "btc_drop": (btc["close"].pct_change(4) * 100)})
             data = {}
             for m in markets:
                 try:
-                    d15 = btc if m == "BTC-EUR" else self.history(m, "15m", bars)
+                    raw_d15 = btc if m == "BTC-EUR" else self.history(m, "15m", bars)
+                    d15 = raw_d15 if hasattr(raw_d15, "__len__") and not isinstance(raw_d15, (str, bytes, dict)) else []
                     if len(d15) < 300:
                         continue
-                    d4 = add_4h_indicators(self.history(m, "4h", max(300, bars // 16 + 120)))
+                    raw_d4 = self.history(m, "4h", max(300, bars // 16 + 120))
+                    d4 = add_4h_indicators(raw_d4)
                     h4 = pd.DataFrame({"ts": d4["ts"] + 4 * 3600_000 - 15 * 60_000, "h4c": d4["close"], "h4e50": d4["ema50"]})
                     d = add_v2_indicators(d15)
                     d = pd.merge_asof(d.sort_values("ts"), h4.sort_values("ts"), on="ts")
@@ -3519,9 +3524,12 @@ class TradingEngine:
             pm = build_portfolio_matrix(data)
             if pm is None:
                 raise RuntimeError("Backtest-matrix is leeg")
-            bundle = {"pm": pm, "ts": time.time(), "bars": bars, "markets": list(pm["markets"])}
+            pm_d = pm if isinstance(pm, dict) else {}
+            pm_markets = pm_d.get("markets") if isinstance(pm_d.get("markets"), (list, tuple)) else []
+            pm_ts = pm_d.get("ts") if hasattr(pm_d.get("ts"), "__len__") and not isinstance(pm_d.get("ts"), (str, bytes, dict)) else []
+            bundle = {"pm": pm, "ts": time.time(), "bars": bars, "markets": list(pm_markets)}
             self._bt_cache = bundle
-            self._say(f"Backtest-data geladen: {len(data)}/{len(markets)} markten, {bars} bars/markt, {len(pm['ts'])} events")
+            self._say(f"Backtest-data geladen: {len(data)}/{len(markets)} markten, {bars} bars/markt, {len(pm_ts)} events")
             return bundle
 
     def _holdout_start(self, t0, t1):
@@ -3536,8 +3544,13 @@ class TradingEngine:
         return float(hs)
 
     def _zones(self, pm):
-        t0 = float(pm["ts"][0])
-        end = float(pm["ts"][-1]) + 1.0
+        pm_d = pm if isinstance(pm, dict) else {}
+        raw_ts = pm_d.get("ts")
+        ts_list = list(raw_ts) if hasattr(raw_ts, "__iter__") and not isinstance(raw_ts, (str, bytes, dict)) else []
+        if not ts_list:
+            ts_list = [0.0, 1.0]
+        t0 = float(ts_list[0])
+        end = float(ts_list[-1]) + 1.0
         hs = self._holdout_start(t0, end)
         t_v = t0 + 0.60 * (hs - t0)
         t_mid = t0 + 0.50 * (hs - t0)
