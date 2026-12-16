@@ -7,11 +7,10 @@ import os
 from pathlib import Path
 import threading
 import time
-import traceback
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from engine import TradingEngine
 from friday_desk import FridayDesk
@@ -26,90 +25,38 @@ TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "index.html"
 API_TOKEN = os.getenv("API_TOKEN", "").strip()
 DASHBOARD_PASSWORD = os.getenv("DASHBOARD_PASSWORD", "").strip()
 SESSION_SECRET = os.getenv("SESSION_SECRET", "").strip()
-TRUSTED_PROXY_HOPS = max(0, int(os.getenv("TRUSTED_PROXY_HOPS", "1")))
-ALLOW_UNPROTECTED_READS = os.getenv("ALLOW_UNPROTECTED_READS", "false").strip().lower() in ("1", "true", "yes", "on")
-PROTECT_READS = (
-    os.getenv("PROTECT_READS", "true").strip().lower() in ("1", "true", "yes", "on")
-    and not ALLOW_UNPROTECTED_READS
-)
+PROTECT_READS = os.getenv("PROTECT_READS", "false").strip().lower() in ("1", "true", "yes", "on")
 EXPOSE_NTFY_TOPIC = os.getenv("EXPOSE_NTFY_TOPIC", "false").strip().lower() in ("1", "true", "yes", "on")
-IS_PROD = os.getenv("RAILWAY_ENVIRONMENT") is not None or os.getenv("ENV", "").strip().lower() in ("prod", "production")
-
 COOKIE_NAME = "bitvavo_session"
 SESSION_TTL_SEC = 7 * 86400
 
+_DEV_FALLBACK_SECRET = os.urandom(32).hex()
 _RATE_LOCK = threading.Lock()
-_LOGIN_FAILURES: dict[str, deque[float]] = defaultdict(deque)
+_LOGIN_ATTEMPTS: dict[str, deque[float]] = defaultdict(deque)
 _MUTATE_ATTEMPTS: dict[str, deque[float]] = defaultdict(deque)
 
 
-def _validate_security_config() -> None:
-    if not DASHBOARD_PASSWORD and not API_TOKEN:
-        raise RuntimeError(
-            "Startup geweigerd: stel DASHBOARD_PASSWORD of API_TOKEN in (fail-closed)."
-        )
-    if DASHBOARD_PASSWORD:
-        if not SESSION_SECRET:
-            raise RuntimeError(
-                "Startup geweigerd: stel SESSION_SECRET in wanneer DASHBOARD_PASSWORD is ingesteld."
-            )
-        if hmac.compare_digest(SESSION_SECRET, DASHBOARD_PASSWORD):
-            raise RuntimeError(
-                "Startup geweigerd: SESSION_SECRET mag niet gelijk zijn aan DASHBOARD_PASSWORD."
-            )
-    if API_TOKEN and SESSION_SECRET and hmac.compare_digest(SESSION_SECRET, API_TOKEN):
-        raise RuntimeError(
-            "Startup geweigerd: SESSION_SECRET mag niet gelijk zijn aan API_TOKEN."
-        )
-
-
-_validate_security_config()
-
-
 def _client_ip(request: Request) -> str:
-    if TRUSTED_PROXY_HOPS > 0:
-        xff_raw = request.headers.get("x-forwarded-for") or ""
-        parts = [p.strip() for p in xff_raw.split(",") if p.strip()]
-        if len(parts) >= TRUSTED_PROXY_HOPS:
-            return parts[-TRUSTED_PROXY_HOPS]
-    if request.client and request.client.host:
-        return request.client.host.strip()
-    return "unknown"
+    xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    if xff:
+        return xff
+    return (request.client.host if request.client else "unknown") or "unknown"
 
 
-def _prune_and_check(store: dict[str, deque[float]], key: str, limit: int, window_sec: float, record: bool) -> bool:
+def _hit_rate_limit(store: dict[str, deque[float]], key: str, limit: int, window_sec: float) -> bool:
     now = time.monotonic()
     with _RATE_LOCK:
-        q = store.get(key)
-        if q is None:
-            if not record:
-                return False
-            q = deque()
-            store[key] = q
-
+        q = store[key]
         while q and (now - q[0]) > window_sec:
             q.popleft()
-
-        exceeded = len(q) >= limit
-        if record and not exceeded:
-            q.append(now)
-
-        if not q and key in store:
-            del store[key]
-
-        return exceeded
-
-
-def _is_rate_limited(store: dict[str, deque[float]], key: str, limit: int, window_sec: float) -> bool:
-    return _prune_and_check(store, key, limit=limit, window_sec=window_sec, record=False)
-
-
-def _record_rate_hit(store: dict[str, deque[float]], key: str, limit: int, window_sec: float) -> bool:
-    return _prune_and_check(store, key, limit=limit, window_sec=window_sec, record=True)
+        if len(q) >= limit:
+            return True
+        q.append(now)
+        return False
 
 
 def _signing_key() -> bytes:
-    seed = SESSION_SECRET or API_TOKEN or DASHBOARD_PASSWORD
+    seed = SESSION_SECRET or API_TOKEN or DASHBOARD_PASSWORD or _DEV_FALLBACK_SECRET
     return hashlib.sha256(f"bitvavo-session:{seed}".encode("utf-8")).digest()
 
 
@@ -138,6 +85,9 @@ def _valid_session_cookie(token: str | None) -> bool:
 
 
 def _is_authenticated(request: Request, x_api_key: str = "") -> bool:
+    if not DASHBOARD_PASSWORD and not API_TOKEN:
+        return engine.mode != "live"
+
     cookie_val = request.cookies.get(COOKIE_NAME)
     if DASHBOARD_PASSWORD and _valid_session_cookie(cookie_val):
         return True
@@ -152,16 +102,17 @@ def _is_authenticated(request: Request, x_api_key: str = "") -> bool:
 
 
 def _enforce_auth(request: Request, x_api_key: str = ""):
+    if not DASHBOARD_PASSWORD and not API_TOKEN and engine.mode == "live":
+        raise HTTPException(status_code=503, detail="Stel DASHBOARD_PASSWORD of API_TOKEN in voor live-mode")
     if not _is_authenticated(request, x_api_key=x_api_key):
         raise HTTPException(status_code=401, detail="Niet ingelogd of ongeldige API-sleutel")
 
 
 def require_token(request: Request, x_api_key: str = Header(default="")):
-    ip = _client_ip(request)
-    if _is_rate_limited(_MUTATE_ATTEMPTS, ip, limit=45, window_sec=60.0):
-        raise HTTPException(status_code=429, detail="Te veel verzoeken; probeer het over een minuut opnieuw")
     _enforce_auth(request, x_api_key=x_api_key)
-    _record_rate_hit(_MUTATE_ATTEMPTS, ip, limit=45, window_sec=60.0)
+    ip = _client_ip(request)
+    if _hit_rate_limit(_MUTATE_ATTEMPTS, ip, limit=45, window_sec=60.0):
+        raise HTTPException(status_code=429, detail="Te veel verzoeken; probeer het over een minuut opnieuw")
 
 
 def require_token_reads(request: Request, x_api_key: str = Header(default="")):
@@ -198,55 +149,48 @@ class SafeJSONResponse(JSONResponse):
         return super().render(_json_safe(content))
 
 
-app = FastAPI(
-    title="Bitvavo Trading Engine + F.R.I.D.A.Y.",
-    lifespan=lifespan,
-    default_response_class=SafeJSONResponse,
-    docs_url=None if IS_PROD else "/docs",
-    redoc_url=None if IS_PROD else "/redoc",
-    openapi_url=None if IS_PROD else "/openapi.json",
-)
+app = FastAPI(title="Bitvavo Trading Engine + F.R.I.D.A.Y.", lifespan=lifespan, default_response_class=SafeJSONResponse)
 
 
 class LoginPayload(BaseModel):
-    password: str = Field("", max_length=256)
-    api_key: str = Field("", max_length=256)
+    password: str = ""
+    api_key: str = ""
 
 
 class MarketPayload(BaseModel):
-    market: str = Field(..., pattern=r"^[A-Z0-9]{1,12}-EUR$")
+    market: str
 
 
 class DepositPayload(BaseModel):
-    amount: float = Field(..., gt=0, le=5000)
-    note: str = Field("Handmatige bijstorting via dashboard", min_length=1, max_length=120)
+    amount: float = 400.0
+    note: str = "Handmatige bijstorting via dashboard"
 
 
 class VersionPayload(BaseModel):
-    version: int = Field(..., ge=1, le=100000)
+    version: int
 
 
 class SwitchStrategyPayload(BaseModel):
-    version: int | None = Field(default=None, ge=1, le=100000)
+    version: int | None = None
     best_candidate: bool = False
     force: bool = False
 
 
 class IdeaFactoryPayload(BaseModel):
-    iterations: int = Field(120, ge=1, le=5000)
+    iterations: int = 120
     promote_best: bool = True
 
 
 class FridayCommandPayload(BaseModel):
-    command: str = Field(..., min_length=1, max_length=500)
+    command: str
 
 
 class FridayProposalPayload(BaseModel):
-    market: str = Field(..., pattern=r"^[A-Z0-9]{1,12}-EUR$")
-    side: str = Field("buy", pattern=r"^(buy|sell)$")
-    notional_eur: float | None = Field(default=None, gt=0, le=100000)
-    regime: str = Field("MANUAL_PROPOSAL", max_length=64)
-    rationale: str = Field("", max_length=400)
+    market: str
+    side: str = "buy"
+    notional_eur: float | None = None
+    regime: str = "MANUAL_PROPOSAL"
+    rationale: str = ""
 
 
 class FridayDecisionPayload(BaseModel):
@@ -272,8 +216,8 @@ def api_auth_status(request: Request, x_api_key: str = Header(default="")):
 @app.post("/api/login")
 def api_login(payload: LoginPayload, request: Request, response: Response):
     ip = _client_ip(request)
-    if _is_rate_limited(_LOGIN_FAILURES, ip, limit=10, window_sec=300.0):
-        raise HTTPException(status_code=429, detail="Te veel mislukte inlogpogingen; wacht even en probeer opnieuw")
+    if _hit_rate_limit(_LOGIN_ATTEMPTS, ip, limit=8, window_sec=300.0):
+        raise HTTPException(status_code=429, detail="Te veel inlogpogingen; wacht even en probeer opnieuw")
 
     pwd = (payload.password or "").strip()
     key = (payload.api_key or "").strip()
@@ -282,11 +226,10 @@ def api_login(payload: LoginPayload, request: Request, response: Response):
     key_ok = bool(API_TOKEN and key and hmac.compare_digest(key, API_TOKEN))
 
     if not pwd_ok and not key_ok:
-        _record_rate_hit(_LOGIN_FAILURES, ip, limit=10, window_sec=300.0)
         raise HTTPException(status_code=401, detail="Onjuist wachtwoord of API-sleutel")
 
     cookie_val = _create_session_cookie_value()
-    is_https = IS_PROD or bool(os.getenv("HTTPS_ONLY", ""))
+    is_https = os.getenv("RAILWAY_ENVIRONMENT") is not None or bool(os.getenv("HTTPS_ONLY", ""))
     response.set_cookie(
         key=COOKIE_NAME,
         value=cookie_val,
@@ -308,7 +251,7 @@ def api_logout(response: Response):
 @app.get("/api/status", dependencies=[Depends(require_token_reads)])
 def api_status():
     data = engine.status()
-    data["friday"] = desk.run_desk_brief(trigger_scan=False, sync_signals=False)
+    data["friday"] = desk.run_desk_brief(trigger_scan=False)
     data["friday_proposals"] = desk.list_proposals("pending")
     if not EXPOSE_NTFY_TOPIC:
         data.pop("ntfy_topic", None)
@@ -321,8 +264,6 @@ def api_deposit(payload: DepositPayload):
         return SafeJSONResponse(engine.deposit_eur(amount=payload.amount, note=payload.note))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    except Exception:
-        raise HTTPException(status_code=500, detail="Bijstorten mislukt")
 
 
 @app.get("/api/improvement-brief", dependencies=[Depends(require_token_reads)])
@@ -333,7 +274,7 @@ def api_improvement_brief():
 # ---------------- F.R.I.D.A.Y. Multi-Agent Desk Endpoints ----------------
 @app.get("/api/friday/brief", dependencies=[Depends(require_token_reads)])
 def api_friday_brief(scan: bool = False):
-    return SafeJSONResponse(desk.run_desk_brief(trigger_scan=scan, sync_signals=scan))
+    return SafeJSONResponse(desk.run_desk_brief(trigger_scan=scan))
 
 
 @app.post("/api/friday/command", dependencies=[Depends(require_token)])
@@ -342,8 +283,6 @@ def api_friday_command(payload: FridayCommandPayload):
         return SafeJSONResponse(desk.handle_command(payload.command))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    except Exception:
-        raise HTTPException(status_code=500, detail="Commando kon niet worden uitgevoerd")
 
 
 @app.get("/api/friday/proposals", dependencies=[Depends(require_token_reads)])
@@ -366,8 +305,6 @@ def api_friday_create_proposal(payload: FridayProposalPayload):
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    except Exception:
-        raise HTTPException(status_code=500, detail="Voorstel kon niet worden aangemaakt")
 
 
 @app.post("/api/friday/proposals/{proposal_id}/decide", dependencies=[Depends(require_token)])
@@ -376,8 +313,6 @@ def api_friday_decide_proposal(proposal_id: int, payload: FridayDecisionPayload)
         return SafeJSONResponse(desk.decide_proposal(proposal_id, approve=payload.approve))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    except Exception:
-        raise HTTPException(status_code=500, detail="Beslissing kon niet worden verwerkt")
 
 
 @app.post("/api/strategy/switch", dependencies=[Depends(require_token)])
@@ -391,8 +326,6 @@ def api_strategy_switch(payload: SwitchStrategyPayload):
     except ValueError as e:
         engine._say(f"Strategiewissel geweigerd: {e}")
         raise HTTPException(status_code=400, detail=str(e))
-    except Exception:
-        raise HTTPException(status_code=500, detail="Strategiewissel mislukt")
 
 
 @app.post("/api/strategy/validate", dependencies=[Depends(require_token)])
@@ -401,8 +334,8 @@ def api_strategy_validate(payload: VersionPayload):
         return engine.validate_version(payload.version)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    except Exception:
-        raise HTTPException(status_code=500, detail="Validatie mislukt")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/api/entries/resume", dependencies=[Depends(require_token)])
@@ -428,8 +361,6 @@ def api_buy(payload: MarketPayload):
         return engine.manual_buy(payload.market)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    except Exception:
-        raise HTTPException(status_code=500, detail="Kooporder mislukt")
 
 
 @app.post("/api/sell", dependencies=[Depends(require_token)])
@@ -438,16 +369,14 @@ def api_sell(payload: MarketPayload):
         return engine.manual_sell(payload.market)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    except Exception:
-        raise HTTPException(status_code=500, detail="Verkooporder mislukt")
 
 
 @app.post("/api/ai/propose", dependencies=[Depends(require_token)])
 def api_ai_propose():
     try:
         return engine.propose_ai_improvement()
-    except Exception:
-        raise HTTPException(status_code=400, detail="AI-voorstel kon niet worden gegenereerd")
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.post("/api/strategy/approve", dependencies=[Depends(require_token)])
@@ -463,8 +392,9 @@ def api_factory_run(payload: IdeaFactoryPayload):
     try:
         return engine.run_idea_factory(iterations=payload.iterations, promote_best=payload.promote_best)
     except Exception as e:
-       engine._say(f"Idea Factory fout opgetreden: {e} | {traceback.format_exc().splitlines()[-3:]}")
-        raise HTTPException(status_code=400, detail=f"Idea Factory run mislukt: {e}")
+        engine._say(f"Idea Factory fout: {e}")
+        raise HTTPException(status_code=400, detail=str(e))
+
 
 @app.get("/", response_class=HTMLResponse)
 def index():
