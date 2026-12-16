@@ -3835,7 +3835,7 @@ class TradingEngine:
             seed_p = dict(base_p)
             rep_now = self.build_improvement_report().get("report") or {}
             by_exit_now = (rep_now.get("closed_trades_summary") or {}).get("by_exit_reason") or {}
-                        raw_sent_now = self.get_sentiment_context()
+            raw_sent_now = self.get_sentiment_context()
             sent_now = raw_sent_now if isinstance(raw_sent_now, dict) else {}
             seed_p = dict(base_p)
             raw_rep_now = self.build_improvement_report()
