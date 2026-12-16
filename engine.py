@@ -371,6 +371,51 @@ TOURNAMENT_BOTS = {
             "be_trigger_pct": 1.25,
         },
     },
+    "bollinger_rebound": {
+        "name": "Bollinger Rebound",
+        "kind": "tech",
+        "params": {
+            **DEFAULT_PARAMS_V2,
+            "adx_range": 25.0,
+            "rsi_range_max": 37.0,
+            "vol_mult_range": 0.95,
+            "atr_stop": 2.85,
+            "atr_trail": 2.2,
+            "be_trigger_pct": 1.15,
+            "be_lock_pct": 0.75,
+            "rsi_exit": 76.0,
+        },
+    },
+    "breakout_guard": {
+        "name": "Breakout Guard",
+        "kind": "tech",
+        "params": {
+            **DEFAULT_PARAMS_V2,
+            "adx_trend": 26.0,
+            "adx_range": 23.0,
+            "rsi_range_max": 37.0,
+            "vol_mult_trend": 1.25,
+            "atr_stop": 2.4,
+            "atr_trail": 2.0,
+            "be_trigger_pct": 1.35,
+            "rsi_exit": 76.0,
+        },
+    },
+    "tight_risk_lock": {
+        "name": "Tight Risk-Lock",
+        "kind": "tech",
+        "params": {
+            **DEFAULT_PARAMS_V2,
+            "adx_trend": 25.0,
+            "vol_mult_trend": 1.2,
+            "atr_stop": 2.25,
+            "atr_trail": 2.25,
+            "be_trigger_pct": 1.15,
+            "be_lock_pct": 0.75,
+            "rsi_exit": 74.0,
+        },
+    },
+
 }
 
 
