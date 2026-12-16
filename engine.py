@@ -4388,9 +4388,9 @@ class TradingEngine:
         s_idx, e_idx = raw.find("{"), raw.rfind("}")
         if s_idx == -1 or e_idx == -1:
             raise ValueError(f"Geen JSON in AI-antwoord: {raw[:160]}")
-        parsed = json.loads(raw[s_idx : e_idx + 1])
-        params = sanitize_params({**parsed.get("params", {}), "engine": V2_ENGINE})
-        if self._strategy_exists(params):
+        p_raw = parsed.get("params", {}) if isinstance(parsed, dict) else {}
+        params = sanitize_params(p_raw if isinstance(p_raw, dict) else {}, **{"engine": V2_ENGINE})
+            if self._strategy_exists(params):
             return None
         bt = self.backtest_params(params, bundle=bundle)
         if bt["robust"]:
