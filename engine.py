@@ -3875,13 +3875,19 @@ class TradingEngine:
                 if i == 0:
                     candidate = dict(seed_p)
                 elif i < len(arch_keys):
-                    candidate = sanitize_params({**seed_p, **arch["overrides"], "engine": V2_ENGINE})
+                    ov = arch.get("overrides") if isinstance(arch, dict) and isinstance(arch.get("overrides"), dict) else {}
+                    candidate = sanitize_params({**seed_p, **ov, "engine": V2_ENGINE})
                 else:
                     explore = i < (iters // 2)
-                    partner = results[rng.randrange(min(5, len(results)))]["params"] if (results and not explore) else None
+                    partner = None
+                    if results and not explore:
+                        p_cand = results[rng.randrange(min(5, len(results)))]
+                        if isinstance(p_cand, dict) and isinstance(p_cand.get("params"), dict):
+                            partner = p_cand["params"]
+                    ov = arch.get("overrides") if isinstance(arch, dict) and isinstance(arch.get("overrides"), dict) else {}
                     candidate = self._mutate(
                         seed_p,
-                        arch["overrides"],
+                        ov,
                         rng,
                         intensity=0.50 if explore else 0.30,
                         scale=0.12 if explore else 0.04,
@@ -3896,23 +3902,27 @@ class TradingEngine:
                 accepted_params.append(candidate)
 
                 bt = self.backtest_params(candidate, bundle=bundle)
-                oos, ins, rec = bt["out_of_sample"], bt["in_sample"], bt["recent_window"]
+                bt_d = bt if isinstance(bt, dict) else {}
+                oos = bt_d.get("out_of_sample") if isinstance(bt_d.get("out_of_sample"), dict) else {}
+                ins = bt_d.get("in_sample") if isinstance(bt_d.get("in_sample"), dict) else {}
+                rec = bt_d.get("recent_window") if isinstance(bt_d.get("recent_window"), dict) else {}
                 rid = f"IF-{len(results) + 1:03d}"
-                bts[rid] = bt
+                bts[rid] = bt_d
+                arch_label = str(arch.get("label") or "onbekend") if isinstance(arch, dict) else "onbekend"
                 results.append({
                     "id": rid,
-                    "archetype": "Seed-V2" if i == 0 else arch["label"],
-                    "score": bt["score"],
-                    "robust": bt["robust"],
-                    "oos_pnl_pct": oos["net_pnl_pct"],
-                    "oos_win_rate": oos["win_rate"],
-                    "oos_dd_pct": oos["max_dd_pct"],
-                    "oos_trades": oos["trades"],
-                    "pf_oos_pnl_pct": oos["net_pnl_pct"],
-                    "pf_oos_dd_pct": oos["max_dd_pct"],
-                    "pf_oos_trades": oos["trades"],
-                    "recent_pnl_pct": rec["net_pnl_pct"],
-                    "ins_pnl_pct": ins["net_pnl_pct"],
+                    "archetype": "Seed-V2" if i == 0 else arch_label,
+                    "score": bt_d.get("score"),
+                    "robust": bool(bt_d.get("robust")),
+                    "oos_pnl_pct": oos.get("net_pnl_pct", 0.0),
+                    "oos_win_rate": oos.get("win_rate", 0.0),
+                    "oos_dd_pct": oos.get("max_dd_pct", 0.0),
+                    "oos_trades": oos.get("trades", 0),
+                    "pf_oos_pnl_pct": oos.get("net_pnl_pct", 0.0),
+                    "pf_oos_dd_pct": oos.get("max_dd_pct", 0.0),
+                    "pf_oos_trades": oos.get("trades", 0),
+                    "recent_pnl_pct": rec.get("net_pnl_pct", 0.0),
+                    "ins_pnl_pct": ins.get("net_pnl_pct", 0.0),
                     "gate": None,
                     "params": candidate,
                 })
