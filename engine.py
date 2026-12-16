@@ -3906,8 +3906,9 @@ class TradingEngine:
                     "params": candidate,
                 })
 
-            results.sort(key=lambda r: (1 if r["robust"] else 0, r["score"]), reverse=True)
-            top_5 = results[:5]
+            dict_results = [r for r in results if isinstance(r, dict)]
+            dict_results.sort(key=lambda r: (1 if r.get("robust") else 0, float(r.get("score") or -999.0)), reverse=True)
+            top_5 = dict_results[:5]
 
             try:
                 raw_prev = self._get("idea_factory_state", "{}") or "{}"
@@ -3917,30 +3918,43 @@ class TradingEngine:
                 prev_state = parsed_prev if isinstance(parsed_prev, dict) else {}
             except Exception:
                 prev_state = {}
-            total_tested = int(prev_state.get("total_tested", 0) or 0) + len(results)
+            total_tested = int(float(prev_state.get("total_tested", 0) or 0)) + len(dict_results)
+
             promoted_versions = []
             if promote_best:
                 validated = 0
-                for r in results:
-                    if validated >= self.gate["max_validations"] or not r["robust"]:
+                for r in dict_results:
+                    if not isinstance(r, dict):
+                        continue
+                    if validated >= self.gate["max_validations"] or not r.get("robust"):
                         break
+                    r_params = r.get("params")
+                    if not isinstance(r_params, dict):
+                        continue
                     validated += 1
-                    gate = self.validate_candidate(r["params"], bundle=bundle, fail_fast=True)
-                    r["gate"] = {"passed": gate["passed"], "reasons": gate["reasons"][:4]}
-                    if gate["passed"] and not self._strategy_exists(r["params"]):
-                        ho = gate.get("holdout") or {}
+                    gate = self.validate_candidate(r_params, bundle=bundle, fail_fast=True)
+                    if not isinstance(gate, dict):
+                        continue
+                    reasons = gate.get("reasons") if isinstance(gate.get("reasons"), (list, tuple)) else []
+                    r["gate"] = {"passed": bool(gate.get("passed")), "reasons": list(reasons)[:4]}
+                    if gate.get("passed") and not self._strategy_exists(r_params):
+                        ho = gate.get("holdout") if isinstance(gate.get("holdout"), dict) else {}
+                        r_id = str(r.get("id") or "")
+                        bt_item = bts.get(r_id) if isinstance(bts.get(r_id), dict) else {}
+                        r_arch = str(r.get("archetype") or "onbekend")
                         v = self._insert_strategy(
-                            r["params"], "candidate", "idea_factory", r["score"],
-                            {"candidate": bts[r["id"]], "gate": gate},
-                            f"Idea Factory ({r['archetype']}): hold-out {ho.get('net_pnl_pct', 0):+.2f}% "
-                            f"({ho.get('trades', 0)}t), zoek-OOS {r['oos_pnl_pct']:+.2f}%, folds {gate.get('folds_positive')}/4",
-                            f"IF-{r['archetype']}",
+                            r_params, "candidate", "idea_factory", r.get("score"),
+                            {"candidate": bt_item, "gate": gate},
+                            f"Idea Factory ({r_arch}): hold-out {_fin(ho.get('net_pnl_pct'), 0.0):+.2f}% "
+                            f"({_fin(ho.get('trades'), 0):.0f}t), zoek-OOS {_fin(r.get('oos_pnl_pct'), 0.0):+.2f}%, folds {gate.get('folds_positive')}/4",
+                            f"IF-{r_arch}",
                         )
                         promoted_versions.append(v)
-            best = top_5[0] if top_5 else None
+
+            best = top_5[0] if (top_5 and isinstance(top_5[0], dict)) else None
             state_payload = {
                 "last_run": now_iso(),
-                "run_count": len(results),
+                "run_count": len(dict_results),
                 "total_tested": total_tested,
                 "archetypes_count": len(IDEA_ARCHETYPES),
                 "top_5": top_5,
@@ -3951,14 +3965,18 @@ class TradingEngine:
             self._set("idea_factory_state", json.dumps(state_payload))
             if best:
                 gate_txt = ""
-                if best.get("gate"):
-                    gate_txt = " | poort: " + ("GESLAAGD" if best["gate"]["passed"] else "AFGEWEZEN " + "; ".join(best["gate"]["reasons"][:2]))
+                best_gate = best.get("gate")
+                if isinstance(best_gate, dict):
+                    gate_reasons = best_gate.get("reasons")
+                    reason_str = "; ".join(str(x) for x in (gate_reasons if isinstance(gate_reasons, (list, tuple)) else [])[:2])
+                    gate_txt = " | poort: " + ("GESLAAGD" if best_gate.get("passed") else "AFGEWEZEN " + reason_str)
                 self._say(
-                    f"Idea Factory klaar: {len(results)} combinaties (totaal {total_tested}), beste: {best['archetype']} "
-                    f"(zoek-OOS {best['oos_pnl_pct']:+.2f}%, score {best['score']}){gate_txt}"
+                    f"Idea Factory klaar: {len(dict_results)} combinaties (totaal {total_tested}), beste: {best.get('archetype', 'onbekend')} "
+                    f"(zoek-OOS {float(best.get('oos_pnl_pct') or 0.0):+.2f}%, score {best.get('score')}){gate_txt}"
                     + (f" -> kandidaten v{promoted_versions}" if promoted_versions else "")
                 )
             return state_payload
+
         finally:
             with self.lock:
                 self._factory_running = False
