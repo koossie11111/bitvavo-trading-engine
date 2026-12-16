@@ -1849,7 +1849,10 @@ class TradingEngine:
                     "SELECT market, COUNT(*) AS n FROM trades WHERE status='open' GROUP BY market HAVING n > 1"
                 ).fetchall()
             ]
-        expected_cash_approx = round(self.start_capital + closed_pnl - open_cost, 2)
+        dep_row = c.execute("SELECT value FROM state WHERE key='deposited_eur'").fetchone()
+        deposited_eur = float(dep_row["value"]) if dep_row and dep_row["value"] is not None else 0.0
+        base_capital = float(self.start_capital) if deposited_eur == 0.0 else float(self.start_capital)
+        expected_cash_approx = round(base_capital + closed_pnl - open_cost, 2)
         cash_drift = round(db_cash - expected_cash_approx, 2)
         issues = []
         if db_cash < -0.01:
@@ -1908,6 +1911,9 @@ class TradingEngine:
             self.start_capital = round(float(self.start_capital) + amt, 2)
             c.execute("INSERT OR REPLACE INTO state VALUES('cash',?)", (str(new_cash),))
             c.execute("INSERT OR REPLACE INTO state VALUES('start_capital',?)", (str(self.start_capital),))
+            cur_dep = c.execute("SELECT value FROM state WHERE key='deposited_eur'").fetchone()
+            new_dep = round((float(cur_dep["value"]) if cur_dep and cur_dep["value"] is not None else 0.0) + amt, 2)
+            c.execute("INSERT OR REPLACE INTO state VALUES('deposited_eur',?)", (str(new_dep),))
             cur_day_eq = c.execute("SELECT value FROM state WHERE key='day_equity'").fetchone()
             if cur_day_eq and cur_day_eq["value"] is not None:
                 new_day_eq = round(float(cur_day_eq["value"]) + amt, 6)
