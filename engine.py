@@ -3783,17 +3783,14 @@ class TradingEngine:
                 seed_p["atr_stop"] = round(min(4.5, float(seed_p.get("atr_stop", 2.75)) * 1.08), 2)
                 seed_p["atr_trail"] = round(min(4.2, float(seed_p.get("atr_trail", 2.35)) * 1.08), 2)
                 seed_p = sanitize_params(seed_p)
-            if sent_now["fng_score"] <= 25 or sent_now["range_count"] > sent_now["trend_count"]:
-                arch_keys = [
-                    "range_bb_mid_exit",
-                    "bollinger_mean_reversion",
-                    "dip_mean_reversion",
-                    "volatility_squeeze_expansion",
-                    "momentum_trend_only",
-                    "donchian_breakout_filtered",
-                    "volatility_combo_swing",
-                    "tight_risk_lock",
-                ]
+         if sent_now["fng_score"] <= 25 or sent_now["range_count"] > sent_now["trend_count"]:
+             arch_keys = [
+                 "range_bb_mid_exit",
+                 "bollinger_mean_reversion",
+                 "dip_mean_reversion",
+                 "tight_risk_lock",
+             ]
+                
             else:
                 arch_keys = list(IDEA_ARCHETYPES.keys())
 
