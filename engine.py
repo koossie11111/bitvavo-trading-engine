@@ -3965,7 +3965,11 @@ class TradingEngine:
 
     def get_idea_factory_state(self):
         try:
-            raw = json.loads(self._get("idea_factory_state", "{}") or "{}")
+            raw = self._get("idea_factory_state", "{}") or "{}"
+            while isinstance(raw, str):
+                raw = json.loads(raw)
+            if not isinstance(raw, dict):
+                raw = {}
         except Exception:
             raw = {}
         top_5 = raw.get("top_5", []) or []
