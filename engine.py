@@ -17,6 +17,7 @@ import re
 import sqlite3
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
