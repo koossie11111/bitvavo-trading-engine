@@ -3861,10 +3861,6 @@ class TradingEngine:
             rng = random.Random(seed)
 
             results, bts, seen, accepted_params = [], {}, set(), []
-            sent_now = self.get_sentiment_context()            
-            seed_p = dict(base_p)
-            rep_now = self.build_improvement_report().get("report") or {}
-            by_exit_now = (rep_now.get("closed_trades_summary") or {}).get("by_exit_reason") or {}
             raw_sent_now = self.get_sentiment_context()
             sent_now = raw_sent_now if isinstance(raw_sent_now, dict) else {}
             seed_p = dict(base_p)
@@ -3901,11 +3897,11 @@ class TradingEngine:
             else:
                 arch_keys = list(IDEA_ARCHETYPES.keys())
             for i in range(iters):
-                arch = IDEA_ARCHETYPES[arch_keys[i % len(arch_keys)]]
+                arch = IDEA_ARCHETYPES.get(arch_keys[i % len(arch_keys)], {})
+                ov = arch.get("overrides") if isinstance(arch, dict) and isinstance(arch.get("overrides"), dict) else {}
                 if i == 0:
                     candidate = dict(seed_p)
                 elif i < len(arch_keys):
-                    ov = arch.get("overrides") if isinstance(arch, dict) and isinstance(arch.get("overrides"), dict) else {}
                     candidate = sanitize_params({**seed_p, **ov, "engine": V2_ENGINE})
                 else:
                     explore = i < (iters // 2)
@@ -3914,7 +3910,6 @@ class TradingEngine:
                         p_cand = results[rng.randrange(min(5, len(results)))]
                         if isinstance(p_cand, dict) and isinstance(p_cand.get("params"), dict):
                             partner = p_cand["params"]
-                    ov = arch.get("overrides") if isinstance(arch, dict) and isinstance(arch.get("overrides"), dict) else {}
                     candidate = self._mutate(
                         seed_p,
                         ov,
