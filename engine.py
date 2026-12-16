@@ -3421,7 +3421,7 @@ class TradingEngine:
                     if s.get("regime") == "BOLLINGER_DIP" and sent["fng_score"] <= 15:
                         size_mult *= 0.85
                         if "_v2_stop_mult" in s:
-                        s["_v2_stop_mult"] = max(float(s["_v2_stop_mult"]), 1.20)
+                            s["_v2_stop_mult"] = max(float(s["_v2_stop_mult"]), 1.20)
                     mdp_gamma = 0.92
                     mdp_wp = _fin(s.get("win_prob"), 52.0) / 100.0
                     mdp_rsi = _fin(s.get("rsi"), 50.0)
