@@ -843,7 +843,7 @@ def build_portfolio_matrix(data):
     order = np.lexsort((mat[:, _MK], mat[:, 0]))
     mat = mat[order]
     return {"mat": mat, "markets": markets, "ts": mat[:, 0].copy()}
-def _v2_initial_stop_mult(self, p, regime):
+def _v2_initial_stop_mult(self, p, regime=None):
         base = float(p["atr_stop"])
         if regime in ("RANGE", "REBOUND", "BOLLINGER_DIP"):
             return max(base, 3.10)
