@@ -3916,7 +3916,7 @@ class TradingEngine:
                 prev_state = parsed_prev if isinstance(parsed_prev, dict) else {}
             except Exception:
                 prev_state = {}
-            total_tested = int(prev_state.get("total_tested", 0) or 0) + len(results
+            total_tested = int(prev_state.get("total_tested", 0) or 0) + len(results)
             promoted_versions = []
             if promote_best:
                 validated = 0
@@ -3936,7 +3936,6 @@ class TradingEngine:
                             f"IF-{r['archetype']}",
                         )
                         promoted_versions.append(v)
-
             best = top_5[0] if top_5 else None
             state_payload = {
                 "last_run": now_iso(),
