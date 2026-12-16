@@ -3391,6 +3391,7 @@ class TradingEngine:
                         if mr_ok is None:
                             mr_ok = (z_val <= -1.35) and (rsi_f <= 38.0) and (adx_f <= 28.0) and (vol_f >= 0.85)
                             mr_reason = f"Z={z_val:.2f}, RSI={rsi_f:.1f}, ADX={adx_f:.1f}"
+                        size_mult = 1.0
                         if not mr_ok:
                             s["_entry"] = False
                             s["signal"] = "WACHT"
