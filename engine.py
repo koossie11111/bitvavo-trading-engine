@@ -3839,19 +3839,6 @@ class TradingEngine:
                     "params": candidate,
                 })
 
-            results.sort(key=lambda r: (1 if r["robust"] else 0, r["score"]), reverse=True)
-```[cite: 3]
-
-            rep_now = self.build_improvement_report().get("report") or {}
-            by_exit_now = (rep_now.get("closed_trades_summary") or {}).get("by_exit_reason") or {}
-            stop_loss_now = float((by_exit_now.get("stop") or {}).get("pnl_eur") or 0.0) + float((by_exit_now.get("trailing_stop") or {}).get("pnl_eur") or 0.0)
-            if stop_loss_now < 0:
-                seed_p["stop_atr_mult"] = round(min(3.5, float(seed_p.get("stop_atr_mult", 1.8) or 1.8) * 1.15), 2)
-                seed_p["min_adx"] = round(min(32.0, float(seed_p.get("min_adx", 18.0) or 18.0) + 2.0), 1)
-            if float(sent_now.get("breadth_pct", 50.0) or 50.0) < 35.0:
-                seed_p["size_pct"] = round(max(4.0, float(seed_p.get("size_pct", 10.0) or 10.0) * 0.85), 2)
-                accepted_params.append(sanitize_params(seed_p))
-
             if sent_now["fng_score"] <= 25 or sent_now["range_count"] > sent_now["trend_count"]:
                 arch_keys = [
                     "range_bb_mid_exit",
@@ -3865,30 +3852,31 @@ class TradingEngine:
                 ]
             else:
                 arch_keys = list(IDEA_ARCHETYPES.keys())
-                for i in range(iters):
-                    if i == 0 and accepted_params:
-                        candidate = dict(accepted_params[0])
-                    elif i < len(arch_keys):
-                        arch = IDEA_ARCHETYPES[arch_keys[i % len(arch_keys)]]
-                        candidate = sanitize_params({**base_p, **arch["overrides"], "engine": V2_ENGINE})
-                    else:
-                        explore = i < (iters // 2)
-                        partner = results[rng.randrange(min(5, len(results)))]["params"] if (results and not explore) else None
-                        candidate = self._mutate(
-                            base_p,
-                            arch["overrides"],
-                            rng,
-                            intensity=0.50 if explore else 0.30,
-                            scale=0.14 if explore else 0.06,
-                            partner=partner,
-                        )
-                    key = json.dumps(candidate, sort_keys=True)
-                    if key in seen:
-                        continue
-                    if i >= len(arch_keys) and any(self._param_distance(candidate, prev) < 0.025 for prev in accepted_params[-30:]):
-                        continue
-                    seen.add(key)
-                    accepted_params.append(candidate)
+
+            for i in range(iters):
+                arch = IDEA_ARCHETYPES[arch_keys[i % len(arch_keys)]]
+                if i == 0:
+                    candidate = dict(seed_p)
+                elif i < len(arch_keys):
+                    candidate = sanitize_params({**seed_p, **arch["overrides"], "engine": V2_ENGINE})
+                else:
+                    explore = i < (iters // 2)
+                    partner = results[rng.randrange(min(5, len(results)))]["params"] if (results and not explore) else None
+                    candidate = self._mutate(
+                        seed_p,
+                        arch["overrides"],
+                        rng,
+                        intensity=0.50 if explore else 0.30,
+                        scale=0.14 if explore else 0.06,
+                        partner=partner,
+                    )
+                key = json.dumps(candidate, sort_keys=True)
+                if key in seen:
+                    continue
+                if i >= len(arch_keys) and any(self._param_distance(candidate, prev) < 0.025 for prev in accepted_params[-30:]):
+                    continue
+                seen.add(key)
+                accepted_params.append(candidate)
 
                 bt = self.backtest_params(candidate, bundle=bundle)
                 oos, ins, rec = bt["out_of_sample"], bt["in_sample"], bt["recent_window"]
@@ -3896,7 +3884,7 @@ class TradingEngine:
                 bts[rid] = bt
                 results.append({
                     "id": rid,
-                    "archetype": arch["label"],
+                    "archetype": "Seed-V2" if i == 0 else arch["label"],
                     "score": bt["score"],
                     "robust": bt["robust"],
                     "oos_pnl_pct": oos["net_pnl_pct"],
