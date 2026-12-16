@@ -845,10 +845,17 @@ def build_portfolio_matrix(data):
     mat = mat[order]
     return {"mat": mat, "markets": markets, "ts": mat[:, 0].copy()}
 def _v2_initial_stop_mult(self, p, regime=None):
-        base = float(p["atr_stop"])
-        if regime in ("RANGE", "REBOUND", "BOLLINGER_DIP"):
-            return max(base, 3.10)
-        return max(base, 2.35)
+    if isinstance(p, str):
+        try:
+            p = json.loads(p)
+        except Exception:
+            p = {}
+    if not isinstance(p, dict):
+        p = {}
+    base = float(p.get("atr_stop", 2.75) or 2.75)
+    if regime in ("RANGE", "REBOUND", "BOLLINGER_DIP"):
+        return max(base, 3.10)
+    return max(base, 2.35)
 def _v2_evaluate_position_step(
     entry, high_seen, stop, price, low_px, high_px, atr_v, rsi_v, bbm_v, prev_high_v,
     regime, bars_held, p, fng_score=50, breadth_pct=50.0, trail_mult=1.0,
