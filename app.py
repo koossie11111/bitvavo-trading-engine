@@ -461,11 +461,9 @@ def api_strategy_approve(payload: VersionPayload):
 def api_factory_run(payload: IdeaFactoryPayload):
     try:
         return engine.run_idea_factory(iterations=payload.iterations, promote_best=payload.promote_best)
-    except Exception:
-        engine._say("Idea Factory fout opgetreden")
-        raise HTTPException(status_code=400, detail="Idea Factory run mislukt")
-
-
+    except Exception as e:
+        engine._say(f"Idea Factory fout opgetreden: {e}")
+        raise HTTPException(status_code=400, detail=f"Idea Factory run mislukt: {e}")
 
 @app.get("/", response_class=HTMLResponse)
 def index():
