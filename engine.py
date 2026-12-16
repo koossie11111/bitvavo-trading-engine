@@ -802,10 +802,13 @@ def estimate_setup_probability(regime, adx_v, rsi_v, rsi_norm_v, ibs_v, vol_rati
 
     if fng_score is not None:
         fg = int(fng_score)
-        if fg <= 22 and regime in ("RANGE", "REBOUND", "BOLLINGER_DIP"):
-            score += 3.5
+        if fg <= 12 and regime in ("RANGE", "REBOUND", "BOLLINGER_DIP"):
+            score -= 2.0
+        elif fg <= 22 and regime in ("RANGE", "REBOUND", "BOLLINGER_DIP") and rsi_v <= 32.0:
+            score += 1.5
         elif fg >= 80:
             score -= 4.5
+
 
     return round(max(15.0, min(88.0, score)), 1)
 
@@ -840,13 +843,11 @@ def build_portfolio_matrix(data):
     order = np.lexsort((mat[:, _MK], mat[:, 0]))
     mat = mat[order]
     return {"mat": mat, "markets": markets, "ts": mat[:, 0].copy()}
-
-
-def _v2_initial_stop_mult(p, regime):
-    base = float(p["atr_stop"])
-    return max(base, 2.85) if regime in ("RANGE", "REBOUND", "BOLLINGER_DIP") else max(base, 2.25)
-
-
+def _v2_initial_stop_mult(self, p, regime):
+        base = float(p["atr_stop"])
+        if regime in ("RANGE", "REBOUND", "BOLLINGER_DIP"):
+            return max(base, 3.10)
+        return max(base, 2.35)
 def _v2_evaluate_position_step(
     entry, high_seen, stop, price, low_px, high_px, atr_v, rsi_v, bbm_v, prev_high_v,
     regime, bars_held, p, fng_score=50, breadth_pct=50.0, trail_mult=1.0,
