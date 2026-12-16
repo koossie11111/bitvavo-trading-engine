@@ -3410,14 +3410,14 @@ class TradingEngine:
                             s["signal"] = "WACHT"
                             s["reason"] = f"Extreme Fear/Breedte-dipfilter (F&G {sent['fng_score']}, breedte {sent['breadth_pct']}%, RSI {rsi_chk:.1f}, Z {z_chk:.2f})"
                             continue
-            is_fast_mover = bool(
-                abs(_fin(s.get("ret_1h", s.get("chg_1h")), 0.0)) >= 0.025
-                or abs(_fin(s.get("ret_4h", s.get("chg_4h")), 0.0)) >= 0.045
-            )
-            fast_rsi = _fin(s.get("rsi"), 50.0)
-            fast_boost = _fin(s.get("fast_boost"), 0.0)
-            if is_fast_mover and sent["breadth_pct"] >= 35.0 and fast_rsi <= 68.0:
-                size_mult *= 1.12 if fast_boost > 0 else 1.06 
+                    is_fast_mover = bool(
+                    abs(_fin(s.get("ret_1h", s.get("chg_1h")), 0.0)) >= 0.025
+                    or abs(_fin(s.get("ret_4h", s.get("chg_4h")), 0.0)) >= 0.045
+                    )
+                    fast_rsi = _fin(s.get("rsi"), 50.0)
+                    fast_boost = _fin(s.get("fast_boost"), 0.0)
+                    if is_fast_mover and sent["breadth_pct"] >= 35.0 and fast_rsi <= 68.0:
+                    size_mult *= 1.12 if fast_boost > 0 else 1.06 
                     mdp_gamma = 0.92
                     mdp_wp = _fin(s.get("win_prob"), 52.0) / 100.0
                     mdp_rsi = _fin(s.get("rsi"), 50.0)
