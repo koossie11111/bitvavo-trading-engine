@@ -3526,7 +3526,8 @@ class TradingEngine:
             robust = ins["max_dd_pct"] > -12.0 and rec["net_pnl_pct"] >= -2.0
         else:
             ins, rec = _empty_metrics(), _empty_metrics()
-            score = val_m + 0.5 * val["max_dd_pct"] - 5.0
+            near_miss_bonus = -1.5 if (val["trades"] >= 4 and val["net_pnl_pct"] >= -2.5 and val["max_dd_pct"] > -12.0) else -5.0
+            score = val_m + 0.5 * val["max_dd_pct"] + near_miss_bonus
             robust = False
         return {
             "params": p,
