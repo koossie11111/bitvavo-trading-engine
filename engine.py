@@ -3634,16 +3634,21 @@ class TradingEngine:
         return sanitize_params({**q, "engine": V2_ENGINE})
 
     def validate_candidate(self, params, bundle=None, fail_fast=False):
-        bundle = bundle or self._backtest_bundle()
-        pm = bundle["pm"]
-        z = self._zones(pm)
-        p = sanitize_params({**params, "engine": V2_ENGINE})
+        raw_bundle = bundle if bundle is not None else self._backtest_bundle()
+        b_map = raw_bundle if isinstance(raw_bundle, dict) else {}
+        pm = b_map.get("pm")
+        if not isinstance(pm, dict):
+            pm = {}
+        raw_z = self._zones(pm)
+        z = raw_z if isinstance(raw_z, dict) else {}
+        p_in = params if isinstance(params, dict) else {}
+        p = sanitize_params({**p_in, "engine": V2_ENGINE})
         g = self.gate
         reasons = []
         looks = int(float(self._get("holdout_looks", "0") or 0))
         out = {
             "validated_at": now_iso(), "validated_ts": time.time(),
-            "zones_days": z["days"], "holdout_looks": looks,
+            "zones_days": z.get("days"), "holdout_looks": looks,
         }
 
         def finish():
