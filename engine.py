@@ -3384,7 +3384,7 @@ class TradingEngine:
                             s["signal"] = "WACHT"
                             s["reason"] = f"Z-score/MR-filter: {mr_reason}"
                             continue
-        size_mult = 1.0
+                            size_mult = 1.0
                     if sent["breadth_pct"] < 30.0 and _fin(s.get("win_prob"), 50.0) < 52.0 and float(coin_boost.get(m, 0.0) or 0.0) < 1.5:
                         s["_entry"] = False
                         s["signal"] = "WACHT"
