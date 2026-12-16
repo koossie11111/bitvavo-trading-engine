@@ -1158,7 +1158,11 @@
       ? openRows + `<tr class="totals-row"><td>Totaal</td><td class="num">${fmtEur(invested)}</td><td></td><td class="num ${cls(unreal)}">${signedEur(unreal)}</td><td></td></tr>`
       : `<tr><td colspan="5" class="muted">Geen open posities.</td></tr>`;
 
-    const closed = d.closed_trades || [];
+          const closed = [...(d.closed_trades || [])].sort((a, b) => {
+          const ta = Date.parse(a.closed_at || a.closedAt || a.exit_time || 0) || Number(a.closed_at || 0) || 0;
+          const tb = Date.parse(b.closed_at || b.closedAt || b.exit_time || 0) || Number(b.closed_at || 0) || 0;
+          return tb - ta;
+        });
     const cpnl = Number(d.closed_pnl_eur || 0);
     const cbadge = document.getElementById("closed-pnl-badge");
     cbadge.textContent = `Laatste ${closed.length}: ${signedEur(cpnl)}`;
