@@ -3417,7 +3417,7 @@ class TradingEngine:
                     fast_rsi = _fin(s.get("rsi"), 50.0)
                     fast_boost = _fin(s.get("fast_boost"), 0.0)
                     if is_fast_mover and sent["breadth_pct"] >= 35.0 and fast_rsi <= 68.0:
-                    size_mult *= 1.12 if fast_boost > 0 else 1.06 
+                        size_mult *= 1.12 if fast_boost > 0 else 1.06 
                     mdp_gamma = 0.92
                     mdp_wp = _fin(s.get("win_prob"), 52.0) / 100.0
                     mdp_rsi = _fin(s.get("rsi"), 50.0)
