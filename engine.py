@@ -3351,32 +3351,20 @@ class TradingEngine:
                         bbp_chk = _fin(s.get("_bb_pos_pct"), 0.5)
                         rsi_chk = _fin(s.get("rsi"), 50.0)
                         z_chk = _fin(s.get("zscore"), 0.0)
-                        extreme_fear_dip = sent["fng_score"] <= 15 and sent["breadth_pct"] < 30.0
+                        extreme_fear_dip = sent["fng_score"] <= 15 or (sent["fng_score"] <= 20 and sent["breadth_pct"] < 30.0)
+                        is_bb_dip = s.get("regime") == "BOLLINGER_DIP"
                         bad_dip = (
-                            (vr_chk < (1.45 if extreme_fear_dip else 1.25))
-                            or (bbp_chk > (0.08 if extreme_fear_dip else 0.15))
-                            or (extreme_fear_dip and (rsi_chk > 31.0 or z_chk > -1.75))
+                            (vr_chk < (1.55 if extreme_fear_dip else 1.35))
+                            or (bbp_chk > (0.08 if extreme_fear_dip else 0.12))
+                            or (rsi_chk > (29.5 if extreme_fear_dip else 32.0))
+                            or (z_chk > (-1.80 if extreme_fear_dip else -1.60))
+                            or (is_bb_dip and sent["fng_score"] <= 20 and (rsi_chk > 28.0 or z_chk > -1.85))
                         )
                         if bad_dip:
                             s["_entry"] = False
                             s["signal"] = "WACHT"
-                            s["reason"] = f"Extreme Fear/Breedte-dipfilter (F&G {sent['fng_score']}, breedte {sent['breadth_pct']}%, RSI {rsi_chk:.1f})"
+                            s["reason"] = f"Extreme Fear/Breedte-dipfilter (F&G {sent['fng_score']}, breedte {sent['breadth_pct']}%, RSI {rsi_chk:.1f}, Z {z_chk:.2f})"
                             continue
-                    size_mult = 1.0
-                    if sent["breadth_pct"] < 35.0 or sent["fng_score"] <= 20:
-                        size_mult *= 0.70 if (sent["fng_score"] <= 15 and sent["breadth_pct"] < 30.0) else 0.80
-                    if _fin(s.get("_mom_1h_pct"), 0.0) > btc_1h_pct and float(coin_boost.get(m, 0.0) or 0.0) > 0:
-                        size_mult *= 1.10
-                    fast_mom_1h = _fin(s.get("_mom_1h_pct"), 0.0)
-                    fast_vr = _fin(s.get("vol_ratio"), 1.0)
-                    fast_rsi = _fin(s.get("rsi"), 50.0)
-                    fast_boost = float(coin_boost.get(m, 0.0) or 0.0)
-                    is_fast_mover = (fast_mom_1h > (btc_1h_pct + 0.8)) and (fast_vr >= 1.30)
-                    if is_fast_mover and (sent["breadth_pct"] < 35.0 or sent["fng_score"] <= 20) and fast_rsi > 62.0:
-                        s["_entry"] = False
-                        s["signal"] = "WACHT"
-                        s["reason"] = f"Snelle beweger al hoog in zwakke markt (1u {fast_mom_1h:+.1f}%, RSI {fast_rsi:.1f})"
-                        continue
                     if is_fast_mover and sent["breadth_pct"] >= 35.0 and fast_rsi <= 68.0:
                         size_mult *= 1.12 if fast_boost > 0 else 1.06
     
