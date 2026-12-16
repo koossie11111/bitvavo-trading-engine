@@ -3899,42 +3899,28 @@ class TradingEngine:
                     "params": candidate,
                 })
 
-            if sent_now["fng_score"] <= 25 or sent_now["range_count"] > sent_now["trend_count"]:
-                arch_keys = [
-                    "range_bb_mid_exit",
-                    "bollinger_mean_reversion",
-                    "dip_mean_reversion",
-                    "volatility_squeeze_expansion",
-                    "momentum_trend_only",
-                    "donchian_breakout_filtered",
-                    "volatility_combo_swing",
-                    "tight_risk_lock",
-                ]
+        for i in range(iters):
+            arch = IDEA_ARCHETYPES[arch_keys[i % len(arch_keys)]]
+            if i == 0:
+                candidate = dict(seed_p)
+            elif i < len(arch_keys):
+                candidate = sanitize_params({**seed_p, **arch["overrides"], "engine": V2_ENGINE})
             else:
-                arch_keys = list(IDEA_ARCHETYPES.keys())
-
-            for i in range(iters):
-                arch = IDEA_ARCHETYPES[arch_keys[i % len(arch_keys)]]
-                if i == 0:
-                    candidate = dict(seed_p)
-                elif i < len(arch_keys):
-                    candidate = sanitize_params({**seed_p, **arch["overrides"], "engine": V2_ENGINE})
-                else:
-                    explore = i < (iters // 2)
-                    partner = results[rng.randrange(min(5, len(results)))]["params"] if (results and not explore) else None
-                    candidate = self._mutate(
-                        seed_p,
-                        arch["overrides"],
-                        rng,
-                        intensity=0.50 if explore else 0.30,
-                        scale=0.14 if explore else 0.06,
-                        partner=partner,
-                    )
-                key = json.dumps(candidate, sort_keys=True)
-                if key in seen:
-                    continue
-                if i >= len(arch_keys) and any(self._param_distance(candidate, prev) < 0.015 for prev in accepted_params[-30:]):
-                    continue
+                explore = i < (iters // 2)
+                partner = results[rng.randrange(min(5, len(results)))]["params"] if (results and not explore) else None
+                candidate = self._mutate(
+                    seed_p,
+                    arch["overrides"],
+                    rng,
+                    intensity=0.50 if explore else 0.30,
+                    scale=0.12 if explore else 0.04,
+                    partner=partner,
+                )
+            key = json.dumps(candidate, sort_keys=True)
+            if key in seen:
+                continue
+            if i >= len(arch_keys) and any(self._param_distance(candidate, prev) < 0.025 for prev in accepted_params[-30:]):
+                continue
                 seen.add(key)
                 accepted_params.append(candidate)
 
