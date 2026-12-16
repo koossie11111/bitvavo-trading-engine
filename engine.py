@@ -1857,7 +1857,6 @@ class TradingEngine:
         else:
             raw_expected = round(float(self.start_capital) + closed_pnl - open_cost, 2)
             cash_offset = round(db_cash - raw_expected, 2)
-            c.execute("INSERT OR REPLACE INTO state VALUES('reconcile_cash_offset',?)", (str(cash_offset),))
         expected_cash_approx = round(float(self.start_capital) + closed_pnl - open_cost + cash_offset, 2)
         cash_drift = round(db_cash - expected_cash_approx, 2)
         issues = []
