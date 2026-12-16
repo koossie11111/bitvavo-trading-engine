@@ -3835,22 +3835,33 @@ class TradingEngine:
             seed_p = dict(base_p)
             rep_now = self.build_improvement_report().get("report") or {}
             by_exit_now = (rep_now.get("closed_trades_summary") or {}).get("by_exit_reason") or {}
-            stop_loss_now = float((by_exit_now.get("stop") or {}).get("pnl_eur") or 0.0) + float((by_exit_now.get("trailing_stop") or {}).get("pnl_eur") or 0.0)
+                        raw_sent_now = self.get_sentiment_context()
+            sent_now = raw_sent_now if isinstance(raw_sent_now, dict) else {}
+            seed_p = dict(base_p)
+            raw_rep_now = self.build_improvement_report()
+            rep_now = raw_rep_now.get("report") if isinstance(raw_rep_now, dict) and isinstance(raw_rep_now.get("report"), dict) else {}
+            closed_sum_now = rep_now.get("closed_trades_summary") if isinstance(rep_now.get("closed_trades_summary"), dict) else {}
+            by_exit_now = closed_sum_now.get("by_exit_reason") if isinstance(closed_sum_now.get("by_exit_reason"), dict) else {}
+            stop_exit_now = by_exit_now.get("stop") if isinstance(by_exit_now.get("stop"), dict) else {}
+            trail_exit_now = by_exit_now.get("trailing_stop") if isinstance(by_exit_now.get("trailing_stop"), dict) else {}
+            stop_loss_now = float(stop_exit_now.get("pnl_eur") or 0.0) + float(trail_exit_now.get("pnl_eur") or 0.0)
             if stop_loss_now < 0:
                 seed_p["atr_stop"] = round(min(4.5, float(seed_p.get("atr_stop", 2.75) or 2.75) * 1.12), 2)
                 seed_p["atr_trail"] = round(min(4.2, float(seed_p.get("atr_trail", 2.35) or 2.35) * 1.10), 2)
                 seed_p["adx_trend"] = round(min(38.0, float(seed_p.get("adx_trend", 23.0) or 23.0) + 1.5), 1)
                 seed_p["adx_range"] = round(max(12.0, float(seed_p.get("adx_range", 22.0) or 22.0) - 1.5), 1)
-            if float(sent_now.get("breadth_pct", 50.0) or 50.0) < 35.0 or int(sent_now.get("fng_score", 50) or 50) <= 20:
+            if float(sent_now.get("breadth_pct", 50.0) or 50.0) < 35.0 or int(float(sent_now.get("fng_score", 50) or 50)) <= 20:
                 seed_p["rsi_range_max"] = round(max(18.0, float(seed_p.get("rsi_range_max", 36.0) or 36.0) - 4.0), 1)
                 seed_p["be_trigger_pct"] = round(max(0.9, float(seed_p.get("be_trigger_pct", 1.35) or 1.35) - 0.20), 2)
                 seed_p = sanitize_params(seed_p)
-            if sent_now["fng_score"] <= 25 or sent_now["range_count"] > sent_now["trend_count"]:
-                seed_p["rsi_range_max"] = round(max(18.0, float(seed_p.get("rsi_range_max", 36.0)) - 3.0), 1)
-                seed_p["atr_stop"] = round(min(4.5, float(seed_p.get("atr_stop", 2.75)) * 1.08), 2)
-                seed_p["atr_trail"] = round(min(4.2, float(seed_p.get("atr_trail", 2.35)) * 1.08), 2)
+            fng_now = int(float(sent_now.get("fng_score", 50) or 50))
+            rng_cnt_now = int(float(sent_now.get("range_count", 0) or 0))
+            trd_cnt_now = int(float(sent_now.get("trend_count", 0) or 0))
+            if fng_now <= 25 or rng_cnt_now > trd_cnt_now:
+                seed_p["rsi_range_max"] = round(max(18.0, float(seed_p.get("rsi_range_max", 36.0) or 36.0) - 3.0), 1)
+                seed_p["atr_stop"] = round(min(4.5, float(seed_p.get("atr_stop", 2.75) or 2.75) * 1.08), 2)
+                seed_p["atr_trail"] = round(min(4.2, float(seed_p.get("atr_trail", 2.35) or 2.35) * 1.08), 2)
                 seed_p = sanitize_params(seed_p)
-            if sent_now["fng_score"] <= 25 or sent_now["range_count"] > sent_now["trend_count"]:
                 arch_keys = [
                     "range_bb_mid_exit",
                     "bollinger_mean_reversion",
