@@ -3909,11 +3909,14 @@ class TradingEngine:
             top_5 = results[:5]
 
             try:
-                prev_state = json.loads(self._get("idea_factory_state", "{}") or "{}")
+                raw_prev = self._get("idea_factory_state", "{}") or "{}"
+                parsed_prev = json.loads(raw_prev) if isinstance(raw_prev, str) else raw_prev
+                while isinstance(parsed_prev, str):
+                    parsed_prev = json.loads(parsed_prev)
+                prev_state = parsed_prev if isinstance(parsed_prev, dict) else {}
             except Exception:
                 prev_state = {}
-            total_tested = int(prev_state.get("total_tested", 0)) + len(results)
-
+            total_tested = int(prev_state.get("total_tested", 0) or 0) + len(results
             promoted_versions = []
             if promote_best:
                 validated = 0
