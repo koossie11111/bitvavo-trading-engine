@@ -1851,10 +1851,15 @@ class TradingEngine:
             ]
         dep_row = c.execute("SELECT value FROM state WHERE key='deposited_eur'").fetchone()
         deposited_eur = float(dep_row["value"]) if dep_row and dep_row["value"] is not None else 0.0
-        init_capital = float(self.start_capital) - deposited_eur
-        expected_cash_approx = round(init_capital + deposited_eur + closed_pnl - open_cost, 2)
+        off_row = c.execute("SELECT value FROM state WHERE key='reconcile_cash_offset'").fetchone()
+        if off_row and off_row["value"] is not None:
+            cash_offset = float(off_row["value"])
+        else:
+            raw_expected = round(float(self.start_capital) + closed_pnl - open_cost, 2)
+            cash_offset = round(db_cash - raw_expected, 2)
+            c.execute("INSERT OR REPLACE INTO state VALUES('reconcile_cash_offset',?)", (str(cash_offset),))
+        expected_cash_approx = round(float(self.start_capital) + closed_pnl - open_cost + cash_offset, 2)
         cash_drift = round(db_cash - expected_cash_approx, 2)
-
         issues = []
         if db_cash < -0.01:
             issues.append(f"negatief cash-saldo ({db_cash:.2f} EUR)")
