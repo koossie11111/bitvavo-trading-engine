@@ -1851,9 +1851,10 @@ class TradingEngine:
             ]
         dep_row = c.execute("SELECT value FROM state WHERE key='deposited_eur'").fetchone()
         deposited_eur = float(dep_row["value"]) if dep_row and dep_row["value"] is not None else 0.0
-        base_capital = float(self.start_capital) if deposited_eur == 0.0 else float(self.start_capital)
-        expected_cash_approx = round(base_capital + closed_pnl - open_cost, 2)
+        init_capital = float(self.start_capital) - deposited_eur
+        expected_cash_approx = round(init_capital + deposited_eur + closed_pnl - open_cost, 2)
         cash_drift = round(db_cash - expected_cash_approx, 2)
+
         issues = []
         if db_cash < -0.01:
             issues.append(f"negatief cash-saldo ({db_cash:.2f} EUR)")
