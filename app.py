@@ -396,6 +396,7 @@ def api_factory_run(payload: IdeaFactoryPayload):
 
 
 @app.get("/", response_class=HTMLResponse)
+@app.post("/api/factory/run", dependencies=[Depends(require_token)])
 def index():
     if TEMPLATE_PATH.exists():
         return TEMPLATE_PATH.read_text(encoding="utf-8")
