@@ -3742,7 +3742,7 @@ class TradingEngine:
                             s["signal"] = "WACHT"
                             s["reason"] = f"Z-score/MR-filter: {mr_reason}"
                             continue
-                        if sent["breadth_pct"] < 30.0 and _fin(s.get("win_prob"), 50.0) < 52.0 and float(coin_boost.get(m, 0.0) or 0.0) < 1.5:
+                    if sent["breadth_pct"] < 30.0 and _fin(s.get("win_prob"), 50.0) < 52.0 and float(coin_boost.get(m, 0.0) or 0.0) < 1.5:
                         s["_entry"] = False
                         s["signal"] = "WACHT"
                         s["reason"] = f"Kansinschatting {s.get('win_prob', 0):.0f}% < 52% bij zwakke breedte ({sent['breadth_pct']}%)"
