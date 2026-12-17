@@ -21,6 +21,16 @@ import traceback
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
+import logging
+import urllib.parse
+from decimal import Decimal, ROUND_DOWN
+
+try:
+    from defusedxml import ElementTree as SafeET
+    _HAS_DEFUSEDXML = True
+except ImportError:
+    SafeET = None
+    _HAS_DEFUSEDXML = False
 
 try:
     from dotenv import load_dotenv
@@ -186,6 +196,57 @@ def _fin(x, default=0.0):
     except (TypeError, ValueError):
         return default
     return x if math.isfinite(x) else default
+
+
+# ---------------------------------------------------------------- logging van genegeerde fouten (punt 5)
+logging.basicConfig(
+    level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+_LOG = logging.getLogger("trading_engine")
+SWALLOWED = {}
+_SWALLOW_LAST = {}
+_SWALLOW_LOCK = threading.Lock()
+
+
+def log_swallowed(where, exc=None):
+    """Telt een bewust genegeerde fout en logt hem maximaal 1x per minuut per plek (nooit stil)."""
+    now = time.time()
+    with _SWALLOW_LOCK:
+        SWALLOWED[where] = SWALLOWED.get(where, 0) + 1
+        n = SWALLOWED[where]
+        emit = (now - _SWALLOW_LAST.get(where, 0.0)) >= 60.0
+        if emit:
+            _SWALLOW_LAST[where] = now
+    if emit:
+        _LOG.warning(
+            "genegeerde fout in %s (totaal %d): %s: %s",
+            where, n, type(exc).__name__ if exc is not None else "-", exc,
+        )
+
+
+# ---------------------------------------------------------------- veilige HTTP / XML (punt 6)
+ALLOW_INSECURE_HTTP = _bool("ALLOW_INSECURE_HTTP", "0")
+MAX_FEED_BYTES = 2_000_000
+
+
+def require_https(url, what="url"):
+    """Staat alleen https toe (http alleen met ALLOW_INSECURE_HTTP=1); weigert file:, ftp: en dergelijke."""
+    u = str(url or "").strip()
+    parsed = urllib.parse.urlparse(u)
+    if parsed.netloc and (parsed.scheme == "https" or (parsed.scheme == "http" and ALLOW_INSECURE_HTTP)):
+        return u
+    raise ValueError(f"{what} geweigerd: alleen https is toegestaan (schema: {parsed.scheme or 'geen'})")
+
+
+def parse_feed_xml(xml_bytes):
+    """Parseert RSS/Atom veilig: defusedxml indien aanwezig, anders weigeren we DTD/entity-declaraties."""
+    if _HAS_DEFUSEDXML:
+        return SafeET.fromstring(xml_bytes)
+    low = xml_bytes.lower()
+    if b"<!doctype" in low or b"<!entity" in low:
+        raise ValueError("XML met DTD/entity geweigerd (installeer defusedxml voor volledige bescherming)")
+    return ET.fromstring(xml_bytes)
 
 
 RATE_GUARD = BitvavoRateGuard(low_water=int(os.getenv("RATE_LIMIT_LOW_WATER", "150")))
@@ -667,7 +728,7 @@ def classify(adx_v, uptrend, breaker, close, ema20, rsi_v, vol, vsma, bbl, p, br
     if fearful:
         trend_adx_req += 3.0
         trend_vol_mult = round(trend_vol_mult * 1.15, 2)
-        range_rsi_max = max(range_rsi_max, 36.0)
+        range_rsi_max = min(range_rsi_max, 32.0)
 
     has_vol = bool(vsma and vol >= max(1.1, trend_vol_mult) * vsma)
     live_up = bool(price_above_ema20) if price_above_ema20 is not None else (close > ema20)
@@ -844,7 +905,7 @@ def build_portfolio_matrix(data):
     order = np.lexsort((mat[:, _MK], mat[:, 0]))
     mat = mat[order]
     return {"mat": mat, "markets": markets, "ts": mat[:, 0].copy()}
-def _v2_initial_stop_mult(self, p, regime=None):
+def _v2_initial_stop_mult(p, regime=None, stop_mult_override=None):
     if isinstance(p, str):
         try:
             p = json.loads(p)
@@ -853,6 +914,11 @@ def _v2_initial_stop_mult(self, p, regime=None):
     if not isinstance(p, dict):
         p = {}
     base = float(p.get("atr_stop", 2.75) or 2.75)
+    if stop_mult_override is not None:
+        try:
+            base = max(base, float(stop_mult_override))
+        except (TypeError, ValueError):
+            pass
     if regime in ("RANGE", "REBOUND", "BOLLINGER_DIP"):
         return max(base, 3.10)
     return max(base, 2.35)
@@ -1129,10 +1195,24 @@ class TradingEngine:
             "max_age_h": float(os.getenv("GATE_MAX_AGE_H", "12")),
             "min_edge_pct": float(os.getenv("GATE_MIN_EDGE_PCT", "0.0")),
             "max_validations": max(1, int(os.getenv("GATE_MAX_VALIDATIONS", "3"))),
+            "max_holdout_looks": max(1, int(os.getenv("GATE_MAX_HOLDOUT_LOOKS", "3"))),
+            "holdout_fresh_days": max(1.0, float(os.getenv("GATE_HOLDOUT_FRESH_DAYS", "14"))),
         }
         self.switch_cooldown_h = float(os.getenv("SWITCH_COOLDOWN_H", "72"))
         self.degrade_n = max(5, int(os.getenv("DEGRADE_MIN_TRADES", "15")))
         self.degrade_pct = abs(float(os.getenv("DEGRADE_MAX_LOSS_PCT", "3.0")))
+
+        # Beurs-stops (punt 2): alleen actief in live-modus
+        self.exchange_stops = _bool("EXCHANGE_STOPS", "true")
+        self.exch_stop_min_step_pct = max(0.05, float(os.getenv("EXCH_STOP_MIN_STEP_PCT", "0.30")))
+        self.exch_stop_sync_sec = max(3.0, float(os.getenv("EXCH_STOP_SYNC_SEC", "10")))
+        self.price_sig_digits = max(3, int(os.getenv("PRICE_SIG_DIGITS", "5")))
+        self.operator_id = os.getenv("BITVAVO_OPERATOR_ID", "").strip()
+        self._exch_stop_last_sync = 0.0
+        # Reconciliatie-bewaking (punt 3)
+        self.recon_pause_enabled = _bool("RECON_PAUSE_ENABLED", "true")
+        self.recon_pause_after_sec = max(0.0, float(os.getenv("RECON_PAUSE_AFTER_SEC", "120")))
+        self._recon_bad_since = 0.0
 
         self._eur_markets_cache = (0.0, [])
         self._eur_markets_retry_at = 0.0
@@ -1173,8 +1253,8 @@ class TradingEngine:
             c.execute("PRAGMA journal_mode=WAL")
             c.execute("PRAGMA synchronous=NORMAL")
             c.execute("PRAGMA busy_timeout=30000")
-        except sqlite3.Error:
-            pass
+        except sqlite3.Error as e:
+            log_swallowed("db.pragma", e)
         return c
 
     def _exec_write(self, fn):
@@ -1189,8 +1269,8 @@ class TradingEngine:
             except Exception:
                 try:
                     c.rollback()
-                except sqlite3.Error:
-                    pass
+                except sqlite3.Error as e2:
+                    log_swallowed("db.rollback", e2)
                 raise
             finally:
                 c.close()
@@ -1235,6 +1315,8 @@ class TradingEngine:
                 ("trades", "fng_label", "TEXT"),
                 ("trades", "breadth_pct", "REAL"),
                 ("trades", "cost_eur", "REAL"),
+                ("trades", "exch_stop_id", "TEXT"),
+                ("trades", "exch_stop_price", "REAL"),
                 ("strategies", "label", "TEXT"),
             ]:
                 if col not in {r[1] for r in c.execute(f"PRAGMA table_info({table})")}:
@@ -1257,9 +1339,6 @@ class TradingEngine:
                         self.start_capital = sc_val
                 except (TypeError, ValueError):
                     pass
-            saved_sc = c.execute("SELECT value FROM state WHERE key='start_capital'").fetchone()
-            if saved_sc and saved_sc["value"] is not None:
-                self.start_capital = max(self.start_capital, float(saved_sc["value"]))
             else:
                 c.execute("INSERT INTO state VALUES('start_capital',?)", (str(self.start_capital),))
             self._init_tournament_state_locked(c)
@@ -1325,6 +1404,11 @@ class TradingEngine:
         if not self.ntfy_topic:
             return
         url = f"{self.ntfy_server}/{self.ntfy_topic}"
+        try:
+            url = require_https(url, "ntfy-server")
+        except ValueError as e:
+            self._say(f"ntfy-push geweigerd: {e}")
+            return
         req = urllib.request.Request(
             url,
             data=body.encode("utf-8"),
@@ -1382,8 +1466,8 @@ class TradingEngine:
             with self.lock, self._conn() as c:
                 c.execute("INSERT INTO logs(ts,msg) VALUES(?,?)", (now_iso(), msg))
                 c.execute("DELETE FROM logs WHERE id <= (SELECT MAX(id) FROM logs) - 500")
-        except sqlite3.Error:
-            pass
+        except sqlite3.Error as e:
+            log_swallowed("db.log_write", e)
 
     def active_strategy(self):
         with self._conn() as c:
@@ -1434,10 +1518,12 @@ class TradingEngine:
 
         for feed in NEWS_FEEDS:
             try:
-                req = urllib.request.Request(feed["url"], headers={"User-Agent": "bitvavo-news-radar/1.0"})
+                req = urllib.request.Request(require_https(feed["url"], "nieuwsfeed"), headers={"User-Agent": "bitvavo-news-radar/1.0"})
                 with urllib.request.urlopen(req, timeout=8) as r:
-                    xml_bytes = r.read()
-                root = ET.fromstring(xml_bytes)
+                    xml_bytes = r.read(MAX_FEED_BYTES + 1)
+                if len(xml_bytes) > MAX_FEED_BYTES:
+                    raise ValueError("nieuwsfeed te groot")
+                root = parse_feed_xml(xml_bytes)
                 items = root.findall(".//item") or root.findall(".//{http://www.w3.org/2005/Atom}entry")
                 for item in items[:10]:
                     title_el = item.find("title")
@@ -1481,7 +1567,8 @@ class TradingEngine:
                                     f"[{feed['source']}] {title}",
                                     cooldown_sec=1800,
                                 )
-            except Exception:
+            except Exception as e:
+                log_swallowed("news.feed:" + str(feed.get("source")), e)
                 continue
 
         if new_count:
@@ -1666,6 +1753,7 @@ class TradingEngine:
 
     # ------------------------------------------------------------------ marktdata
     def _http(self, url, retries=2, timeout=8, essential=False):
+        url = require_https(url, "api-url")
         bitvavo = url.startswith(API)
         req = urllib.request.Request(url, headers={"User-Agent": "trading-engine/3.0"})
         for attempt in range(retries + 1):
@@ -1682,8 +1770,8 @@ class TradingEngine:
                     body = ""
                     try:
                         body = e.read().decode("utf-8", "ignore")
-                    except Exception:
-                        pass
+                    except Exception as e2:
+                        log_swallowed("http.error_body", e2)
                     if e.code == 429 or '"errorCode":105' in body.replace(" ", ""):
                         left = RATE_GUARD.on_limit_error(body)
                         if time.time() - self._rate_warned_at > 60:
@@ -1843,6 +1931,26 @@ class TradingEngine:
     def equity(self, prices=None):
         prices = prices or {}
         return self.cash() + sum(t["qty"] * prices.get(t["market"], t["entry_price"]) for t in self.open_trades())
+    def _apply_reconcile_guard(self, hard):
+        """Pauzeert nieuwe instappen (live) als een harde afwijking >= recon_pause_after_sec aanhoudt."""
+        if self.mode != "live" or not self.recon_pause_enabled:
+            return
+        now = time.time()
+        if not hard:
+            self._recon_bad_since = 0.0
+            return
+        if not self._recon_bad_since:
+            self._recon_bad_since = now
+        if (now - self._recon_bad_since) >= self.recon_pause_after_sec and self._get("recon_blocked") != "1":
+            reason = "; ".join(hard)[:300]
+            self._set("recon_blocked", "1")
+            self._set("recon_blocked_reason", reason)
+            self._say(f"RECONCILIATIE: nieuwe instappen gepauzeerd - {reason}")
+            self.notify(
+                "reconcile_block", "SYSTEM", "INSTAPPEN GEPAUZEERD (reconciliatie)",
+                f"{reason}. Los het verschil op en hervat handmatig.", cooldown_sec=600,
+            )
+
     def _reconcile_state_locked(self, prices=None):
         prices = prices or {}
         open_list = self.open_trades()
@@ -1858,9 +1966,9 @@ class TradingEngine:
                     "SELECT market, COUNT(*) AS n FROM trades WHERE status='open' GROUP BY market HAVING n > 1"
                 ).fetchall()
             ]
-        dep_row = c.execute("SELECT value FROM state WHERE key='deposited_eur'").fetchone()
+            dep_row = c.execute("SELECT value FROM state WHERE key='deposited_eur'").fetchone()
+            off_row = c.execute("SELECT value FROM state WHERE key='reconcile_cash_offset'").fetchone()
         deposited_eur = float(dep_row["value"]) if dep_row and dep_row["value"] is not None else 0.0
-        off_row = c.execute("SELECT value FROM state WHERE key='reconcile_cash_offset'").fetchone()
         if off_row and off_row["value"] is not None:
             cash_offset = float(off_row["value"])
         else:
@@ -1898,6 +2006,11 @@ class TradingEngine:
             except Exception as e:
                 exchange_checks["error"] = str(e)
 
+        hard = [
+            i for i in issues
+            if i.startswith(("negatief cash", "dubbele open trades", "Bitvavo EUR")) or "exchange qty" in i
+        ]
+        self._apply_reconcile_guard(hard)
         if issues:
             self.notify("reconcile", "SYSTEM", "RECONCILIATIE-AFWIJKING", "; ".join(issues), cooldown_sec=1800)
 
@@ -2219,11 +2332,13 @@ class TradingEngine:
                     spread_pct = (best_ask - best_bid) / best_bid * 100.0
                     if spread_pct > self.max_spread_pct:
                         return False, f"Spread te breed ({spread_pct:.2f}% > {self.max_spread_pct:.2f}%)"
-        except Exception:
-            pass
+        except Exception as e:
+            log_swallowed("exec.orderbook", e)
+            if self.mode == "live":
+                return False, "orderboek niet beschikbaar (spreadcheck niet mogelijk)"
         return True, ""
 
-    def _open(self, market, price, atr_v, version, p, equity, regime=None, sent=None, news_note="", size_mult=1.0):
+    def _open(self, market, price, atr_v, version, p, equity, regime=None, sent=None, news_note="", size_mult=1.0, stop_mult_override=None):
         market = str(market).upper().strip()
         if not math.isfinite(float(price or 0.0)) or float(price) <= 0:
             return None
@@ -2254,7 +2369,7 @@ class TradingEngine:
             qty, entry, cost = notional / price, price, est_cost
             if self.mode == "live":
                 try:
-                    res = self._client().placeOrder(market, "buy", "market", {"amountQuote": f"{notional:.2f}"})
+                    res = self._client().placeOrder(market, "buy", "market", self._ex_body({"amountQuote": f"{notional:.2f}"}))
                 except Exception as e:
                     self._say(f"Live order fout {market}: {e}")
                     return None
@@ -2267,7 +2382,7 @@ class TradingEngine:
                 else:
                     self._say(f"Waarschuwing {market}: geen geldige fill-info in orderantwoord, kosten geschat")
 
-            stop_mult = _v2_initial_stop_mult(p, regime)
+            stop_mult = _v2_initial_stop_mult(p, regime, stop_mult_override=stop_mult_override)
             stop = entry - stop_mult * atr_v
             take = None if is_v2(p) else entry + p["atr_take"] * atr_v
 
@@ -2291,6 +2406,16 @@ class TradingEngine:
 
             if not self._exec_write(_commit_open):
                 return None
+            if self.mode == "live":
+                try:
+                    with self._conn() as c_id:
+                        row_id = c_id.execute(
+                            "SELECT * FROM trades WHERE market=? AND status='open' ORDER BY id DESC LIMIT 1", (market,)
+                        ).fetchone()
+                    if row_id:
+                        self._attach_exchange_stop(dict(row_id), stop)
+                except Exception as e:
+                    log_swallowed("open.exchange_stop", e)
 
         extra = f" · {news_note}" if news_note else ""
         msg = (
@@ -2363,6 +2488,151 @@ class TradingEngine:
             return f"RSI {_fin(rsi_v, 0.0):.1f} te dicht bij verkoopgrens ({cap + 5.0:.0f})"
         return ""
 
+    # ------------------------------------------------------------------ beurs-stops (punt 2)
+    def _fmt_price(self, x):
+        """Rondt een stopprijs AF (naar beneden) op `price_sig_digits` significante cijfers."""
+        d = Decimal(repr(float(x)))
+        if d <= 0:
+            return "0"
+        q = Decimal(1).scaleb(d.adjusted() - (self.price_sig_digits - 1))
+        return format(d.quantize(q, rounding=ROUND_DOWN), "f")
+
+    @staticmethod
+    def _fmt_qty(x):
+        return format(Decimal(repr(float(x))).quantize(Decimal("0.00000001"), rounding=ROUND_DOWN), "f")
+
+    def _ex_body(self, body):
+        if self.operator_id.isdigit():
+            return {**body, "operatorId": int(self.operator_id)}
+        return body
+
+    def _exch_enabled(self, t=None):
+        if self.mode != "live" or not self.exchange_stops or not os.getenv("BITVAVO_API_KEY"):
+            return False
+        return t is None or t.get("mode") == "live"
+
+    def _ex_get_order(self, market, order_id):
+        try:
+            res = self._client().getOrder(market, order_id)
+        except Exception as e:
+            log_swallowed("exch.get_order", e)
+            return None
+        if isinstance(res, dict) and "error" not in res and res.get("status"):
+            return res
+        return None
+
+    def _ex_place_stop(self, market, qty, stop_price):
+        """Plaatst een stopLoss-marktorder (verkoop) op Bitvavo. Geeft (order_id, fout)."""
+        amount = self._fmt_qty(qty)
+        trigger = self._fmt_price(stop_price)
+        if float(amount) <= 0 or float(trigger) <= 0:
+            return None, "ongeldige hoeveelheid of stopprijs"
+        body = self._ex_body({
+            "amount": amount,
+            "triggerType": "price",
+            "triggerReference": "lastTrade",
+            "triggerAmount": trigger,
+        })
+        try:
+            res = self._client().placeOrder(market, "sell", "stopLoss", body)
+        except Exception as e:
+            return None, str(e)
+        if not isinstance(res, dict) or "error" in res or not res.get("orderId"):
+            return None, str(res.get("error") if isinstance(res, dict) else res)
+        return str(res["orderId"]), None
+
+    def _ex_cancel_or_status(self, market, order_id):
+        """Annuleert een beurs-stop. Geeft (status, info): cancelled | filled | gone | unknown."""
+        try:
+            client = self._client()
+            kw = {"operatorId": int(self.operator_id)} if self.operator_id.isdigit() else {}
+            try:
+                res = client.cancelOrder(market, order_id, **kw)
+            except TypeError:
+                res = client.cancelOrder(market, order_id)
+            if isinstance(res, dict) and res.get("orderId") and "error" not in res:
+                return "cancelled", None
+        except Exception as e:
+            log_swallowed("exch.cancel", e)
+        info = self._ex_get_order(market, order_id)
+        if info:
+            st = str(info.get("status") or "")
+            if st == "filled":
+                return "filled", info
+            if st.startswith("cancel") or st in ("expired", "rejected"):
+                return "gone", info
+        return "unknown", info
+
+    def _set_trade_exch_stop(self, trade_id, order_id, stop_price):
+        with self.lock, self._conn() as c:
+            c.execute(
+                "UPDATE trades SET exch_stop_id=?, exch_stop_price=? WHERE id=?",
+                (order_id, stop_price if order_id else None, trade_id),
+            )
+
+    def _attach_exchange_stop(self, t, stop):
+        """Plaatst de beurs-stop voor een open live-trade en bewaart het order-id."""
+        if not self._exch_enabled(t) or float(stop or 0.0) <= 0:
+            return False
+        oid, err = self._ex_place_stop(t["market"], float(t["qty"]), stop)
+        if oid:
+            self._set_trade_exch_stop(t["id"], oid, float(stop))
+            self._say(f"Beurs-stop geplaatst {t['market']} @ {self._fmt_price(stop)} (order {oid})")
+            return True
+        self._say(f"WAARSCHUWING: beurs-stop {t['market']} niet geplaatst: {err}")
+        self.notify(
+            "exch_stop", t["market"], f"BEURS-STOP ONTBREEKT {t['market']}",
+            f"Positie draait alleen op de software-stop. Fout: {err}", cooldown_sec=600,
+        )
+        return False
+
+    def _ratchet_exchange_stop(self, t, new_stop):
+        """Schuift de beurs-stop mee omhoog (trailing), alleen bij een merkbare stap."""
+        if not self._exch_enabled(t) or float(new_stop or 0.0) <= 0:
+            return
+        oid = t.get("exch_stop_id")
+        cur = float(t.get("exch_stop_price") or 0.0)
+        if oid and cur > 0 and float(new_stop) < cur * (1.0 + self.exch_stop_min_step_pct / 100.0):
+            return
+        if oid:
+            st, info = self._ex_cancel_or_status(t["market"], oid)
+            if st == "filled":
+                self._close(t, _fin((info or {}).get("filledAmountQuote"), 0.0) / max(1e-12, _fin((info or {}).get("filledAmount"), 0.0)) or float(new_stop), "exchange_stop")
+                return
+            if st == "unknown":
+                return  # oude stop blijft staan; volgende tick opnieuw proberen
+            self._set_trade_exch_stop(t["id"], None, None)
+        self._attach_exchange_stop({**t, "exch_stop_id": None}, new_stop)
+
+    def _sync_exchange_stops(self, live_px):
+        """Elke ~10s: zet ontbrekende beurs-stops, verwerk gevulde stops en vervang weggevallen stops."""
+        if not self._exch_enabled():
+            return
+        now = time.time()
+        if now - self._exch_stop_last_sync < self.exch_stop_sync_sec:
+            return
+        self._exch_stop_last_sync = now
+        for t in self.open_trades():
+            if t.get("mode") != "live":
+                continue
+            mk = t["market"]
+            oid = t.get("exch_stop_id")
+            px = _fin(live_px.get(mk), 0.0)
+            if not oid:
+                stop = _fin(t.get("stop_price") or t.get("stop"), 0.0)
+                if stop > 0 and px > stop * 1.002:
+                    self._attach_exchange_stop(t, stop)
+                continue
+            info = self._ex_get_order(mk, oid)
+            if not info:
+                continue
+            st = str(info.get("status") or "")
+            if st == "filled":
+                self._close(t, px or _fin(t.get("entry_price"), 0.0), "exchange_stop")
+            elif st.startswith("cancel") or st in ("expired", "rejected"):
+                self._say(f"Beurs-stop {mk} is '{st}'; wordt opnieuw geplaatst")
+                self._set_trade_exch_stop(t["id"], None, None)
+
     def _close(self, t, price, reason):
         with self.lock:
             with self._conn() as c:
@@ -2376,30 +2646,56 @@ class TradingEngine:
             if t["mode"] == "live":
                 base = t["market"].split("-")[0]
                 amount = qty
-                try:
-                    bal = self._client().balance({"symbol": base})
-                    if isinstance(bal, list) and bal:
-                        avail = float(bal[0].get("available", 0) or 0)
-                        if avail < amount:
-                            amount = avail
-                except Exception:
-                    pass
-                if amount <= 0:
-                    self._say(f"Live verkoop {t['market']} overgeslagen: geen beschikbaar saldo")
-                    return
-                try:
-                    res = self._client().placeOrder(t["market"], "sell", "market", {"amount": f"{amount:.8f}"})
-                except Exception as e:
-                    self._say(f"Live verkoop fout {t['market']}: {e}")
-                    return
-                if not isinstance(res, dict) or "error" in res:
-                    self._say(f"Live verkoop fout {t['market']}: {res.get('error') if isinstance(res, dict) else res}")
-                    return
-                fi = self._fill_info(res, t["market"])
-                if fi and fi["price"] > 0:
-                    exit_px, proceeds = fi["price"], fi["received"]
+                had_stop = bool(t.get("exch_stop_id"))
+                exch_fill = None
+                if had_stop:
+                    st, info = self._ex_cancel_or_status(t["market"], t["exch_stop_id"])
+                    if st == "filled":
+                        exch_fill = info
+                    elif st == "unknown":
+                        self._say(f"Beurs-stop {t['market']}: status onbekend, verkoop uitgesteld")
+                        return
+                if exch_fill is not None:
+                    # De beurs-stop is al uitgevoerd: boek die fill, verkoop niets opnieuw.
+                    fi = self._fill_info(exch_fill, t["market"])
+                    if fi and fi["price"] > 0:
+                        exit_px, proceeds = fi["price"], fi["received"]
+                    else:
+                        proceeds = qty * price * (1.0 - FEE)
+                    reason = "exchange_stop"
                 else:
-                    proceeds = amount * price * (1.0 - FEE)
+                    tries = 3 if had_stop else 1
+                    for k in range(tries):
+                        try:
+                            bal = self._client().balance({"symbol": base})
+                            if isinstance(bal, list) and bal:
+                                avail = float(bal[0].get("available", 0) or 0)
+                                if avail >= qty * 0.999 or k == tries - 1:
+                                    if avail < amount:
+                                        amount = avail
+                                    break
+                                time.sleep(0.3)  # saldo van de geannuleerde stop komt nog vrij
+                            else:
+                                break
+                        except Exception as e:
+                            log_swallowed("close.balance", e)
+                            break
+                    if amount <= 0:
+                        self._say(f"Live verkoop {t['market']} overgeslagen: geen beschikbaar saldo")
+                        return
+                    try:
+                        res = self._client().placeOrder(t["market"], "sell", "market", self._ex_body({"amount": self._fmt_qty(amount)}))
+                    except Exception as e:
+                        self._say(f"Live verkoop fout {t['market']}: {e}")
+                        return
+                    if not isinstance(res, dict) or "error" in res:
+                        self._say(f"Live verkoop fout {t['market']}: {res.get('error') if isinstance(res, dict) else res}")
+                        return
+                    fi = self._fill_info(res, t["market"])
+                    if fi and fi["price"] > 0:
+                        exit_px, proceeds = fi["price"], fi["received"]
+                    else:
+                        proceeds = amount * price * (1.0 - FEE)
             pnl = proceeds - self._trade_cost(t)
 
             def _commit_close(c):
@@ -2422,7 +2718,7 @@ class TradingEngine:
                 role_tag = str(t.get("regime") or "BOLLINGER_DIP")
                 if role_tag in ("NEWS_SCOUT", "RS_TREND", "BOLLINGER_DIP"):
                     self.funnel_tracker.record_close(role_tag, pnl)
-            if reason in ("stop", "trailing_stop") and pnl < 0:
+            if reason in ("stop", "trailing_stop", "exchange_stop") and pnl < 0:
                 self._coin_stop_times[t["market"]] = time.time()
                 self._set("coin_stop_times", json.dumps(self._coin_stop_times))
             self.alerts = [a for a in self.alerts if a.get("market") != t["market"]]
@@ -2473,8 +2769,8 @@ class TradingEngine:
                 self._set("last_ai_closed_count", closed_cnt)
                 self._set("last_ai_ts", now)
                 threading.Thread(target=self._safe_propose_ai, daemon=True).start()
-        except Exception:
-            pass
+        except Exception as e:
+            log_swallowed("auto_ai.schedule", e)
 
     def _maybe_auto_factory(self):
         if not self.auto_factory_enabled:
@@ -2492,8 +2788,8 @@ class TradingEngine:
                     kwargs={"iterations": self.auto_factory_iterations},
                     daemon=True,
                 ).start()
-        except Exception:
-            pass
+        except Exception as e:
+            log_swallowed("auto_factory.schedule", e)
 
     def _safe_factory(self, iterations):
         try:
@@ -2797,6 +3093,7 @@ class TradingEngine:
         if exit_reason is not None:
             self._close(t, price, exit_reason)
         else:
+            self._ratchet_exchange_stop(t, stop)
             self._check_sell_now_advice(t, s, stop, eff_rsi_exit, p)
 
     def _analyze_one(self, m, p, breaker, v2, breadth_pct=None, fng_score=None, btc_ret=None):
@@ -2850,7 +3147,7 @@ class TradingEngine:
 
     # ------------------------------------------------------------------ afwijkingsmonitor
     def _check_degradation_locked(self):
-        if self._get("entries_paused") == "1":
+        if self._get("entries_paused") == "1" or self._get("recon_blocked") == "1":
             return True
         base_id = int(self._get("degrade_after_id", "0") or 0)
         with self._conn() as c:
@@ -2877,6 +3174,9 @@ class TradingEngine:
     def resume_entries(self):
         self._mark_degrade_baseline()
         self._set("entries_paused", "0")
+        self._set("recon_blocked", "0")
+        self._set("recon_blocked_reason", "")
+        self._recon_bad_since = 0.0
         self._say("Nieuwe instappen hervat (handmatig)")
         return {"entries_paused": False}
 
@@ -2924,6 +3224,11 @@ class TradingEngine:
                         self._close(t, live_px[t["market"]], "daily_hard_stop")
                 self._say(f"PIT-STOP HARD STOP: dagverlies {dd:.2f}%")
                 return
+
+            try:
+                self._sync_exchange_stops(live_px)
+            except Exception as e:
+                log_swallowed("tick.exchange_stops", e)
 
             if self._get("halted") == "1":
                 return
@@ -3107,8 +3412,8 @@ class TradingEngine:
                     px = _fin(item.get("price"), 0.0)
                     if mk.endswith("-EUR") and px > 0:
                         live_tickers[mk] = px
-        except Exception:
-            pass
+        except Exception as e:
+            log_swallowed("scan.tickers", e)
         target_markets = self.scan_markets()
         total = len(target_markets)
         batch_size = self.scan_batch_size
@@ -3152,13 +3457,13 @@ class TradingEngine:
 
         try:
             self.refresh_news(force=(source == "manual"))
-        except Exception:
-            pass
+        except Exception as e:
+            log_swallowed("scan.news", e)
         if self.catalyst_scanner is not None:
             try:
                 self.catalyst_scanner.refresh()
-            except Exception:
-                pass
+            except Exception as e:
+                log_swallowed("scan.catalyst", e)
 
         with self.lock:
             self._evaluate_news_outcomes_locked(prices)
@@ -3222,6 +3527,11 @@ class TradingEngine:
                         self._close(t, prices[t["market"]], "daily_hard_stop")
                 self._say(f"HARD STOP: dagverlies {dd:.2f}%")
             halted = self._get("halted") == "1"
+            if self.mode == "live":
+                try:
+                    self._reconcile_state_locked(prices)
+                except Exception as e:
+                    log_swallowed("scan.reconcile", e)
             for t in self.open_trades():
                 s = signals.get(t["market"], {})
                 if "price" not in s:
@@ -3441,8 +3751,7 @@ class TradingEngine:
                         size_mult *= 1.12 if fast_boost > 0 else 1.06
                     if s.get("regime") == "BOLLINGER_DIP" and sent["fng_score"] <= 15:
                         size_mult *= 0.85
-                        if "_v2_stop_mult" in s:
-                            s["_v2_stop_mult"] = max(float(s["_v2_stop_mult"]), 1.20)
+                        s["_v2_stop_mult"] = max(float(s.get("_v2_stop_mult") or 0.0), 3.35)
                     mdp_gamma = 0.92
                     mdp_wp = _fin(s.get("win_prob"), 52.0) / 100.0
                     mdp_rsi = _fin(s.get("rsi"), 50.0)
@@ -3465,7 +3774,7 @@ class TradingEngine:
                             m, side="buy", regime=str(s.get("regime") or "SCAN_KOOP"),
                             rationale=f"{s.get('regime', '-')} (RSI {s.get('rsi', '-')}) — {s.get('reason', '')}"
                         )
-                    elif self._open(m, s["price"], s["_atr"], version, p, eq, s.get("regime"), sent=sent, news_note=news_note, size_mult=size_mult):
+                    elif self._open(m, s["price"], s["_atr"], version, p, eq, s.get("regime"), sent=sent, news_note=news_note, size_mult=size_mult, stop_mult_override=s.get("_v2_stop_mult")):
                         open_m.add(m)
                         open_count += 1
                         buys_this_scan += 1
@@ -3540,15 +3849,35 @@ class TradingEngine:
             self._say(f"Backtest-data geladen: {len(data)}/{len(markets)} markten, {bars} bars/markt, {len(pm_ts)} events")
             return bundle
 
+    def _reset_holdout_budget(self):
+        self._set("holdout_looks", "0")
+        self._set("holdout_looked_params", "[]")
+
     def _holdout_start(self, t0, t1):
         span = max(1.0, t1 - t0)
         raw = self._get("holdout_start_ts")
         hs = float(raw) if raw else None
-        if hs is None or not (t0 + 0.35 * span <= hs <= t1 - 0.10 * span):
+        seen = float(self._get("holdout_seen_until_ts", "0") or 0.0)
+        looks = int(float(self._get("holdout_looks", "0") or 0))
+        g = self.gate
+        fresh_ms = g["holdout_fresh_days"] * 86400_000.0
+        # Budget op + genoeg NIEUWE data sinds de laatste look: hold-out start vanaf dat punt (echt ongezien).
+        if hs is not None and looks >= g["max_holdout_looks"] and seen > 0 and (t1 - seen) >= fresh_ms:
+            hs = seen
+            self._set("holdout_start_ts", int(hs))
+            self._reset_holdout_budget()
+            self._say("Hold-out vernieuwd: budget was op en er is genoeg nieuwe data sinds de laatste look")
+            return float(hs)
+        in_range = hs is not None and (t0 + 0.35 * span <= hs <= t1 - 0.10 * span)
+        pinned_fresh = hs is not None and seen > 0 and abs(hs - seen) < 1.0
+        if hs is None or not (in_range or pinned_fresh):
             hs = t0 + 0.70 * span
             self._set("holdout_start_ts", int(hs))
-            self._set("holdout_looks", "0")
-            self._say("Hold-out opnieuw verankerd (teller hold-out-looks gereset)")
+            if seen <= 0 or hs >= seen:
+                self._reset_holdout_budget()
+                self._say("Hold-out opnieuw verankerd (budget gereset)")
+            else:
+                self._say("Hold-out opnieuw verankerd; overlapt al bekeken data, dus het budget wordt NIET gereset")
         return float(hs)
 
     def _zones(self, pm):
@@ -3746,11 +4075,30 @@ class TradingEngine:
         if reasons:
             return finish()
 
-        # 2. Enkele hold-out evaluatie [hs, end)
-        prev_looks = int(float(self._get("holdout_looks", "0") or 0))
-        looks = prev_looks + 1
+        # 2. Hold-out evaluatie [hs, end) met een budget per UNIEK parameterset (punt 1)
+        phash = hashlib.sha1(json.dumps(p, sort_keys=True).encode()).hexdigest()[:12]
+        try:
+            looked = list(json.loads(self._get("holdout_looked_params", "[]") or "[]"))
+        except Exception as e:
+            log_swallowed("holdout.looked_params", e)
+            looked = []
+        max_looks = g["max_holdout_looks"]
+        if phash not in looked:
+            if len(looked) >= max_looks:
+                out["holdout_budget_exhausted"] = True
+                out["holdout_budget"] = {"used": len(looked), "max": max_looks}
+                reasons.append(
+                    f"hold-out-budget op ({len(looked)}/{max_looks} unieke strategieën gezien): "
+                    f"wacht tot er {self.gate['holdout_fresh_days']:.0f} dagen nieuwe data is"
+                )
+                return finish()
+            looked.append(phash)
+            self._set("holdout_looked_params", json.dumps(looked))
+        looks = len(looked)
         self._set("holdout_looks", looks)
+        self._set("holdout_seen_until_ts", int(max(float(self._get("holdout_seen_until_ts", "0") or 0.0), z["end"])))
         out["holdout_looks"] = looks
+        out["holdout_budget"] = {"used": looks, "max": max_looks}
 
         ho = self._sim(pm, p, z["hs"], z["end"])
         out["holdout"] = ho
@@ -3771,6 +4119,8 @@ class TradingEngine:
         return {
             "holdout_start_ts": int(float(self._get("holdout_start_ts", "0") or 0)),
             "holdout_looks": int(float(self._get("holdout_looks", "0") or 0)),
+            "holdout_budget_max": self.gate["max_holdout_looks"],
+            "holdout_seen_until_ts": int(float(self._get("holdout_seen_until_ts", "0") or 0)),
             "gate_config": dict(self.gate),
             "switch_cooldown_h": self.switch_cooldown_h,
             "last_switch_ts": float(self._get("last_switch_ts", "0") or 0),
@@ -3786,7 +4136,8 @@ class TradingEngine:
             try:
                 if sanitize_params(json.loads(r["params"])) == p:
                     return True
-            except Exception:
+            except Exception as e:
+                log_swallowed("strategy.exists_parse", e)
                 continue
         return False
 
@@ -4178,8 +4529,6 @@ class TradingEngine:
             f"v58-gereedheid: {'KLAAR VOOR PROMOTIE' if passed_cands else 'NOG IN LEERLUS (v57 blijft actief)'}"
             )
         suggestions.insert(0, "Leerstatus: " + " | ".join(learning_lessons))
-        for _ll in learning_lessons:
-            suggestions.append(f"Leerles: {_ll}")        
         report_dict = {
             "generated_at": now_iso(),
             "mode": self.mode,
@@ -4349,8 +4698,8 @@ class TradingEngine:
                 n = (m.name or "").replace("models/", "")
                 if "flash" in n and not any(x in n for x in ("image", "tts", "live", "audio", "embedding")):
                     found.append(n)
-        except Exception:
-            pass
+        except Exception as e:
+            log_swallowed("ai.list_models", e)
         ordered = [m for m in preferred if m in found] + [m for m in found if m not in preferred]
         return ordered[:4] or preferred[:2]
 
@@ -4395,8 +4744,9 @@ class TradingEngine:
         s_idx, e_idx = raw.find("{"), raw.rfind("}")
         if s_idx == -1 or e_idx == -1:
             raise ValueError(f"Geen JSON in AI-antwoord: {raw[:160]}")
+        parsed = json.loads(raw[s_idx : e_idx + 1])
         p_raw = parsed.get("params", {}) if isinstance(parsed, dict) else {}
-        params = sanitize_params(p_raw if isinstance(p_raw, dict) else {}, **{"engine": V2_ENGINE})
+        params = sanitize_params({**(p_raw if isinstance(p_raw, dict) else {}), "engine": V2_ENGINE})
         if self._strategy_exists(params):
             return None
         bt = self.backtest_params(params, bundle=bundle)
@@ -4503,8 +4853,8 @@ class TradingEngine:
         if not self._news_last_fetch:
             try:
                 self.refresh_news(force=True)
-            except Exception:
-                pass
+            except Exception as e:
+                log_swallowed("status.news", e)
         prices = {m: s["price"] for m, s in self.last_signals.items() if "price" in s}
         eq = self.equity(prices)
         day_eq = self._sync_day_equity(eq)
@@ -4570,6 +4920,10 @@ class TradingEngine:
             "pnl_today_pct": round((eq - day_eq) / day_eq * 100, 2) if day_eq else 0.0,
             "halted": self._get("halted") == "1",
             "entries_paused": self._get("entries_paused") == "1",
+            "recon_blocked": self._get("recon_blocked") == "1",
+            "recon_blocked_reason": self._get("recon_blocked_reason", "") or "",
+            "exchange_stops": bool(self.exchange_stops and self.mode == "live"),
+            "swallowed_errors": dict(SWALLOWED),
             "max_daily_loss_pct": self.max_daily_loss,
             "open_trades": open_list,
             "closed_trades": closed,
