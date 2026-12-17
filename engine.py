@@ -2993,6 +2993,11 @@ class TradingEngine:
             if atl_dist_pct_v > max_atl_dist:
                 ok = False
                 reason = f"Te ver van ATL ({atl_dist_pct_v:.1f}% > {max_atl_dist:.1f}%)"
+            prev_bar_close = _fin(d15["close"].iloc[-2], close_v) if len(d15) >= 2 else close_v
+            stabilized = (close_v >= prev_bar_close) or (rsi_fast_v >= rsi_v - 1.0)
+            if not stabilized:
+                ok = False
+                reason = f"Geen bodemstabilisatie (close {close_v:.6f} < prev {prev_bar_close:.6f}, RSI {rsi_v:.1f})"
         bb_span = bbu_v - bbl_v
         bb_pos_pct = max(0.0, min(1.0, (price - bbl_v) / bb_span)) if bb_span > 0 else 0.5
         vol_ratio_v = round(vol_v / vsma_v, 2) if vsma_v > 0 else 0.0
