@@ -518,6 +518,8 @@ def add_v2_indicators(df):
         except Exception:
             computed_z = None
     df["zscore"] = computed_z if computed_z is not None else rolling_z
+    low_so_far = df["low"].expanding().min()
+    df["atl_dist_pct"] = ((df["close"] - low_so_far) / low_so_far.replace(0, np.nan)) * 100.0
     return df
 
 
@@ -878,7 +880,7 @@ def estimate_setup_probability(regime, adx_v, rsi_v, rsi_norm_v, ibs_v, vol_rati
 # ---------------------------------------------------------------- portefeuille-simulatie
 PM_COLS = [
     "ts", "open", "high", "low", "close", "volume", "adx", "atr", "atr_pct", "atr_avg",
-    "rsi", "ema20", "bbm", "bbl", "vsma", "h4c", "h4e50", "btc_drop", "breadth", "prev_high",
+    "rsi", "ema20", "bbm", "bbl", "vsma", "h4c", "h4e50", "btc_drop", "breadth", "prev_high", "atl_dist_pct",
 ]
 _MK = len(PM_COLS)
 
@@ -894,6 +896,7 @@ def build_portfolio_matrix(data):
         sub = data[m][PM_COLS].copy()
         sub["btc_drop"] = sub["btc_drop"].fillna(0.0)
         sub["prev_high"] = sub["prev_high"].fillna(sub["high"])
+        sub["atl_dist_pct"] = sub["atl_dist_pct"].fillna(0.0)
         sub = sub.dropna(subset=["adx", "atr_avg", "vsma", "bbl", "h4c", "h4e50"])
         if sub.empty:
             continue
