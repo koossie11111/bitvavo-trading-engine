@@ -402,6 +402,23 @@ IDEA_ARCHETYPES = {
         "label": "Volatility Squeeze Expansion",
         "overrides": {"adx_trend": 24.0, "rsi_trend_min": 40.0, "rsi_trend_max": 68.0, "vol_mult_trend": 1.3, "atr_stop": 2.4, "atr_trail": 2.05, "be_trigger_pct": 1.2, "be_lock_pct": 0.75, "rsi_exit": 78.0},
     },
+    "swing_atl_reversion": {
+        "label": "Swing ATL Reversion",
+        "size_mult": 0.55,
+        "atl_dist_max_pct": 8.0,
+        "overrides": {
+            "adx_range": 22.0,
+            "rsi_range_max": 30.0,
+            "vol_mult_range": 1.15,
+            "atr_stop": 3.4,
+            "atr_trail": 2.9,
+            "be_trigger_pct": 1.25,
+            "be_lock_pct": 0.75,
+            "rsi_exit": 72.0,
+            "max_hold_bars": 120,
+        },
+    },
+
 }
 
 TOURNAMENT_BOTS = {
@@ -2970,6 +2987,12 @@ class TradingEngine:
         rsi_norm_v = _fin(getattr(c, "rsi_norm", None), 0.5)
         prev_high_v = _fin(getattr(c, "prev_high", None), 0.0)
         vol_spike_v = bool(getattr(c, "vol_spike", False))
+        atl_dist_pct_v = _fin(getattr(c, "atl_dist_pct", None), 999.0)
+        if ok and p.get("atl_dist_max_pct") is not None:
+            max_atl_dist = float(p["atl_dist_max_pct"])
+            if atl_dist_pct_v > max_atl_dist:
+                ok = False
+                reason = f"Te ver van ATL ({atl_dist_pct_v:.1f}% > {max_atl_dist:.1f}%)"
         bb_span = bbu_v - bbl_v
         bb_pos_pct = max(0.0, min(1.0, (price - bbl_v) / bb_span)) if bb_span > 0 else 0.5
         vol_ratio_v = round(vol_v / vsma_v, 2) if vsma_v > 0 else 0.0
@@ -3006,6 +3029,7 @@ class TradingEngine:
             "rsi_norm": round(rsi_norm_v, 2),
             "ibs": round(ibs_v, 2),
             "adx": round(adx_v, 1),
+            "atl_dist_pct": round(atl_dist_pct_v, 2),
             "atr": round(atr_v, 4),
             "atr_pct": round(atr_pct_v, 2),
             "sigma_pct": round(sigma_pct_v, 2),
@@ -3712,14 +3736,13 @@ class TradingEngine:
                         if mr_ok is None:
                             mr_ok = (z_val <= -1.35) and (rsi_f <= 38.0) and (adx_f <= 28.0) and (vol_f >= 0.85)
                             mr_reason = f"Z={z_val:.2f}, RSI={rsi_f:.1f}, ADX={adx_f:.1f}"
-                        size_mult = 1.0
+                            size_mult = float(s.get("size_mult") or 1.0)
                         if not mr_ok:
                             s["_entry"] = False
                             s["signal"] = "WACHT"
                             s["reason"] = f"Z-score/MR-filter: {mr_reason}"
                             continue
-                            size_mult = 1.0
-                    if sent["breadth_pct"] < 30.0 and _fin(s.get("win_prob"), 50.0) < 52.0 and float(coin_boost.get(m, 0.0) or 0.0) < 1.5:
+                        if sent["breadth_pct"] < 30.0 and _fin(s.get("win_prob"), 50.0) < 52.0 and float(coin_boost.get(m, 0.0) or 0.0) < 1.5:
                         s["_entry"] = False
                         s["signal"] = "WACHT"
                         s["reason"] = f"Kansinschatting {s.get('win_prob', 0):.0f}% < 52% bij zwakke breedte ({sent['breadth_pct']}%)"
