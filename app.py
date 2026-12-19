@@ -237,6 +237,14 @@ class IdeaFactoryPayload(BaseModel):
     promote_best: bool = True
 
 
+class EvolutionPayload(BaseModel):
+    population: int | None = Field(default=None, ge=8, le=80)
+    generations: int | None = Field(default=None, ge=1, le=30)
+    time_budget: float | None = Field(default=None, ge=10, le=900)
+    promote: bool = True
+    seed: int | None = Field(default=None, ge=0, le=2**31 - 1)
+
+
 class FridayCommandPayload(BaseModel):
     command: str = Field(..., min_length=1, max_length=500)
 
@@ -463,8 +471,25 @@ def api_factory_run(payload: IdeaFactoryPayload):
     try:
         return engine.run_idea_factory(iterations=payload.iterations, promote_best=payload.promote_best)
     except Exception as e:
-       engine._say(f"Idea Factory fout opgetreden: {e} | {traceback.format_exc().splitlines()[-3:]}")
+        engine._say(f"Idea Factory fout opgetreden: {e} | {traceback.format_exc().splitlines()[-3:]}")
         raise HTTPException(status_code=400, detail=f"Idea Factory run mislukt: {e}")
+
+
+@app.post("/api/evolution/run", dependencies=[Depends(require_token)])
+def api_evolution_run(payload: EvolutionPayload):
+    """Start het Evolution Lab op de achtergrond (een run duurt enkele minuten)."""
+    if getattr(engine, "evolver", None) is None:
+        raise HTTPException(status_code=503, detail="Evolution Lab niet beschikbaar (evolution.py ontbreekt)")
+    data = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
+    kwargs = {k: v for k, v in data.items() if v is not None}
+    started = engine.start_background_evolution(**kwargs)
+    return {"started": started, "is_evolving": engine.is_evolving}
+
+
+@app.get("/api/evolution/state", dependencies=[Depends(require_token_reads)])
+def api_evolution_state():
+    return SafeJSONResponse(engine.get_evolution_state())
+
 
 @app.get("/", response_class=HTMLResponse)
 def index():
