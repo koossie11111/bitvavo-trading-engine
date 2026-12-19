@@ -2862,11 +2862,25 @@ class TradingEngine:
         except Exception as e:
             log_swallowed("auto_evolve.schedule", e)
 
-    def _safe_evolve(self):
+    def _safe_evolve(self, **kwargs):
         try:
-            self.run_evolution()
+            self.run_evolution(**kwargs)
         except Exception as e:
-            self._say(f"Evolution Lab mislukt: {e}")
+            self._say(f"Evolution Lab mislukt: {e} | {traceback.format_exc().splitlines()[-3:]}")
+
+    @property
+    def is_evolving(self):
+        return bool(self._evolve_running)
+
+    def start_background_evolution(self, **kwargs):
+        """Start een evolutieronde op de achtergrond (voor de API). False = draait al of niet beschikbaar."""
+        if self.evolver is None:
+            return False
+        with self.lock:
+            if self._evolve_running:
+                return False
+        threading.Thread(target=self._safe_evolve, kwargs=kwargs, daemon=True).start()
+        return True
 
     def run_evolution(self, **kwargs):
         """Draait één evolutieronde (strategieën + toernooi-bots). Handmatig of via de scheduler."""
