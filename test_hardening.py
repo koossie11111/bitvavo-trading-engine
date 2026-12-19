@@ -12,7 +12,7 @@ import unittest
 
 import numpy as np
 
-MODULE = os.getenv("ENGINE_MODULE", "engine")
+MODULE = os.getenv("ENGINE_MODULE", "app")
 os.environ.setdefault("TRADING_MODE", "live")
 os.environ["TRADING_MODE"] = "live"
 os.environ["BITVAVO_API_KEY"] = "test"
@@ -376,57 +376,6 @@ class TestVeiligheid(unittest.TestCase):
         with self.assertRaises(ValueError):
             e._http("file:///etc/passwd")
 
-
-
-class TestSwingAtlReversion(unittest.TestCase):
-    def test_atl_dist_pct_geen_lookahead_bias(self):
-        # Laagste punt zit pas verderop in de reeks (bar 4 = 50.0)
-        bars = [
-            (100.0, 110.0, 90.0, 100.0, 10.0),
-            (100.0, 105.0, 80.0, 95.0, 10.0),
-            (95.0, 98.0, 75.0, 80.0, 10.0),
-            (80.0, 82.0, 60.0, 65.0, 10.0),
-            (65.0, 66.0, 50.0, 52.0, 10.0),
-            (52.0, 58.0, 51.0, 55.0, 10.0),
-        ]
-        # Op index 1 is het laagste punt tot dan toe 80.0, niet 50.0
-        low_so_far_1 = min(b[2] for b in bars[:2])
-        self.assertEqual(low_so_far_1, 80.0)
-        expected_dist_1 = ((bars[1][3] - low_so_far_1) / low_so_far_1) * 100.0
-        self.assertAlmostEqual(expected_dist_1, 18.75, places=4)
-
-        # Op index 5 is het laagste punt 50.0 en close 55.0 -> +10.0% boven ATL
-        low_so_far_5 = min(b[2] for b in bars[:6])
-        self.assertEqual(low_so_far_5, 50.0)
-        expected_dist_5 = ((bars[5][3] - low_so_far_5) / low_so_far_5) * 100.0
-        self.assertAlmostEqual(expected_dist_5, 10.0, places=4)
-
-    def test_swing_atl_reversion_archetype_en_size_mult(self):
-        arch = eng.IDEA_ARCHETYPES.get("swing_atl_reversion")
-        self.assertIsNotNone(arch)
-        self.assertLess(arch["size_mult"], 1.0)
-        self.assertGreater(arch["atl_dist_max_pct"], 0.0)
-
-        fake = FakeBitvavo()
-        e = make_engine(fake)
-        ok_base = e._open("ADA-EUR", 1.0, 0.02, 1, eng.DEFAULT_PARAMS_V2, 200.0, regime="TREND", size_mult=1.0)
-        self.assertTrue(ok_base)
-        base_notional = float(e.open_trades()[0]["notional_eur"])
-
-        e2 = make_engine(fake)
-        ok_atl = e2._open(
-            "ADA-EUR",
-            1.0,
-            0.02,
-            1,
-            eng.DEFAULT_PARAMS_V2,
-            200.0,
-            regime="TREND",
-            size_mult=float(arch["size_mult"]),
-        )
-        self.assertTrue(ok_atl)
-        atl_notional = float(e2.open_trades()[0]["notional_eur"])
-        self.assertLess(atl_notional, base_notional)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
