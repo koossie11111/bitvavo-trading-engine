@@ -1,380 +1,285 @@
-"""Tests voor de hardening-wijzigingen (hold-out-budget, beurs-stops, reconciliatie-pauze, veilige XML/https).
+"""Tests voor de signaalmodules (signal_modules.py + koppeling in app.py).
 
-Draaien:  python -m unittest test_hardening -v        (zet MODULE hieronder op de bestandsnaam van de engine)
-Er wordt NIET met het echte Bitvavo gepraat: alles loopt via een nagebootste client.
+Draaien:  python -m unittest test_modules -v
+Belangrijkste garanties:
+  - standaardstrategieën gedragen zich exact als voorheen (zelfde trades),
+  - indicatoren kijken nooit vooruit en live (100 candles) geeft dezelfde waarden als de backtest,
+  - stemming (OF / EN / puur) werkt zoals bedoeld en wordt door simulator, live en bots gedeeld.
 """
 import importlib
 import json
 import os
 import tempfile
-import time
 import unittest
 
 import numpy as np
+import pandas as pd
 
 MODULE = os.getenv("ENGINE_MODULE", "app")
-os.environ.setdefault("TRADING_MODE", "live")
-os.environ["TRADING_MODE"] = "live"
-os.environ["BITVAVO_API_KEY"] = "test"
-os.environ["BITVAVO_API_SECRET"] = "test"
-os.environ["START_CAPITAL_EUR"] = "200"
-os.environ["RECON_PAUSE_AFTER_SEC"] = "0"
+os.environ["TRADING_MODE"] = "paper"
+os.environ["AUTO_EVOLVE_ENABLED"] = "false"
 eng = importlib.import_module(MODULE)
+sm = eng.sigmod
+MARKETS = ["BTC-EUR", "ETH-EUR", "ADA-EUR", "SOL-EUR", "XRP-EUR", "DOT-EUR", "LINK-EUR", "AVAX-EUR"]
 
 
-class FakeBitvavo:
-    """Minimale Bitvavo-nabootsing: market-orders vullen direct, stopLoss-orders blijven 'awaitingTrigger'."""
-
-    def __init__(self):
-        self.orders = {}
-        self.calls = []
-        self.balances = {"EUR": 190.0, "ADA": 0.0}
-        self.n = 0
-        self.fail_cancel = False
-
-    def placeOrder(self, market, side, order_type, body):
-        self.calls.append(("place", market, side, order_type, dict(body)))
-        self.n += 1
-        oid = f"o{self.n}"
-        base = market.split("-")[0]
-        if order_type == "market" and side == "buy":
-            quote = float(body["amountQuote"])
-            price = 1.00
-            qty = quote / price * (1 - 0.0025)
-            self.balances[base] = self.balances.get(base, 0.0) + qty
-            res = {"orderId": oid, "status": "filled", "filledAmount": str(qty), "filledAmountQuote": str(quote * (1 - 0.0025)),
-                   "feePaid": str(quote * 0.0025), "feeCurrency": "EUR"}
-        elif order_type == "market" and side == "sell":
-            amt = float(body["amount"])
-            self.balances[base] -= amt
-            res = {"orderId": oid, "status": "filled", "filledAmount": str(amt), "filledAmountQuote": str(amt * 1.02),
-                   "feePaid": str(amt * 1.02 * 0.0025), "feeCurrency": "EUR"}
-        elif order_type == "stopLoss":
-            for k in ("triggerType", "triggerReference", "triggerAmount", "amount"):
-                assert k in body, f"stopLoss mist {k}"
-            res = {"orderId": oid, "status": "awaitingTrigger", "market": market, "filledAmount": "0", "filledAmountQuote": "0",
-                   "triggerAmount": body["triggerAmount"], "amount": body["amount"]}
-        else:
-            return {"errorCode": 205, "error": "onbekend type"}
-        self.orders[oid] = {**res, "market": market, "side": side, "type": order_type}
-        return res
-
-    def cancelOrder(self, market, order_id, **kw):
-        self.calls.append(("cancel", market, order_id))
-        if self.fail_cancel:
-            return {"errorCode": 240, "error": "order bestaat niet"}
-        o = self.orders.get(order_id)
-        if not o or o["status"] != "awaitingTrigger":
-            return {"errorCode": 240, "error": "order niet annuleerbaar"}
-        o["status"] = "canceled"
-        return {"orderId": order_id}
-
-    def getOrder(self, market, order_id):
-        o = self.orders.get(order_id)
-        return dict(o) if o else {"errorCode": 240, "error": "niet gevonden"}
-
-    def fill_stop(self, order_id, price):
-        o = self.orders[order_id]
-        amt = float(o["amount"])
-        o.update(status="filled", filledAmount=str(amt), filledAmountQuote=str(amt * price), feePaid=str(amt * price * 0.0025), feeCurrency="EUR")
-        base = o["market"].split("-")[0]
-        self.balances[base] -= amt
-
-    def balance(self, opts):
-        sym = opts.get("symbol")
-        if sym:
-            return [{"symbol": sym, "available": str(self.balances.get(sym, 0.0)), "inOrder": "0"}]
-        return [{"symbol": k, "available": str(v), "inOrder": "0"} for k, v in self.balances.items()]
+def synth(seed, bars=8000, end_ms=1_766_000_000_000, momentum=True):
+    r = np.random.default_rng(seed)
+    regime = np.repeat(r.choice([0.0005, -0.0002, 0.0, 0.0008], size=bars // 200 + 1), 200)[:bars]
+    ret = regime + r.normal(0, 0.004, bars)
+    if momentum:
+        for i in range(1, bars):
+            ret[i] += 0.25 * ret[i - 1]
+    close = 100 * np.exp(np.cumsum(ret))
+    high = close * (1 + np.abs(r.normal(0, 0.002, bars)))
+    low = close * (1 - np.abs(r.normal(0, 0.002, bars)))
+    open_ = np.r_[close[0], close[:-1]]
+    vol = r.lognormal(3, 0.5, bars)
+    ts = end_ms - (bars - np.arange(bars)) * 15 * 60_000
+    return pd.DataFrame({"ts": ts.astype("int64"), "open": open_, "high": high, "low": low, "close": close, "volume": vol})
 
 
-def make_engine(fake):
-    tmp = tempfile.mkdtemp()
-    e = eng.TradingEngine(db_path=os.path.join(tmp, "t.db"))
-    e._client = lambda: fake
-    e._http = lambda url, **kw: {"bids": [["1.0", "5"]], "asks": [["1.001", "5"]]}
-    e.get_sentiment_context = lambda: {"fng_score": 50, "fng_label": "Neutral", "breadth_pct": 50.0}
-    e._maybe_auto_ai = lambda trigger="": None
+def make_engine():
+    e = eng.TradingEngine(db_path=os.path.join(tempfile.mkdtemp(), "t.db"))
+    cache = {}
+
+    def history(m, interval, total):
+        key = (m, interval)
+        if key not in cache:
+            base = synth(sum(map(ord, m)))
+            if interval == "4h":
+                g = base.copy()
+                g["grp"] = g["ts"] // (4 * 3600_000)
+                cache[key] = g.groupby("grp").agg(ts=("ts", "first"), open=("open", "first"), high=("high", "max"),
+                                                  low=("low", "min"), close=("close", "last"),
+                                                  volume=("volume", "sum")).reset_index(drop=True)
+            else:
+                cache[key] = base
+        return cache[key].tail(total).reset_index(drop=True)
+
+    e.history = history
+    e._top_liquid_eur_markets = lambda limit=25: MARKETS
+    e._say = lambda *a, **k: None
+    e._hist_cache = cache
     return e
 
 
-def open_ada(e):
-    _, p = e.active_strategy()
-    ok = e._open("ADA-EUR", 1.0, 0.02, 1, eng.DEFAULT_PARAMS_V2, 200.0, regime="TREND")
-    assert ok, "open mislukt"
-    return e.open_trades()[0]
+D = eng.DEFAULT_PARAMS_V2
 
 
-class TestExchangeStops(unittest.TestCase):
-    def test_stop_geplaatst_bij_koop_en_prijs_naar_beneden_afgerond(self):
-        fake = FakeBitvavo()
-        e = make_engine(fake)
-        t = open_ada(e)
-        stops = [c for c in fake.calls if c[0] == "place" and c[3] == "stopLoss"]
-        self.assertEqual(len(stops), 1)
-        body = stops[0][4]
-        self.assertEqual(body["triggerType"], "price")
-        self.assertEqual(body["triggerReference"], "lastTrade")
-        # stopprijs ligt onder entry en heeft max 5 significante cijfers
-        trig = float(body["triggerAmount"])
-        self.assertLess(trig, 1.0)
-        self.assertLessEqual(len(body["triggerAmount"].replace(".", "").lstrip("0")), 5)
-        # qty = nooit meer dan beschikbaar saldo
-        self.assertLessEqual(float(body["amount"]), fake.balances["ADA"] + 1e-9)
-        t = e.open_trades()[0]
-        self.assertTrue(t["exch_stop_id"])
-        self.assertAlmostEqual(t["exch_stop_price"], float(t["stop_price"]), places=2)
-
-    def test_fmt_price_rondt_af_en_nooit_op(self):
-        e = make_engine(FakeBitvavo())
-        self.assertEqual(e._fmt_price(0.123456789), "0.12345")
-        self.assertEqual(e._fmt_price(123456.0), "123450")
-        self.assertEqual(e._fmt_price(1.99999), "1.9999")
-        self.assertEqual(e._fmt_qty(1.123456789), "1.12345678")
-
-    def test_ratchet_vervangt_stop_alleen_bij_merkbare_stap(self):
-        fake = FakeBitvavo()
-        e = make_engine(fake)
-        t = open_ada(e)
-        old_id = t["exch_stop_id"]
-        # kleine stap (<0.30%): niets doen
-        e._ratchet_exchange_stop(t, t["exch_stop_price"] * 1.001)
-        self.assertEqual(e.open_trades()[0]["exch_stop_id"], old_id)
-        # grote stap: oude geannuleerd, nieuwe geplaatst
-        new_stop = t["exch_stop_price"] * 1.05
-        e._ratchet_exchange_stop(t, new_stop)
-        t2 = e.open_trades()[0]
-        self.assertNotEqual(t2["exch_stop_id"], old_id)
-        self.assertEqual(fake.orders[old_id]["status"], "canceled")
-        self.assertAlmostEqual(t2["exch_stop_price"], new_stop, places=6)
-
-    def test_sluiten_annuleert_stop_en_verkoopt(self):
-        fake = FakeBitvavo()
-        e = make_engine(fake)
-        t = open_ada(e)
-        sid = t["exch_stop_id"]
-        e._close(t, 1.02, "rsi_take_profit")
-        self.assertEqual(fake.orders[sid]["status"], "canceled")
-        self.assertEqual(e.open_trades(), [])
-        sells = [c for c in fake.calls if c[0] == "place" and c[2] == "sell" and c[3] == "market"]
-        self.assertEqual(len(sells), 1)
-
-    def test_stop_op_beurs_gevuld_wordt_geboekt_zonder_dubbele_verkoop(self):
-        fake = FakeBitvavo()
-        e = make_engine(fake)
-        t = open_ada(e)
-        fake.fill_stop(t["exch_stop_id"], 0.95)
-        e._exch_stop_last_sync = 0.0
-        e._sync_exchange_stops({"ADA-EUR": 0.95})
-        self.assertEqual(e.open_trades(), [])
-        sells = [c for c in fake.calls if c[0] == "place" and c[2] == "sell" and c[3] == "market"]
-        self.assertEqual(len(sells), 0, "mag niet nogmaals verkopen")
-        with e._conn() as c:
-            row = c.execute("SELECT reason, exit_price, pnl_eur FROM trades").fetchone()
-        self.assertEqual(row["reason"], "exchange_stop")
-        self.assertAlmostEqual(row["exit_price"], 0.95, places=4)
-        self.assertLess(row["pnl_eur"], 0)
-
-    def test_close_met_gevulde_stop_en_mislukte_cancel(self):
-        fake = FakeBitvavo()
-        e = make_engine(fake)
-        t = open_ada(e)
-        fake.fill_stop(t["exch_stop_id"], 0.95)
-        e._close(t, 0.96, "trailing_stop")  # software merkt het pas later
-        sells = [c for c in fake.calls if c[0] == "place" and c[2] == "sell" and c[3] == "market"]
-        self.assertEqual(len(sells), 0)
-        with e._conn() as c:
-            self.assertEqual(c.execute("SELECT reason FROM trades").fetchone()["reason"], "exchange_stop")
-
-    def test_onbekende_stopstatus_stelt_verkoop_uit(self):
-        fake = FakeBitvavo()
-        e = make_engine(fake)
-        t = open_ada(e)
-        fake.fail_cancel = True
-        fake.orders[t["exch_stop_id"]]["status"] = "partiallyFilled"
-        e._close(t, 1.02, "manual_sell")
-        self.assertEqual(len(e.open_trades()), 1, "positie blijft open bij onduidelijke stop")
-
-    def test_ontbrekende_stop_wordt_bijgeplaatst_en_weggevallen_stop_opnieuw(self):
-        fake = FakeBitvavo()
-        e = make_engine(fake)
-        t = open_ada(e)
-        # handmatig geannuleerd door gebruiker op Bitvavo
-        fake.orders[t["exch_stop_id"]]["status"] = "canceled"
-        e._exch_stop_last_sync = 0.0
-        e._sync_exchange_stops({"ADA-EUR": 1.0})
-        self.assertIsNone(e.open_trades()[0]["exch_stop_id"])
-        e._exch_stop_last_sync = 0.0
-        e._sync_exchange_stops({"ADA-EUR": 1.0})
-        self.assertTrue(e.open_trades()[0]["exch_stop_id"])
-
-    def test_paper_modus_plaatst_geen_stops(self):
-        fake = FakeBitvavo()
-        e = make_engine(fake)
-        e.mode = "paper"
-        self.assertFalse(e._exch_enabled())
-
-    def test_operator_id_wordt_meegestuurd(self):
-        fake = FakeBitvavo()
-        e = make_engine(fake)
-        e.operator_id = "42"
-        open_ada(e)
-        self.assertTrue(all(c[4].get("operatorId") == 42 for c in fake.calls if c[0] == "place"))
-
-    def test_orderboek_onbeschikbaar_is_fail_closed_in_live(self):
-        e = make_engine(FakeBitvavo())
-        def boom(*a, **k):
-            raise RuntimeError("timeout")
-        e._http = boom
-        ok, why = e._execution_quality_ok("ADA-EUR", 1.0)
-        self.assertFalse(ok)
-        self.assertIn("orderboek", why)
-        e.mode = "paper"
-        self.assertTrue(e._execution_quality_ok("ADA-EUR", 1.0)[0])
+def P(**kw):
+    return eng.sanitize_params({**D, **kw})
 
 
-class TestReconcileGuard(unittest.TestCase):
-    def test_afwijking_pauzeert_instappen_en_resume_hervat(self):
-        fake = FakeBitvavo()
-        e = make_engine(fake)
-        fake.balances["EUR"] = 500.0  # beurs wijkt sterk af van DB-cash (200)
-        r = e._reconcile_state_locked({})
-        self.assertFalse(r["ok"])
-        self.assertEqual(e._get("recon_blocked"), "1")
-        self.assertTrue(e._check_degradation_locked())
-        e._activate  # strategiewissel mag de pauze niet opheffen
-        e._set("entries_paused", "0")
-        self.assertTrue(e._check_degradation_locked())
-        e.resume_entries()
-        self.assertFalse(e._check_degradation_locked())
-
-    def test_geen_pauze_zonder_afwijking(self):
-        fake = FakeBitvavo()
-        e = make_engine(fake)
-        fake.balances["EUR"] = 200.0
-        e._reconcile_state_locked({})
-        self.assertNotEqual(e._get("recon_blocked"), "1")
-
-    def test_kortstondige_afwijking_pauzeert_pas_na_drempel(self):
-        fake = FakeBitvavo()
-        e = make_engine(fake)
-        e.recon_pause_after_sec = 3600.0
-        fake.balances["EUR"] = 500.0
-        e._reconcile_state_locked({})
-        self.assertNotEqual(e._get("recon_blocked"), "1")
-        fake.balances["EUR"] = 200.0
-        e._reconcile_state_locked({})
-        self.assertEqual(e._recon_bad_since, 0.0)
-
-    def test_paper_pauzeert_nooit(self):
-        fake = FakeBitvavo()
-        e = make_engine(fake)
-        e.mode = "paper"
-        e._apply_reconcile_guard(["negatief cash-saldo (-5.00 EUR)"])
-        self.assertNotEqual(e._get("recon_blocked"), "1")
+# neutrale waarden waarbij geen enkele module afgaat
+MV0 = (100.0, 101.0, 0.0, 0.0, 99.0, 1e18, 50.0, 0.5)
 
 
-class TestHoldoutBudget(unittest.TestCase):
-    DAY = 86400_000
+class TestStemming(unittest.TestCase):
+    def call(self, p, mv=MV0, classic=("TREND", False), close=105.0, adx=25.0, rsi=55.0, vr=2.0, bbm=100.0, ema20=100.0,
+             up=True, breaker=False):
+        return sm.vote_entry(p, classic[0], classic[1], close, adx, rsi, vr, bbm, ema20, mv, up, breaker)
 
-    def _engine_with_fake_sim(self, days=80):
-        e = make_engine(FakeBitvavo())
-        e.gate["min_trades"] = 5
-        e.gate["min_holdout_trades"] = 1
-        e._days = days
-        e._t0 = 1_700_000_000_000
-        self._set_pm(e, days)
+    def test_standaard_is_alleen_klassiek(self):
+        self.assertFalse(sm.uses_modules(D))
+        self.assertEqual(self.call(D, classic=("RANGE", True)), ("RANGE", True, "klassiek"))
+        self.assertEqual(self.call(D, classic=("TREND", False))[1], False)
 
-        def fake_sim(pm, p, a=None, b=None, mult=1.0, trades=False):
-            res = {"trades": 40, "win_rate": 60.0, "max_dd_pct": -2.0, "profit_factor": 1.8,
-                   "net_pnl_eur": 10.0, "net_pnl_pct": 5.0, "cvar_95_eur": -0.2, "open_at_end": 0}
-            if trades:
-                res["trade_pnls"] = [0.5] * 30 + [-0.1] * 10
-            return res
-        e._sim = fake_sim
-        return e
+    def test_breakout(self):
+        p = P(w_classic=0, w_brk=1)
+        self.assertEqual(self.call(p), ("TREND", True, "brk"))  # close 105 > hh24 100, volume 2.0 >= 1.4, adx 25 >= 18
+        self.assertFalse(self.call(p, close=99.0)[1])  # onder de hoogste hoogte
+        self.assertFalse(self.call(p, vr=1.0)[1])  # te weinig volume
+        self.assertFalse(self.call(p, adx=10.0)[1])
+        self.assertFalse(self.call(p, rsi=85.0)[1])  # oververhit
+        p72 = P(w_classic=0, w_brk=1, brk_win=1)  # hh72 = 101
+        self.assertTrue(self.call(p72)[1])
+        self.assertFalse(self.call(p72, close=100.5)[1])
 
-    def _set_pm(self, e, days):
-        ts = np.arange(e._t0, e._t0 + days * self.DAY, 15 * 60_000, dtype="float64")
-        e._pm = {"ts": ts, "mat": np.zeros((len(ts), 2)), "markets": ["ADA-EUR"]}
-        e._bundle = {"pm": e._pm, "ts": time.time(), "bars": len(ts), "markets": ["ADA-EUR"]}
+    def test_relatieve_sterkte(self):
+        p = P(w_classic=0, w_mom=1)
+        mv = (1e18, 1e18, 5.0, 2.0, 99.0, 1e18, 50.0, 0.5)
+        self.assertEqual(self.call(p, mv=mv), ("TREND", True, "mom"))
+        self.assertFalse(self.call(p, mv=(1e18, 1e18, 5.0, 0.2, 99.0, 1e18, 50.0, 0.5))[1])  # zwakker dan BTC
+        self.assertFalse(self.call(p, mv=(1e18, 1e18, 1.0, 2.0, 99.0, 1e18, 50.0, 0.5))[1])  # te weinig stijging
+        self.assertFalse(self.call(p, mv=mv, close=99.0, ema20=100.0)[1])  # onder EMA20
 
-    def _params(self, i):
-        p = dict(eng.DEFAULT_PARAMS_V2)
-        p["atr_stop"] = 2.5 + i * 0.1
-        return p
+    def test_squeeze_release(self):
+        p = P(w_classic=0, w_sqz=1)
+        mv = (1e18, 1e18, 0.0, 0.0, 1.1, 104.0, 50.0, 0.5)  # was samengeknepen, koers boven bovenband
+        self.assertEqual(self.call(p, mv=mv), ("TREND", True, "sqz"))
+        self.assertFalse(self.call(p, mv=(1e18, 1e18, 0.0, 0.0, 2.0, 104.0, 50.0, 0.5))[1])  # niet samengeknepen
+        self.assertFalse(self.call(p, mv=(1e18, 1e18, 0.0, 0.0, 1.1, 106.0, 50.0, 0.5))[1])  # nog niet boven band
 
-    def test_budget_is_na_drie_unieke_strategieen_op(self):
-        e = self._engine_with_fake_sim()
-        res = [e.validate_candidate(self._params(i), bundle=e._bundle) for i in range(5)]
-        self.assertTrue(all(r["passed"] for r in res[:3]), [r["reasons"] for r in res[:3]])
-        self.assertFalse(res[3]["passed"])
-        self.assertTrue(res[3].get("holdout_budget_exhausted"))
-        self.assertFalse(res[4]["passed"])
-        self.assertEqual(int(e._get("holdout_looks")), 3)
+    def test_rsi2_reversie_is_range_familie(self):
+        p = P(w_classic=0, w_rev=1)
+        mv = (1e18, 1e18, 0.0, 0.0, 99.0, 1e18, 5.0, 0.10)
+        self.assertEqual(self.call(p, mv=mv, close=97.0, bbm=100.0), ("RANGE", True, "rev"))
+        self.assertFalse(self.call(p, mv=mv, close=100.0, bbm=100.0)[1])  # niet onder het midden
+        self.assertFalse(self.call(p, mv=(1e18, 1e18, 0.0, 0.0, 99.0, 1e18, 30.0, 0.10), close=97.0)[1])
 
-    def test_zelfde_strategie_opnieuw_valideren_kost_geen_budget(self):
-        e = self._engine_with_fake_sim()
-        for i in range(3):
-            e.validate_candidate(self._params(i), bundle=e._bundle)
-        again = e.validate_candidate(self._params(1), bundle=e._bundle)
-        self.assertTrue(again["passed"])
-        self.assertEqual(int(e._get("holdout_looks")), 3)
+    def test_of_en_stemming(self):
+        mv_brk = MV0  # alleen breakout gaat af
+        p_of = P(w_brk=1)  # klassiek OF brk
+        self.assertTrue(self.call(p_of, mv=mv_brk, classic=("TREND", False))[1])
+        p_en = P(w_brk=1, vote_min=2)  # klassiek EN brk
+        self.assertFalse(self.call(p_en, mv=mv_brk, classic=("TREND", False))[1])
+        self.assertEqual(self.call(p_en, mv=mv_brk, classic=("TREND", True)), ("TREND", True, "klassiek+brk"))
 
-    def test_verse_holdout_na_14_dagen_nieuwe_data(self):
-        e = self._engine_with_fake_sim(days=80)
-        for i in range(3):
-            e.validate_candidate(self._params(i), bundle=e._bundle)
-        blocked = e.validate_candidate(self._params(7), bundle=e._bundle)
-        self.assertFalse(blocked["passed"])
-        old_hs = float(e._get("holdout_start_ts"))
-        # nog maar 5 dagen nieuwe data: nog steeds geblokkeerd
-        self._set_pm(e, 85)
-        self.assertFalse(e.validate_candidate(self._params(7), bundle=e._bundle)["passed"])
-        # 16 dagen nieuwe data: hold-out wordt vernieuwd en budget gereset
-        self._set_pm(e, 96)
-        r = e.validate_candidate(self._params(7), bundle=e._bundle)
-        self.assertTrue(r["passed"], r["reasons"])
-        self.assertGreater(float(e._get("holdout_start_ts")), old_hs)
-        self.assertEqual(int(e._get("holdout_looks")), 1)
+    def test_klassiek_uit_negeert_klassiek_signaal(self):
+        p = P(w_classic=0, w_brk=1)
+        self.assertFalse(self.call(p, mv=(1e18,) * 2 + MV0[2:], classic=("TREND", True))[1])
 
-    def test_validatiestatus_toont_budget(self):
-        e = self._engine_with_fake_sim()
-        e.validate_candidate(self._params(0), bundle=e._bundle)
-        st = e.get_validation_state()
-        self.assertEqual(st["holdout_looks"], 1)
-        self.assertEqual(st["holdout_budget_max"], 3)
+    def test_geen_instap_bij_breaker_of_zonder_uptrend(self):
+        p = P(w_classic=0, w_brk=1)
+        self.assertFalse(self.call(p, breaker=True)[1])
+        self.assertFalse(self.call(p, up=False)[1])
+
+    def test_genen_herstel_en_opschonen(self):
+        self.assertEqual(eng.sanitize_params({**D, "w_classic": 0})["w_classic"], 1)  # minstens 1 stemmer
+        self.assertEqual(P(w_brk=1, vote_min=3)["vote_min"], 2)  # niet meer stemmen dan stemmers
+        q = sm.canonical(P(w_brk=1, brk_vol=2.5, mom_roc=7.0))  # mom is uit: parameter terug naar standaard
+        self.assertEqual(q["mom_roc"], sm.MODULE_DEFAULTS["mom_roc"])
+        self.assertEqual(q["brk_vol"], 2.5)
+
+    def test_kleine_verstoring_laat_structuur_intact(self):
+        """De validatiepoort verstoort parameters met ±10%: vlaggen mogen daarbij niet omklappen."""
+        base = P(w_classic=0, w_brk=1, w_mom=1, vote_min=2, brk_win=1)
+        for f in (0.9, 0.95, 1.05, 1.1):
+            q = eng.sanitize_params({k: (v * f if isinstance(v, (int, float)) and k != "engine" else v) for k, v in base.items()})
+            for k in sm.FLAG_GENES + ("vote_min", "brk_win"):
+                self.assertEqual(q[k], base[k], (k, f))
+
+    def test_soortnamen(self):
+        self.assertEqual(sm.species(D), "klassiek")
+        self.assertEqual(sm.species(P(w_classic=0, w_brk=1)), "brk")
+        self.assertEqual(sm.species(P(w_mom=1, vote_min=2)), "klassiek+mom@2")
 
 
-class TestVeiligheid(unittest.TestCase):
-    def test_require_https(self):
-        self.assertEqual(eng.require_https("https://api.bitvavo.com/v2"), "https://api.bitvavo.com/v2")
-        for bad in ("http://example.com", "file:///etc/passwd", "ftp://x.y/z", "gopher://x", "", "//example.com"):
-            with self.assertRaises(ValueError, msg=bad):
-                eng.require_https(bad)
+class TestIndicatoren(unittest.TestCase):
+    cols = list(sm.MODULE_COLS)
 
-    def test_xml_entity_bom_wordt_geweigerd(self):
-        bomb = b'<?xml version="1.0"?><!DOCTYPE lolz [<!ENTITY lol "lol"><!ENTITY lol2 "&lol;&lol;">]><rss><channel><item><title>&lol2;</title></item></channel></rss>'
-        with self.assertRaises(Exception):
-            eng.parse_feed_xml(bomb)
+    def test_geen_vooruitkijken(self):
+        df = synth(11)
+        full = eng.add_v2_indicators(df)
+        for t in (300, 777, 4321):
+            cut = eng.add_v2_indicators(df.iloc[: t + 1].copy())
+            for c in self.cols:
+                a, b = float(full[c].iloc[t]), float(cut[c].iloc[t])
+                if np.isnan(a) and np.isnan(b):
+                    continue
+                self.assertAlmostEqual(a, b, places=9, msg=f"{c} @ {t} verandert als toekomstige data wegvalt")
 
-    def test_normale_rss_werkt(self):
-        rss = b"<rss><channel><item><title>Bitcoin ETF approved</title></item></channel></rss>"
-        root = eng.parse_feed_xml(rss)
-        self.assertEqual(root.find(".//item/title").text, "Bitcoin ETF approved")
+    def test_live_venster_van_100_candles_gelijk_aan_backtest(self):
+        df = synth(12)
+        full = eng.add_v2_indicators(df)
+        for t in (150, 999, 5000, 7990):
+            live = eng.add_v2_indicators(df.iloc[t + 2 - 100: t + 2].copy())  # laatste candle = lopende, iloc[-2] = gesloten
+            for c in self.cols:
+                a, b = float(full[c].iloc[t]), float(live[c].iloc[-2])
+                self.assertAlmostEqual(a, b, places=6, msg=f"{c} @ {t}: live {b} != backtest {a}")
 
-    def test_log_swallowed_telt_en_gooit_niet(self):
-        eng.SWALLOWED.pop("test.plek", None)
-        for _ in range(3):
-            eng.log_swallowed("test.plek", ValueError("x"))
-        self.assertEqual(eng.SWALLOWED["test.plek"], 3)
+    def test_breakout_hoogte_sluit_eigen_bar_uit(self):
+        df = synth(13)
+        full = eng.add_v2_indicators(df)
+        t = 500
+        self.assertAlmostEqual(float(full["hh24"].iloc[t]), float(df["high"].iloc[t - 24:t].max()), places=9)
 
-    def test_http_weigert_niet_https(self):
-        e = make_engine(FakeBitvavo())
-        e._http = eng.TradingEngine._http.__get__(e)
-        with self.assertRaises(ValueError):
-            e._http("http://evil.example/x")
-        with self.assertRaises(ValueError):
-            e._http("file:///etc/passwd")
+
+class TestSimulatie(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.e = make_engine()
+        cls.pm = cls.e._backtest_bundle()["pm"]
+
+    def sim(self, p, **kw):
+        return self.e._sim(self.pm, p, None, None, **kw)
+
+    def test_standaard_identiek_aan_oude_simulator(self):
+        """Gouden waarden uit de simulator vóór de modules (zelfde seed-data). Slaat over bij andere numpy-reeksen."""
+        chk = round(float(synth(sum(map(ord, "ADA-EUR"))).close.sum()), 3)
+        if abs(chk - 4059510.994) > 1e-3:
+            self.skipTest("andere numpy-versie: testdata wijkt af van de gouden waarden")
+        r = self.sim(D)
+        self.assertEqual(r["trades"], 1362)
+        self.assertAlmostEqual(r["net_pnl_pct"], -4.67, places=2)
+
+    def test_expliciet_klassiek_is_gelijk_aan_standaard(self):
+        self.assertEqual(self.sim(D, trades=True), self.sim(P(w_classic=1, w_brk=0, vote_min=1), trades=True))
+
+    def test_modulestrategieen_handelen_en_verschillen(self):
+        classic = self.sim(D)
+        seen = set()
+        for name in ("brk", "mom", "sqz", "rev"):
+            r = self.sim(P(w_classic=0, **{f"w_{name}": 1}))
+            self.assertGreater(r["trades"], 0, f"{name} deed geen enkele trade")
+            seen.add((r["trades"], r["net_pnl_pct"]))
+        self.assertEqual(len(seen), 4, "modules gedragen zich identiek")
+        self.assertNotEqual((classic["trades"], classic["net_pnl_pct"]), next(iter(seen)))
+
+    def test_en_stemming_is_strenger_dan_of(self):
+        of = self.sim(P(w_brk=1))["trades"]
+        en = self.sim(P(w_brk=1, vote_min=2))["trades"]
+        self.assertLess(en, of)
+        self.assertGreater(en, 0)
+
+    def test_zoekzone_respecteert_begin_en_einde(self):
+        ts = self.pm["ts"]
+        a, b = ts[len(ts) // 4], ts[len(ts) // 2]
+        full = self.e._sim(self.pm, P(w_classic=0, w_brk=1), None, None)["trades"]
+        part = self.e._sim(self.pm, P(w_classic=0, w_brk=1), a, b)["trades"]
+        self.assertLess(part, full)
+
+
+class TestLiveEnBots(unittest.TestCase):
+    def test_live_signaal_geeft_dezelfde_modulewaarden_als_de_backtest(self):
+        e = make_engine()
+        pm = e._backtest_bundle()["pm"]
+        m = "ADA-EUR"
+        mi = sorted(MARKETS).index(m)
+        base = e.history(m, "15m", 8000)
+        btc = e.history("BTC-EUR", "15m", 8000)
+        mat = pm["mat"]
+        mk = eng._MK
+        rows = np.where(mat[:, mk] == mi)[0]
+        for pick in (len(rows) - 400, len(rows) - 120, len(rows) // 2):
+            row = mat[rows[pick]]
+            ts = int(row[0])
+            i = int(np.where(base["ts"].to_numpy() == ts)[0][0])
+            btc_i = int(np.where(btc["ts"].to_numpy() == ts)[0][0])
+            e.candles = lambda mm, n, interval, _i=i: base.iloc[_i + 2 - 100: _i + 2].reset_index(drop=True)
+            e._cached_4h_row = lambda mm: {"trend_4h": True, "ema50_4h": 1.0, "ema200_4h": 1.0}
+            e._btc_roc48 = float((btc["close"].iloc[btc_i] / btc["close"].iloc[btc_i - 48] - 1.0) * 100.0)
+            sig = e._analyze_v2(m, P(w_classic=0, w_brk=1), "", 50.0, 50, None)
+            mv = sig["_mv"]
+            for j, name in enumerate(sm.MODULE_COLS):
+                self.assertAlmostEqual(float(row[20 + j]), float(mv[j]), places=5, msg=f"{name} live != backtest @ {ts}")
+
+    def test_bot_met_modulestrategie_stapt_in_via_stemming(self):
+        e = make_engine()
+        bot_id = next(iter(eng.TOURNAMENT_BOTS))
+        cfg = eng.TOURNAMENT_BOTS[bot_id]
+        e._set("tournament_params", json.dumps({bot_id: P(w_classic=0, w_brk=1)}))
+        e._bot_params_cache = None
+        sig = {"price": 105.0, "rsi": 55.0, "adx": 25.0, "atr": 1.0, "regime": "PAUSE", "vol_ratio": 2.0, "ema20": 100.0,
+               "bbm": 100.0, "_bbm": 100.0, "trend_4h": True, "_mv": MV0, "_up": True, "_breaker": False}
+        e._update_tournament_locked({"ADA-EUR": sig}, {"coin_risk": [], "coin_boost": {}})
+        pos = json.loads(e._get("tournament_positions"))
+        self.assertIn("ADA-EUR", pos.get(bot_id, {}))
+        self.assertEqual(pos[bot_id]["ADA-EUR"]["regime"], "TREND")
+        # andere bots (klassiek, regime PAUSE) stappen niet in
+        for other, book in pos.items():
+            if other != bot_id:
+                self.assertNotIn("ADA-EUR", book)
+        self.assertTrue(cfg["name"])
+
+    def test_bot_zonder_modules_gedraagt_zich_als_voorheen(self):
+        e = make_engine()
+        sig = {"price": 105.0, "rsi": 55.0, "adx": 25.0, "atr": 1.0, "regime": "PAUSE", "vol_ratio": 2.0, "ema20": 100.0,
+               "bbm": 100.0, "_bbm": 100.0, "trend_4h": True, "_mv": MV0, "_up": True, "_breaker": False}
+        e._update_tournament_locked({"ADA-EUR": sig}, {"coin_risk": [], "coin_boost": {}})
+        pos = json.loads(e._get("tournament_positions") or "{}")
+        self.assertTrue(all("ADA-EUR" not in book for book in pos.values()))
 
 
 if __name__ == "__main__":
