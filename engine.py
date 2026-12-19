@@ -22,6 +22,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 import logging
+import sys
 import urllib.parse
 from decimal import Decimal, ROUND_DOWN
 
@@ -31,6 +32,13 @@ try:
 except ImportError:
     SafeET = None
     _HAS_DEFUSEDXML = False
+
+try:
+    import evolution  # Evolution Lab (evolution.py naast app.py)
+except ImportError:
+    evolution = None
+
+import signal_modules as sigmod  # extra instapmodules (signal_modules.py naast app.py)
 
 try:
     from dotenv import load_dotenv
@@ -352,6 +360,7 @@ DEFAULT_PARAMS_V2 = {
     "rsi_exit": 78.0,
     "max_hold_bars": 72,
 }
+DEFAULT_PARAMS_V2.update(sigmod.MODULE_DEFAULTS)
 
 IDEA_ARCHETYPES = {
     "trend_momentum": {
@@ -402,23 +411,6 @@ IDEA_ARCHETYPES = {
         "label": "Volatility Squeeze Expansion",
         "overrides": {"adx_trend": 24.0, "rsi_trend_min": 40.0, "rsi_trend_max": 68.0, "vol_mult_trend": 1.3, "atr_stop": 2.4, "atr_trail": 2.05, "be_trigger_pct": 1.2, "be_lock_pct": 0.75, "rsi_exit": 78.0},
     },
-    "swing_atl_reversion": {
-        "label": "Swing ATL Reversion",
-        "size_mult": 0.55,
-        "atl_dist_max_pct": 8.0,
-        "overrides": {
-            "adx_range": 22.0,
-            "rsi_range_max": 30.0,
-            "vol_mult_range": 1.15,
-            "atr_stop": 3.4,
-            "atr_trail": 2.9,
-            "be_trigger_pct": 1.25,
-            "be_lock_pct": 0.75,
-            "rsi_exit": 72.0,
-            "max_hold_bars": 120,
-        },
-    },
-
 }
 
 TOURNAMENT_BOTS = {
@@ -535,9 +527,7 @@ def add_v2_indicators(df):
         except Exception:
             computed_z = None
     df["zscore"] = computed_z if computed_z is not None else rolling_z
-    low_so_far = df["low"].expanding().min()
-    df["atl_dist_pct"] = ((df["close"] - low_so_far) / low_so_far.replace(0, np.nan)) * 100.0
-    return df
+    return sigmod.add_module_columns(df)
 
 
 PARAM_BOUNDS_V2 = {
@@ -555,6 +545,7 @@ PARAM_BOUNDS_V2 = {
     "rsi_exit": (66.0, 90.0, float),
     "max_hold_bars": (24, 144, int),
 }
+PARAM_BOUNDS_V2.update(sigmod.MODULE_BOUNDS)
 
 DEFAULT_PARAMS = {
     "ema_fast": 12,
@@ -643,11 +634,13 @@ def sanitize_params(raw):
         for k, (lo, hi, typ) in PARAM_BOUNDS_V2.items():
             if k in raw:
                 try:
-                    out[k] = typ(min(max(float(raw[k]), lo), hi))
+                    v = min(max(float(raw[k]), lo), hi)
+                    out[k] = int(round(v)) if (typ is int and k in sigmod.MODULE_BOUNDS) else typ(v)
                 except (TypeError, ValueError):
                     pass
         if out["rsi_trend_min"] >= out["rsi_trend_max"]:
             out["rsi_trend_max"] = min(76.0, out["rsi_trend_min"] + 15.0)
+        sigmod.repair_module_genes(out)
         return out
     out = dict(DEFAULT_PARAMS)
     for k, (lo, hi, typ) in PARAM_BOUNDS.items():
@@ -897,8 +890,8 @@ def estimate_setup_probability(regime, adx_v, rsi_v, rsi_norm_v, ibs_v, vol_rati
 # ---------------------------------------------------------------- portefeuille-simulatie
 PM_COLS = [
     "ts", "open", "high", "low", "close", "volume", "adx", "atr", "atr_pct", "atr_avg",
-    "rsi", "ema20", "bbm", "bbl", "vsma", "h4c", "h4e50", "btc_drop", "breadth", "prev_high", "atl_dist_pct",
-]
+    "rsi", "ema20", "bbm", "bbl", "vsma", "h4c", "h4e50", "btc_drop", "breadth", "prev_high",
+] + list(sigmod.MODULE_COLS)
 _MK = len(PM_COLS)
 
 
@@ -910,10 +903,9 @@ def build_portfolio_matrix(data):
     markets = sorted(data)
     mats = []
     for i, m in enumerate(markets):
-        sub = data[m][PM_COLS].copy()
+        sub = sigmod.fill_module_sentinels(data[m][PM_COLS].copy())
         sub["btc_drop"] = sub["btc_drop"].fillna(0.0)
         sub["prev_high"] = sub["prev_high"].fillna(sub["high"])
-        sub["atl_dist_pct"] = sub["atl_dist_pct"].fillna(0.0)
         sub = sub.dropna(subset=["adx", "atr_avg", "vsma", "bbl", "h4c", "h4e50"])
         if sub.empty:
             continue
@@ -1030,6 +1022,8 @@ def simulate_portfolio_v2(pm, p, capital, size_pct, max_positions, min_order=6.0
     sell_mult = 1.0 - fee - slip
     cooldown_ms = int(cooldown_sec * 1000)
     chunk = 20000
+    has_mod = sigmod.uses_modules(p)
+    entry_fn = sigmod.compile_entry(p) if has_mod else None
 
     for a in range(lo, hi, chunk):
         b = min(hi, a + chunk)
@@ -1109,6 +1103,9 @@ def simulate_portfolio_v2(pm, p, capital, size_pct, max_positions, min_order=6.0
                 breaker = row[8] > 2.5 * row[9] or row[17] < -1.5
                 reg, ok = classify_fast(row[6], row[15] > row[16], breaker, c, row[11], row[10],
                                         row[5], row[14], row[13], p, bdt)
+                if has_mod and not breaker and row[15] > row[16]:
+                    reg, ok, _tag = entry_fn(reg, ok, c, row[6], row[10], (row[5] / row[14]) if row[14] > 0 else 0.0,
+                                             row[12], row[11], row[20:_MK])
                 if ok and use_filters and reg == "TREND" and bdt == bdt and bdt < 15.0:
                     ok = False
                 if ok:
@@ -1233,6 +1230,14 @@ class TradingEngine:
         self.recon_pause_enabled = _bool("RECON_PAUSE_ENABLED", "true")
         self.recon_pause_after_sec = max(0.0, float(os.getenv("RECON_PAUSE_AFTER_SEC", "120")))
         self._recon_bad_since = 0.0
+        # Evolution Lab (zelfverbetering van strategieën en toernooi-bots)
+        self.auto_evolve_enabled = _bool("AUTO_EVOLVE_ENABLED", "true")
+        self.auto_evolve_interval_sec = max(1800, int(os.getenv("AUTO_EVOLVE_INTERVAL_SEC", "21600")))
+        self._evolve_running = False
+        self._bot_params_cache = None
+        self._bot_params_cache_ts = 0.0
+        self._btc_roc48 = 0.0
+        self.evolver = evolution.StrategyEvolver(self, sys.modules[__name__]) if evolution else None
 
         self._eur_markets_cache = (0.0, [])
         self._eur_markets_retry_at = 0.0
@@ -2100,6 +2105,22 @@ class TradingEngine:
             return float(cur_eq_row["value"])
 
     # ------------------------------------------------------------------ toernooi
+    def _bot_params(self, bot_id, cfg):
+        """Parameters van een toernooi-bot: geëvolueerde versie uit de database, anders de standaard."""
+        now = time.time()
+        if self._bot_params_cache is None or (now - self._bot_params_cache_ts) > 30.0:
+            try:
+                raw = json.loads(self._get("tournament_params", "{}") or "{}")
+                self._bot_params_cache = raw if isinstance(raw, dict) else {}
+            except Exception as e:
+                log_swallowed("tournament.params", e)
+                self._bot_params_cache = {}
+            self._bot_params_cache_ts = now
+        ov = self._bot_params_cache.get(bot_id)
+        if isinstance(ov, dict):
+            return sanitize_params({**ov, "engine": V2_ENGINE})
+        return cfg["params"]
+
     def _update_tournament_locked(self, signals, news_ctx=None):
         bots = json.loads(self._get("tournament_bots", "{}") or "{}")
         positions = json.loads(self._get("tournament_positions", "{}") or "{}")
@@ -2131,7 +2152,7 @@ class TradingEngine:
                     "last_cake_day": "",
                 },
             )
-            p = cfg["params"]
+            p = self._bot_params(bot_id, cfg)
             kind = cfg.get("kind", "tech")
             b_pos = positions.setdefault(bot_id, {})
 
@@ -2171,13 +2192,24 @@ class TradingEngine:
                     if kind == "news_guard" and m in coin_risk:
                         continue
                     reg = sig.get("regime", "")
-                    if reg == "PAUSE":
+                    bot_mod = sigmod.uses_modules(p) and sig.get("_mv") is not None
+                    if reg == "PAUSE" and not bot_mod:
                         continue
                     rsi_v, adx_v = sig.get("rsi"), sig.get("adx")
                     if rsi_v is None or adx_v is None:
                         continue
                     ok_trend = reg == "TREND" and adx_v >= p["adx_trend"] and p["rsi_trend_min"] <= rsi_v <= p["rsi_trend_max"]
                     ok_range = reg == "RANGE" and adx_v < p["adx_range"] and rsi_v <= p["rsi_range_max"]
+                    if bot_mod:
+                        reg_v, ok_v, _tag = sigmod.vote_entry(
+                            p, reg, bool(ok_trend or ok_range), float(sig["price"]), float(adx_v), float(rsi_v),
+                            float(sig.get("vol_ratio") or 0.0), float(sig.get("_bbm") or sig.get("bbm") or 0.0),
+                            float(sig.get("ema20") or 0.0), sig["_mv"], bool(sig.get("_up", True)),
+                            bool(sig.get("_breaker", False)),
+                        )
+                        ok_trend, ok_range, reg = bool(ok_v and reg_v == "TREND"), bool(ok_v and reg_v != "TREND"), reg_v
+                        if not ok_v:
+                            continue
                     if kind == "news_surfer":
                         has_catalyst = coin_boost.get(m, 0) > 0 or coin_boost.get("BTC-EUR", 0) >= 2
                         ok_entry = bool(sig.get("trend_4h")) and has_catalyst and (ok_trend or ok_range)
@@ -2811,6 +2843,57 @@ class TradingEngine:
         except Exception as e:
             log_swallowed("auto_factory.schedule", e)
 
+    def _maybe_auto_evolve(self):
+        if not self.auto_evolve_enabled or self.evolver is None:
+            return
+        with self.lock:
+            if self._evolve_running or self._factory_running:
+                return
+        try:
+            now = time.time()
+            last = float(self._get("last_evolve_ts", "0") or 0)
+            if last <= 0:
+                # eerste run 15 min na opstart, zodat hij niet samenvalt met de Idea Factory
+                self._set("last_evolve_ts", now - self.auto_evolve_interval_sec + 900.0)
+                return
+            if (now - last) >= self.auto_evolve_interval_sec:
+                self._set("last_evolve_ts", now)
+                threading.Thread(target=self._safe_evolve, daemon=True).start()
+        except Exception as e:
+            log_swallowed("auto_evolve.schedule", e)
+
+    def _safe_evolve(self):
+        try:
+            self.run_evolution()
+        except Exception as e:
+            self._say(f"Evolution Lab mislukt: {e}")
+
+    def run_evolution(self, **kwargs):
+        """Draait één evolutieronde (strategieën + toernooi-bots). Handmatig of via de scheduler."""
+        if self.evolver is None:
+            raise RuntimeError("evolution.py niet gevonden naast app.py")
+        with self.lock:
+            if self._evolve_running:
+                return {"ok": False, "reason": "Evolution Lab draait al"}
+            self._evolve_running = True
+        try:
+            return self.evolver.run(**kwargs)
+        finally:
+            with self.lock:
+                self._evolve_running = False
+
+    def get_evolution_state(self):
+        if self.evolver is None:
+            return {"enabled": False}
+        try:
+            st = self.evolver.get_state()
+            st["running"] = bool(self._evolve_running)
+            st["auto"] = bool(self.auto_evolve_enabled)
+            return st
+        except Exception as e:
+            log_swallowed("evolution.state", e)
+            return {"enabled": True, "error": str(e)}
+
     def _safe_factory(self, iterations):
         try:
             self.run_idea_factory(iterations=iterations, promote_best=True)
@@ -2906,9 +2989,13 @@ class TradingEngine:
         }
 
     def _btc_context(self):
-        df = self.candles("BTC-EUR", 40, "15m")
+        df = self.candles("BTC-EUR", 60, "15m")
         if len(df) < 6:
             return "", None
+        if len(df) >= 51:
+            c50 = _fin(df["close"].iloc[-50], 0.0)
+            if c50 > 0:
+                self._btc_roc48 = (_fin(df["close"].iloc[-2], c50) / c50 - 1.0) * 100.0
         c_now = _fin(df["close"].iloc[-2], 0.0)
         c_prev = _fin(df["close"].iloc[-6], 0.0)
         breaker = ""
@@ -2980,6 +3067,28 @@ class TradingEngine:
             breadth_pct=breadth_pct, mom_pct=mom_1h_pct, price_above_ema20=(price > ema20_v),
             fng_score=fng_score, live_price=price
         )
+        # Signaalmodules: dezelfde stemming als in de simulator
+        roc48_v = _fin(getattr(c, "roc48", None), 0.0)
+        mv = (
+            _fin(getattr(c, "hh24", None), 1e18), _fin(getattr(c, "hh72", None), 1e18), roc48_v,
+            (roc48_v - float(self._btc_roc48)) if m != "BTC-EUR" else 0.0,
+            _fin(getattr(c, "bbw_r1", None), 99.0), _fin(getattr(c, "bbu", None), 1e18),
+            _fin(getattr(c, "rsi_fast", None), 50.0), _fin(getattr(c, "ibs", None), 0.5),
+        )
+        via_module = False
+        if sigmod.uses_modules(p):
+            r_m, ok_m, tag_m = sigmod.vote_entry(
+                p, regime, ok, close_v, adx_v, rsi_v, (vol_v / vsma_v) if vsma_v > 0 else 0.0,
+                bbm_v, ema20_v, mv, up, bool(breaker),
+            )
+            if ok_m:
+                regime, ok = r_m, True
+                via_module = tag_m != "klassiek"
+                if via_module:
+                    reason = f"Signaalmodule {tag_m}"
+            elif ok:
+                ok = False
+                reason = "Onvoldoende overeenstemming tussen signalen"
         bbu_v = _fin(c.bbu, close_v)
         zscore_v = _fin(getattr(c, "zscore", None), 0.0)
         ibs_v = _fin(getattr(c, "ibs", None), 0.5)
@@ -2987,17 +3096,6 @@ class TradingEngine:
         rsi_norm_v = _fin(getattr(c, "rsi_norm", None), 0.5)
         prev_high_v = _fin(getattr(c, "prev_high", None), 0.0)
         vol_spike_v = bool(getattr(c, "vol_spike", False))
-        atl_dist_pct_v = _fin(getattr(c, "atl_dist_pct", None), 999.0)
-        if ok and p.get("atl_dist_max_pct") is not None:
-            max_atl_dist = float(p["atl_dist_max_pct"])
-            if atl_dist_pct_v > max_atl_dist:
-                ok = False
-                reason = f"Te ver van ATL ({atl_dist_pct_v:.1f}% > {max_atl_dist:.1f}%)"
-            prev_bar_close = _fin(d15["close"].iloc[-2], close_v) if len(d15) >= 2 else close_v
-            stabilized = (close_v >= prev_bar_close) or (rsi_fast_v >= rsi_v - 1.0)
-            if not stabilized:
-                ok = False
-                reason = f"Geen bodemstabilisatie (close {close_v:.6f} < prev {prev_bar_close:.6f}, RSI {rsi_v:.1f})"
         bb_span = bbu_v - bbl_v
         bb_pos_pct = max(0.0, min(1.0, (price - bbl_v) / bb_span)) if bb_span > 0 else 0.5
         vol_ratio_v = round(vol_v / vsma_v, 2) if vsma_v > 0 else 0.0
@@ -3006,10 +3104,10 @@ class TradingEngine:
         expected_upside_pct = max(0.0, upside_to_upper)
 
         regime_bars, regime_transition = _regime_run_info(d15, p, breadth_pct=breadth_pct)
-        if ok and regime == "TREND" and regime_bars <= 1 and vol_ratio_v < max(1.25, float(p["vol_mult_trend"])):
+        if ok and not via_module and regime == "TREND" and regime_bars <= 1 and vol_ratio_v < max(1.25, float(p["vol_mult_trend"])):
             ok = False
             reason = f"Verse TREND-overgang ({regime_transition}) wacht op extra volume"
-        elif ok and regime in ("RANGE", "REBOUND") and regime_bars >= 16 and ibs_v > 0.45 and rsi_fast_v > 30.0:
+        elif ok and not via_module and regime in ("RANGE", "REBOUND") and regime_bars >= 16 and ibs_v > 0.45 and rsi_fast_v > 30.0:
             ok = False
             reason = f"Langdurige RANGE ({regime_bars}b): wacht op diepere IBS/RSI2-dip"
 
@@ -3034,7 +3132,6 @@ class TradingEngine:
             "rsi_norm": round(rsi_norm_v, 2),
             "ibs": round(ibs_v, 2),
             "adx": round(adx_v, 1),
-            "atl_dist_pct": round(atl_dist_pct_v, 2),
             "atr": round(atr_v, 4),
             "atr_pct": round(atr_pct_v, 2),
             "sigma_pct": round(sigma_pct_v, 2),
@@ -3060,6 +3157,10 @@ class TradingEngine:
             "_bb_pos_pct": bb_pos_pct,
             "_mid_upside_pct": upside_to_mid,
             "_expected_upside_pct": expected_upside_pct,
+            "_mv": mv,
+            "_up": bool(up),
+            "_breaker": bool(breaker),
+            "_via_module": via_module,
         }
 
     def _manage_v2(self, t, s, p, sent=None):
@@ -3406,6 +3507,7 @@ class TradingEngine:
                 if self.auto_trade and RATE_GUARD.pause_left() <= 0:
                     self.start_background_scan(source="auto")
                 self._maybe_auto_factory()
+                self._maybe_auto_evolve()
                 self._maybe_auto_ai(trigger="periodic")
                 self._stop_event.wait(self.scan_interval)
 
@@ -3741,12 +3843,13 @@ class TradingEngine:
                         if mr_ok is None:
                             mr_ok = (z_val <= -1.35) and (rsi_f <= 38.0) and (adx_f <= 28.0) and (vol_f >= 0.85)
                             mr_reason = f"Z={z_val:.2f}, RSI={rsi_f:.1f}, ADX={adx_f:.1f}"
-                            size_mult = float(s.get("size_mult") or 1.0)
+                        size_mult = 1.0
                         if not mr_ok:
                             s["_entry"] = False
                             s["signal"] = "WACHT"
                             s["reason"] = f"Z-score/MR-filter: {mr_reason}"
                             continue
+                            size_mult = 1.0
                     if sent["breadth_pct"] < 30.0 and _fin(s.get("win_prob"), 50.0) < 52.0 and float(coin_boost.get(m, 0.0) or 0.0) < 1.5:
                         s["_entry"] = False
                         s["signal"] = "WACHT"
@@ -3839,6 +3942,7 @@ class TradingEngine:
             if len(btc) < 300:
                 raise RuntimeError("Te weinig BTC-data voor backtest")
             drop = pd.DataFrame({"ts": btc["ts"], "btc_drop": (btc["close"].pct_change(4) * 100)})
+            btc_roc = pd.DataFrame({"ts": btc["ts"], "btc_roc48": (btc["close"] / btc["close"].shift(48) - 1.0) * 100.0})
             data = {}
             for m in markets:
                 try:
@@ -3852,6 +3956,8 @@ class TradingEngine:
                     d = add_v2_indicators(d15)
                     d = pd.merge_asof(d.sort_values("ts"), h4.sort_values("ts"), on="ts")
                     d = pd.merge_asof(d, drop.sort_values("ts"), on="ts")
+                    d = pd.merge_asof(d, btc_roc.sort_values("ts"), on="ts")
+                    d["rs48"] = d["roc48"] - d["btc_roc48"].fillna(d["roc48"])
                     data[m] = d
                 except Exception:
                     if RATE_GUARD.pause_left() > 0:
@@ -3902,7 +4008,7 @@ class TradingEngine:
         in_range = hs is not None and (t0 + 0.35 * span <= hs <= t1 - 0.10 * span)
         pinned_fresh = hs is not None and seen > 0 and abs(hs - seen) < 1.0
         if hs is None or not (in_range or pinned_fresh):
-            hs = t0 + 0.70 * span
+            hs = float(int(t0 + 0.70 * span))
             self._set("holdout_start_ts", int(hs))
             if seen <= 0 or hs >= seen:
                 self._reset_holdout_budget()
@@ -4963,6 +5069,7 @@ class TradingEngine:
             "sentiment": sent,
             "news": self.get_news_overview(),
             "idea_factory": self.get_idea_factory_state(),
+            "evolution": self.get_evolution_state(),
             "improvement_report": self.build_improvement_report(),
             "validation": self.get_validation_state(),
             "alerts": list(self.alerts[:12]),
