@@ -710,7 +710,7 @@ class StrategyEvolver:
             return [cur[x] for x in ids if x != b]
 
         def eligible(r, ref_fit, b):
-            return (r["pos_blocks"] >= need_pos and r["stress_m"] > 0
+            return (r["pos_blocks"] >= need_pos and r["stress_m"] > 0 and r["fitness"] > 0.0
                     and r["fitness"] >= ref_fit + self.min_improve
                     and all(self._dist(r["params"], o) >= self.bot_min_dist for o in others(b)))
 
