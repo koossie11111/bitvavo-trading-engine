@@ -3680,19 +3680,19 @@ class TradingEngine:
                     if t["market"] in prices:
                         self._close(t, prices[t["market"]], "daily_hard_stop")
                 self._say(f"HARD STOP: dagverlies {dd:.2f}%")
-    halted = self._get("halted") == "1"
-    if _HAS_EXEC_BRIDGE and sync_engine_cash_eur is not None:
-        try:
-            sync_engine_cash_eur(self)
-        except Exception as e:
-            log_swallowed("bridge.sync_cash", e)
-    if self.mode == "live":
+            halted = self._get("halted") == "1"
+            if _HAS_EXEC_BRIDGE and sync_engine_cash_eur is not None:
+                try:
+                    sync_engine_cash_eur(self)
+                except Exception as e:
+                    log_swallowed("bridge.sync_cash", e)
+            if self.mode == "live":
                 try:
                     self._reconcile_state_locked(prices)
                 except Exception as e:
                     log_swallowed("scan.reconcile", e)
             for t in self.open_trades():
-                s = signals.get(t["market"], {})
+
                 if "price" not in s:
                     continue
                 if v2:
