@@ -3949,20 +3949,20 @@ class TradingEngine:
                         open_m.add(m)
                         open_count += 1
                         buys_this_scan += 1
-        current_open = [t["market"] for t in self.open_trades()]
-        self._prune_stale_alerts_locked(current_open)
-        clean_signals = {m: {k: v for k, v in s.items() if not k.startswith("_")} for m, s in signals.items()}
-        self._update_tournament_locked(clean_signals, news_ctx=news_ctx)
-        self.last_signals = clean_signals
-        self.last_scan = now_iso()
-        self.is_scanning = False
-        self.scan_progress = ""
-        buy_cnt = sum(1 for s in signals.values() if s.get("_entry"))
-        self._say(
-            f"Scan ({source}) klaar: {len(signals)} markten, {buy_cnt} signalen, "
-            f"F&G {sent['fng_score']} ({sent['fng_label']}), breedte {sent['breadth_pct']}%"
-        )
-        return self.last_signals
+    current_open = [t["market"] for t in self.open_trades()]
+    self._prune_stale_alerts_locked(current_open)
+    clean_signals = {m: {k: v for k, v in s.items() if not k.startswith("_")} for m, s in signals.items()}
+    self._update_tournament_locked(clean_signals, news_ctx=news_ctx)
+    self.last_signals = clean_signals
+    self.last_scan = now_iso()
+    self.is_scanning = False
+    self.scan_progress = ""
+    buy_cnt = sum(1 for s in signals.values() if s.get("_entry"))
+    self._say(
+        f"Scan ({source}) klaar: {len(signals)} markten, {buy_cnt} signalen, "
+        f"F&G {sent['fng_score']} ({sent['fng_label']}), breedte {sent['breadth_pct']}%"
+    )
+    return self.last_signals
 
     # ------------------------------------------------------------------ backtest-data
     def _backtest_bundle(self, bars=None):
