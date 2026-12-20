@@ -6,3 +6,4 @@ pandas==2.2.3
 numpy==2.1.2
 python-dotenv==1.0.1
 pydantic==2.9.2
+defusedxml==0.7.1
