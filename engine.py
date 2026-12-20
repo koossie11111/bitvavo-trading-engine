@@ -85,7 +85,13 @@ try:
     _HAS_QUANT_SUITE = True
 except Exception as _quant_err:
     _HAS_QUANT_SUITE = False
-
+try:
+    from bitvavo_execution_bridge import evaluate_execution, sync_engine_cash_eur
+    _HAS_EXEC_BRIDGE = True
+except Exception as _bridge_err:
+    evaluate_execution = None
+    sync_engine_cash_eur = None
+    _HAS_EXEC_BRIDGE = False
 
 def resolve_db_path():
     if os.getenv("DB_PATH"):
