@@ -3681,6 +3681,11 @@ class TradingEngine:
                         self._close(t, prices[t["market"]], "daily_hard_stop")
                 self._say(f"HARD STOP: dagverlies {dd:.2f}%")
             halted = self._get("halted") == "1"
+    if _HAS_EXEC_BRIDGE and sync_engine_cash_eur is not None:
+    try:
+        sync_engine_cash_eur(self)
+    except Exception as e:
+        log_swallowed("bridge.sync_cash", e)
             if self.mode == "live":
                 try:
                     self._reconcile_state_locked(prices)
@@ -3923,6 +3928,18 @@ class TradingEngine:
                         continue
 
                     news_note = f"nieuws +{coin_boost[m]:.1f}" if coin_boost.get(m, 0.0) > 0 else ""
+                    if _HAS_EXEC_BRIDGE and evaluate_execution is not None:
+                        decision = evaluate_execution(
+                            self,
+                            getattr(self, "friday_desk", None),
+                            market=m,
+                            side="buy",
+                            regime=str(s.get("regime") or "SCAN_KOOP"),
+                            rationale=f"{s.get('regime', '-')} (RSI {s.get('rsi', '-')}) — {s.get('reason', '')}",
+                            sent=sent,
+                        )
+                        if decision.get("action") in ("vetoed", "duplicate", "skip", "queued_proposal"):
+                            continue
                     if self._should_route_to_friday_proposal(sent):
                         self._submit_friday_proposal_if_available(
                             m, side="buy", regime=str(s.get("regime") or "SCAN_KOOP"),
