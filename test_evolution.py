@@ -15,7 +15,7 @@ import unittest
 
 import numpy as np
 
-MODULE = os.getenv("ENGINE_MODULE", "app")
+MODULE = os.getenv("ENGINE_MODULE", "engine")
 os.environ["TRADING_MODE"] = "paper"
 os.environ["START_CAPITAL_EUR"] = "200"
 os.environ["AUTO_EVOLVE_ENABLED"] = "false"
