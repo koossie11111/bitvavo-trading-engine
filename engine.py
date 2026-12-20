@@ -3680,7 +3680,7 @@ class TradingEngine:
                     if t["market"] in prices:
                         self._close(t, prices[t["market"]], "daily_hard_stop")
                 self._say(f"HARD STOP: dagverlies {dd:.2f}%")
-            halted = self._get("halted") == "1"
+    halted = self._get("halted") == "1"
     if _HAS_EXEC_BRIDGE and sync_engine_cash_eur is not None:
         try:
             sync_engine_cash_eur(self)
