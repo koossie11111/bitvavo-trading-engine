@@ -216,12 +216,28 @@ class FridayDesk:
                 created.append(res)
         return created
 
-    def list_proposals(self, status: Optional[str] = "pending") -> List[Dict[str, Any]]:
-        with self._conn() as c:
-            if status:
-                rows = c.execute("SELECT * FROM friday_proposals WHERE status=? ORDER BY id DESC LIMIT 25", (status,)).fetchall()
-            else:
-                rows = c.execute("SELECT * FROM friday_proposals ORDER BY id DESC LIMIT 25").fetchall()
+    def list_proposals(self, status: Optional[str] = "pending", max_age_hours: float = 4.0) -> List[Dict[str, Any]]:
+        cutoff_iso = None
+        if max_age_hours and max_age_hours > 0:
+            cutoff_ts = time.time() - (float(max_age_hours) * 3600.0)
+            cutoff_iso = datetime.fromtimestamp(cutoff_ts, tz=timezone.utc).isoformat()
+        with self.lock:
+            with self._conn() as c:
+                if cutoff_iso:
+                    c.execute(
+                        "UPDATE friday_proposals SET status='expired', decided_at=? "
+                        "WHERE status='pending' AND created_at IS NOT NULL AND created_at < ?",
+                        (_now_iso(), cutoff_iso),
+                    )
+                if status:
+                    rows = c.execute(
+                        "SELECT * FROM friday_proposals WHERE status=? ORDER BY id DESC LIMIT 25",
+                        (status,),
+                    ).fetchall()
+                else:
+                    rows = c.execute(
+                        "SELECT * FROM friday_proposals ORDER BY id DESC LIMIT 25"
+                    ).fetchall()
         out = []
         for r in rows:
             d = dict(r)
