@@ -3413,7 +3413,7 @@ class TradingEngine:
                 }
                 if v2:
                     self._manage_v2(t, merged, p, sent=sent)
-                elif (
+            elif (
                     should_trigger_hard_stop(
                         px,
                         _fin(t.get("stop_price") or t.get("stop"), 0.0),
@@ -3421,8 +3421,8 @@ class TradingEngine:
                         prev_close=_fin(merged.get("prev_close"), px),
                         confirm_with_prev_close=True,
                     )[0]
-                if _HAS_QUANT_SUITE
-                else px <= _fin(t.get("stop_price") or t.get("stop"), 0.0)
+                    if _HAS_QUANT_SUITE
+                    else px <= _fin(t.get("stop_price") or t.get("stop"), 0.0)
             ):
                 stop_ref = _fin(t.get("stop_price") or t.get("stop"), 0.0)
                 entry_ref = _fin(t.get("entry_price"), px)
