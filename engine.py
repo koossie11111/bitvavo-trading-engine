@@ -3302,13 +3302,13 @@ class TradingEngine:
         sig = sig or {}
         spread_pct = float(sig.get("spread_pct") or 0.0)
         if spread_pct > self.max_spread_pct:
-        return True, f"spread {spread_pct:.2f}%"
+            return True, f"spread {spread_pct:.2f}%"
         if market in self.watch_risk_coins and float(cs.get("pnl", 0.0)) < 0:
-        return True, "watch_risk_coins"
+            return True, "watch_risk_coins"
         if market in heavy_loss_coins:
-        return True, "heavy_loss_rolling"
+            return True, "heavy_loss_rolling"
         if int(cs.get("trades", 0)) >= 2 and float(cs.get("pnl", 0.0)) <= -0.50:
-        return True, "rolling_pnl"
+            return True, "rolling_pnl"
         return False, ""
 
     # ------------------------------------------------------------------ afwijkingsmonitor
