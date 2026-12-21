@@ -3330,7 +3330,6 @@ class TradingEngine:
             self._say(f"AFWIJKING: {msg}")
             self.notify("degrade", "SYSTEM", "STRATEGIE-AFWIJKING", msg, cooldown_sec=3600)
             return True
-        return False
 
     def _mark_degrade_baseline(self):
         with self._conn() as c:
