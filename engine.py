@@ -3411,18 +3411,19 @@ class TradingEngine:
                     "rsi": _fin(sig.get("rsi"), 50.0),
                     "_bbm": _fin(sig.get("bbm"), 0.0),
                 }
-                if v2:
-                    self._manage_v2(t, merged, p, sent=sent)
+                
+            if v2:
+                self._manage_v2(t, merged, p, sent=sent)
             elif (
-                    should_trigger_hard_stop(
-                        px,
-                        _fin(t.get("stop_price") or t.get("stop"), 0.0),
-                        candle_low=_fin(merged.get("low"), px),
-                        prev_close=_fin(merged.get("prev_close"), px),
-                        confirm_with_prev_close=True,
-                    )[0]
-                    if _HAS_QUANT_SUITE
-                    else px <= _fin(t.get("stop_price") or t.get("stop"), 0.0)
+                should_trigger_hard_stop(
+                    px,
+                    _fin(t.get("stop_price") or t.get("stop"), 0.0),
+                    candle_low=_fin(merged.get("low"), px),
+                    prev_close=_fin(merged.get("prev_close"), px),
+                    confirm_with_prev_close=True,
+                )[0]
+                if _HAS_QUANT_SUITE
+                else px <= _fin(t.get("stop_price") or t.get("stop"), 0.0)
             ):
                 stop_ref = _fin(t.get("stop_price") or t.get("stop"), 0.0)
                 entry_ref = _fin(t.get("entry_price"), px)
