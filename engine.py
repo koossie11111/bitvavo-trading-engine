@@ -3868,14 +3868,13 @@ class TradingEngine:
                         if mr_ok is None:
                             mr_ok = (z_val <= -1.35) and (rsi_f <= 38.0) and (adx_f <= 28.0) and (vol_f >= 0.85)
                             mr_reason = f"Z={z_val:.2f}, RSI={rsi_f:.1f}, ADX={adx_f:.1f}"
-                                 fng_now = int(sent.get("fng_score") or 50)
+                            fng_now = int(sent.get("fng_score") or 50)
                         size_mult = 0.5 if (s.get("regime") == "BOLLINGER_DIP" and fng_now < 20) else 1.0
                         if not mr_ok:
                             s["_entry"] = False
                             s["signal"] = "WACHT"
                             s["reason"] = f"Z-score/MR-filter: {mr_reason}"
                             continue
-                            size_mult = 1.0
                     if sent["breadth_pct"] < 30.0 and _fin(s.get("win_prob"), 50.0) < 52.0 and float(coin_boost.get(m, 0.0) or 0.0) < 1.5:
                         s["_entry"] = False
                         s["signal"] = "WACHT"
