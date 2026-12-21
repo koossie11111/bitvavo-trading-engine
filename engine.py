@@ -3717,7 +3717,7 @@ class TradingEngine:
                 def _entry_rank(item):
                     mk, sig = item
                     cs = coin_stats.get(mk, {"pnl": 0.0})
-                    reg_bonus = 1.0 if (sent["fng_score"] <= 25 and sig.get("regime") in ("RANGE", "REBOUND", "BOLLINGER_DIP")) else 0.0
+                    reg_bonus = 1.0 if (sent["fng_score"] <= 25 and sig.get("regime") in ("RANGE", "REBOUND")) else 0.0
                     rs_bonus = round(_fin(sig.get("_mom_1h_pct"), 0.0) - btc_1h_pct, 2) if sent["breadth_pct"] < 35.0 else 0.0
                     return (
                         round(cs["pnl"], 2),
@@ -3868,7 +3868,8 @@ class TradingEngine:
                         if mr_ok is None:
                             mr_ok = (z_val <= -1.35) and (rsi_f <= 38.0) and (adx_f <= 28.0) and (vol_f >= 0.85)
                             mr_reason = f"Z={z_val:.2f}, RSI={rsi_f:.1f}, ADX={adx_f:.1f}"
-                        size_mult = 1.0
+                                 fng_now = int(sent.get("fng_score") or 50)
+                        size_mult = 0.5 if (s.get("regime") == "BOLLINGER_DIP" and fng_now < 20) else 1.0
                         if not mr_ok:
                             s["_entry"] = False
                             s["signal"] = "WACHT"
