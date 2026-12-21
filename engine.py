@@ -3432,6 +3432,7 @@ class TradingEngine:
                 open_cnt = len(open_list)
                 now_ts = time.time()
                 coin_stats, regime_stats = self._closed_loop_learning_locked()
+                heavy_loss_coins = self._heavy_loss_coins_locked()
                 f1_reg = regime_stats.get("F1_TICK", {"pnl": 0.0, "trades": 0})
                 if (
                     int(sent.get("fng_score") or 50) <= 25
@@ -3458,10 +3459,12 @@ class TradingEngine:
                     if (now_ts - self._coin_stop_times.get(mk, 0.0)) < self.coin_stop_cooldown_sec:
                         continue
                     cs = coin_stats.get(mk, {"pnl": 0.0, "stops": 0, "wins": 0})
-                    if cs["pnl"] <= -0.15 or cs.get("stops", 0) >= 1:
+                    sig_chk = self.last_signals.get(mk) or {}
+                    blocked, _reason = self._coin_brake_blocked(mk, cs, heavy_loss_coins, sig_chk)
+                    if blocked or cs.get("stops", 0) >= 1:
                         continue
-                    tick_pct_chk = _fin((self.last_signals.get(mk) or {}).get("tick_pct"), 0.0)
-                    if mk in self.watch_risk_coins or tick_pct_chk >= 3.8:
+                    tick_pct_chk = _fin(sig_chk.get("tick_pct"), 0.0)
+                    if tick_pct_chk >= 3.8:
                         continue
                     sig = self.last_signals.get(mk)
                     if not isinstance(sig, dict):
