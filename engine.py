@@ -3421,9 +3421,13 @@ class TradingEngine:
                         prev_close=_fin(merged.get("prev_close"), px),
                         confirm_with_prev_close=True,
                     )[0]
-                    if _HAS_QUANT_SUITE
-                    else px <= _fin(t.get("stop_price") or t.get("stop"), 0.0)
-                ):
+                if _HAS_QUANT_SUITE
+                else px <= _fin(t.get("stop_price") or t.get("stop"), 0.0)
+            ):
+                stop_ref = _fin(t.get("stop_price") or t.get("stop"), 0.0)
+                entry_ref = _fin(t.get("entry_price"), px)
+                noise_pad = 0.996 if (entry_ref > 0 and px >= entry_ref * 0.995) else 1.0
+                if stop_ref <= 0 or px <= stop_ref * noise_pad:
                     self._close(t, px, "stop")
 
             if self.auto_trade and not self._check_degradation_locked():
